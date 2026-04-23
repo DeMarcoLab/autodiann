@@ -87,6 +87,7 @@ GENERATE_INSILICO="${GENERATE_INSILICO:-false}"
 USE_INSILICO_FOR_RUNS="${USE_INSILICO_FOR_RUNS:-false}"
 SKIP_FINAL_QUANT="${SKIP_FINAL_QUANT:-false}"
 RERUN_FINAL_ONLY="${RERUN_FINAL_ONLY:-false}"
+RERUN_FROM_SCRATCH="${RERUN_FROM_SCRATCH:-false}"
 PARAM_OPT_MIN_FILES="${PARAM_OPT_MIN_FILES:-5}"
 EMP_LIB_MIN_FILES="${EMP_LIB_MIN_FILES:-6}"
 TOTAL_FILES_EXPECTED="${TOTAL_FILES_EXPECTED:-24}"
@@ -320,6 +321,45 @@ set_phase() { echo "$1" > "$STATE_FILE"; log "Phase → $1"; }
 log "autodiann.sh starting. Config: $CONF"
 log "RAW_DIR=$RAW_DIR  OUT_DIR=$OUT_DIR  THREADS=$THREADS"
 mkdir -p "$OUT_DIR"
+
+# ---- RERUN_FROM_SCRATCH override -------------------------------------------
+
+if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
+    log "RERUN_FROM_SCRATCH=true: wiping intermediate outputs and restarting from step 1."
+
+    # All .quant files in both temp dirs
+    for _qdir in "$OUT_DIR/temp" "$OUT_DIR/runs/temp"; do
+        if [[ -d "$_qdir" ]]; then
+            find "$_qdir" -maxdepth 1 -name "*.quant" -delete
+            log "Cleared .quant files from $_qdir"
+        fi
+    done
+
+    # Empirical library and all DIA-NN output reports
+    rm -f "$OUT_DIR/library-empirical.parquet" \
+          "$OUT_DIR/library-empirical.predicted.speclib" \
+          "$OUT_DIR/report-empirical.parquet" \
+          "$OUT_DIR/preprocess_report.parquet" \
+          "$OUT_DIR/runs/report.parquet"
+
+    # Parameter and empirical-library logs, file lists
+    rm -f "$STATE_DIR/opt_params.log" "$STATE_DIR/opt_files.txt" \
+          "$STATE_DIR/empirical.log"  "$STATE_DIR/emp_files.txt" \
+          "$STATE_DIR/diann_env.sh"
+
+    # Tracking lists and phase — resets state machine to INIT
+    > "$PREPROCESS_LIST"
+    > "$PROCESSED_LIST"
+    > "$SIZE_SNAPSHOT"
+    rm -f "$STATE_FILE"
+
+    # Re-infer or clear inferred params so config values take precedence
+    SCAN_WINDOW="${SCAN_WINDOW:-}"
+    MZ_ERROR="${MZ_ERROR:-}"
+    MS1_ERROR="${MS1_ERROR:-}"
+
+    log "Scratch reset complete."
+fi
 
 # ---- RERUN_FINAL_ONLY override ---------------------------------------------
 
