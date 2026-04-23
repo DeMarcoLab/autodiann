@@ -265,7 +265,7 @@ top_n_by_size() {
 infer_params_from_log() {
     local opt_log="$STATE_DIR/opt_params.log"
     local emp_log="$STATE_DIR/empirical.log"
-    local sw="" me=""
+    local sw="" me="" ms1=""
 
     if [[ -z "$SCAN_WINDOW" ]]; then
         # opt log: "Averaged recommended settings for this experiment: ... Scan window = N"
