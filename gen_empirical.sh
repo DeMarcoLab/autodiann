@@ -26,6 +26,15 @@ while IFS= read -r f; do
     [[ -n "$f" ]] && FILE_ARGS="$FILE_ARGS --f $f"
 done < "$FILE_LIST"
 
+WINDOW_ARG=""
+[[ -n "$SCAN_WINDOW" ]] && WINDOW_ARG="--window $SCAN_WINDOW"
+
+MZ_ARG=""
+[[ -n "$MZ_ERROR" ]] && MZ_ARG="--mass-acc $MZ_ERROR"
+
+MS1_ARG=""
+[[ -n "$MS1_ERROR" ]] && MS1_ARG="--mass-acc-ms1 $MS1_ERROR"
+
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
@@ -42,6 +51,9 @@ diann-linux \
     --threads "$THREADS" \
     --verbose 2 \
     --gen-spec-lib \
+    $WINDOW_ARG \
+    $MZ_ARG \
+    $MS1_ARG \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms \

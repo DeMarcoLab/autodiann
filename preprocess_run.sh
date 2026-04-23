@@ -1,11 +1,10 @@
 #!/bin/bash
-# preprocess_run.sh — initial per-run search against the in silico library
-# Called by autodiann.sh while waiting for enough files to build an empirical
-# library. Writes .quant files to the shared temp dir ($OUT_DIR/temp) so that
-# the subsequent gen_empirical.sh call can reuse them via --use-quant,
-# avoiding re-searching raw data for files already processed here.
-# No scan window or m/z error is applied (parameters not yet available).
-# $1: path to raw file
+# preprocess_run.sh — in silico pre-processing for a batch of raw files
+# Accepts a newline-delimited file list as $1. All files are processed in a
+# single DIA-NN call so the library is loaded only once. When the pipeline is
+# caught up the list contains one file; when reprocessing after parameter
+# optimisation it may contain many.
+# Writes .quant files to $OUT_DIR/temp (shared) for reuse by gen_empirical.sh.
 
 set -euo pipefail
 
@@ -22,12 +21,12 @@ if ! command -v ml &>/dev/null; then
 fi
 ml load dia-nn/2.2.0
 
-RAW_FILE="$1"
-STEM="$(basename "${RAW_FILE%.*}")"
-FILE_OUT_DIR="$OUT_DIR/runs/$STEM"
-mkdir -p "$FILE_OUT_DIR"
-# Shared temp dir — quant files written here are picked up by gen_empirical.sh
-mkdir -p "$OUT_DIR/temp"
+FILE_LIST="$1"
+
+FILE_ARGS=""
+while IFS= read -r f; do
+    [[ -n "$f" ]] && FILE_ARGS="$FILE_ARGS --f $f"
+done < "$FILE_LIST"
 
 WINDOW_ARG=""
 [[ -n "$SCAN_WINDOW" ]] && WINDOW_ARG="--window $SCAN_WINDOW"
@@ -35,20 +34,26 @@ WINDOW_ARG=""
 MZ_ARG=""
 [[ -n "$MZ_ERROR" ]] && MZ_ARG="--mass-acc $MZ_ERROR"
 
+MS1_ARG=""
+[[ -n "$MS1_ERROR" ]] && MS1_ARG="--mass-acc-ms1 $MS1_ERROR"
+
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
+mkdir -p "$OUT_DIR/temp"
+
 # shellcheck disable=SC2086
 diann-linux \
-    --f "$RAW_FILE" \
+    $FILE_ARGS \
     --lib "$INSILICO_LIB_DIR/library-predict.predicted.speclib" \
     --qvalue "$QVALUE" \
-    --out "$FILE_OUT_DIR/report-prequant.parquet" \
+    --out "$OUT_DIR/preprocess_report.parquet" \
     --temp "$OUT_DIR/temp" \
     --threads "$THREADS" \
     --verbose 2 \
     $WINDOW_ARG \
     $MZ_ARG \
+    $MS1_ARG \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms \

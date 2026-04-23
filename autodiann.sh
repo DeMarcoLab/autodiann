@@ -105,6 +105,7 @@ VAR_MODS="${VAR_MODS:-5}"
 MOD_FLAGS="${MOD_FLAGS:-}"
 SCAN_WINDOW="${SCAN_WINDOW:-}"
 MZ_ERROR="${MZ_ERROR:-}"
+MS1_ERROR="${MS1_ERROR:-}"
 CONT_QUANT_EXCLUDE="${CONT_QUANT_EXCLUDE:-}"
 WHITELIST="${WHITELIST:-}"
 BLACKLIST="${BLACKLIST:-}"
@@ -128,6 +129,22 @@ TRIGGER_FILE="$STATE_DIR/trigger_final"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
 
 STATE_FILE="$STATE_DIR/phase"
+
+# ---------------------------------------------------------------------------
+# Startup cleanup: remove empty .quant files left by interrupted batch runs.
+# DIA-NN creates .quant files at the start of processing; if a job dies
+# mid-batch these will be zero-byte and must not be reused via --use-quant.
+# ---------------------------------------------------------------------------
+
+for _qdir in "$OUT_DIR/temp" "$OUT_DIR/runs/temp"; do
+    if [[ -d "$_qdir" ]]; then
+        mapfile -t _empty_quants < <(find "$_qdir" -maxdepth 1 -name "*.quant" -empty)
+        if [[ ${#_empty_quants[@]} -gt 0 ]]; then
+            log "Removing ${#_empty_quants[@]} empty .quant file(s) from $_qdir"
+            rm -f "${_empty_quants[@]}"
+        fi
+    fi
+done
 
 # ---------------------------------------------------------------------------
 # Env file
@@ -159,6 +176,7 @@ VAR_MODS='$VAR_MODS'
 MOD_FLAGS='$MOD_FLAGS'
 SCAN_WINDOW='$SCAN_WINDOW'
 MZ_ERROR='$MZ_ERROR'
+MS1_ERROR='$MS1_ERROR'
 THREADS='$THREADS'
 EOF
 }
@@ -260,12 +278,21 @@ infer_params_from_log() {
     fi
 
     if [[ -z "$MZ_ERROR" ]]; then
-        # opt log: "Averaged recommended settings for this experiment: Mass accuracy = N ..."
-        [[ -f "$opt_log" ]] && me=$(grep -oP 'Averaged recommended settings.*?[Mm]ass.?acc(?:uracy)?\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)
+        # opt log: "... Mass accuracy = Nppm ..." (MS2)
+        [[ -f "$opt_log" ]] && me=$(grep -oP 'Averaged recommended settings.*?[Mm]ass accuracy\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)
         [[ -z "$me" && -f "$emp_log" ]] && me=$(grep -oP 'Recommended MS2 mass accuracy: \K[0-9.]+' "$emp_log" 2>/dev/null | tail -1)
         if [[ -n "$me" ]]; then
             MZ_ERROR="$me"
             log "Set MZ_ERROR=$MZ_ERROR"
+        fi
+    fi
+
+    if [[ -z "$MS1_ERROR" ]]; then
+        # opt log: "... MS1 accuracy = Nppm ..."
+        [[ -f "$opt_log" ]] && ms1=$(grep -oP 'Averaged recommended settings.*?MS1 accuracy\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)
+        if [[ -n "$ms1" ]]; then
+            MS1_ERROR="$ms1"
+            log "Set MS1_ERROR=$MS1_ERROR"
         fi
     fi
 }
@@ -399,14 +426,20 @@ while true; do
     WAITING_FOR_EMP)
         mapfile -t stable_files < <(get_stable_files)
 
-        # Pre-process new stable files with the in silico library + fixed params,
-        # writing .quant files to $OUT_DIR/temp for reuse by gen_empirical.sh.
-        for f in "${stable_files[@]}"; do
-            grep -qxF "$f" "$PREPROCESS_LIST" && continue
-            log "Pre-processing (in silico): $(basename "$f")"
-            bash "$SCRIPT_DIR/preprocess_run.sh" "$f"
-            echo "$f" >> "$PREPROCESS_LIST"
-        done
+        # Collect all stable files not yet pre-processed and run them in one
+        # DIA-NN call so the library is loaded only once.
+        mapfile -t to_preprocess < <(
+            for f in "${stable_files[@]}"; do
+                grep -qxF "$f" "$PREPROCESS_LIST" || echo "$f"
+            done
+        )
+        if [[ ${#to_preprocess[@]} -gt 0 ]]; then
+            PRE_BATCH="$STATE_DIR/preprocess_batch.txt"
+            printf '%s\n' "${to_preprocess[@]}" > "$PRE_BATCH"
+            log "Pre-processing (in silico): ${#to_preprocess[@]} file(s)."
+            bash "$SCRIPT_DIR/preprocess_run.sh" "$PRE_BATCH"
+            printf '%s\n' "${to_preprocess[@]}" >> "$PREPROCESS_LIST"
+        fi
 
         n_stable="${#stable_files[@]}"
         log "WAITING_FOR_EMP: $n_stable / $EMP_LIB_MIN_FILES stable files pre-processed."
@@ -454,12 +487,20 @@ while true; do
     PROCESSING)
         mapfile -t stable_files < <(get_stable_files)
 
-        for f in "${stable_files[@]}"; do
-            grep -qxF "$f" "$PROCESSED_LIST" && continue
-            log "Processing: $(basename "$f")"
-            bash "$SCRIPT_DIR/process_run.sh" "$f"
-            echo "$f" >> "$PROCESSED_LIST"
-        done
+        # Collect all stable files not yet processed and run them in one
+        # DIA-NN call so the library is loaded only once.
+        mapfile -t to_process < <(
+            for f in "${stable_files[@]}"; do
+                grep -qxF "$f" "$PROCESSED_LIST" || echo "$f"
+            done
+        )
+        if [[ ${#to_process[@]} -gt 0 ]]; then
+            PROC_BATCH="$STATE_DIR/process_batch.txt"
+            printf '%s\n' "${to_process[@]}" > "$PROC_BATCH"
+            log "Processing: ${#to_process[@]} file(s)."
+            bash "$SCRIPT_DIR/process_run.sh" "$PROC_BATCH"
+            printf '%s\n' "${to_process[@]}" >> "$PROCESSED_LIST"
+        fi
 
         n_stable="${#stable_files[@]}"
         log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."

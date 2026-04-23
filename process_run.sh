@@ -1,9 +1,10 @@
 #!/bin/bash
-# process_run.sh — search a single raw file against the empirical library
-# Called directly by autodiann.sh; not submitted as a separate Slurm job.
+# process_run.sh — post-empirical processing for a batch of raw files
+# Accepts a newline-delimited file list as $1. All files are processed in a
+# single DIA-NN call so the library is loaded only once. When the pipeline is
+# caught up the list contains one file; when reprocessing after empirical
+# library generation it may contain many.
 # No MBR (--reanalyse), no quantitation matrices.
-# Reads configuration from $AUTODIANN_ENV_FILE (set by autodiann.sh).
-# $1: path to raw file
 
 set -euo pipefail
 
@@ -20,10 +21,12 @@ if ! command -v ml &>/dev/null; then
 fi
 ml load dia-nn/2.2.0
 
-RAW_FILE="$1"
-STEM="$(basename "${RAW_FILE%.*}")"
-FILE_OUT_DIR="$OUT_DIR/runs/$STEM"
-mkdir -p "$FILE_OUT_DIR/temp"
+FILE_LIST="$1"
+
+FILE_ARGS=""
+while IFS= read -r f; do
+    [[ -n "$f" ]] && FILE_ARGS="$FILE_ARGS --f $f"
+done < "$FILE_LIST"
 
 WINDOW_ARG=""
 [[ -n "$SCAN_WINDOW" ]] && WINDOW_ARG="--window $SCAN_WINDOW"
@@ -31,21 +34,28 @@ WINDOW_ARG=""
 MZ_ARG=""
 [[ -n "$MZ_ERROR" ]] && MZ_ARG="--mass-acc $MZ_ERROR"
 
+MS1_ARG=""
+[[ -n "$MS1_ERROR" ]] && MS1_ARG="--mass-acc-ms1 $MS1_ERROR"
+
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
+mkdir -p "$OUT_DIR/runs/temp"
+
 # shellcheck disable=SC2086
 diann-linux \
-    --f "$RAW_FILE" \
+    $FILE_ARGS \
     --lib "$LIB_FOR_RUNS" \
     --qvalue "$QVALUE" \
-    --out "$FILE_OUT_DIR/report.parquet" \
-    --temp "$FILE_OUT_DIR/temp" \
+    --out "$OUT_DIR/runs/report.parquet" \
+    --temp "$OUT_DIR/runs/temp" \
     --threads "$THREADS" \
     --verbose 2 \
     $WINDOW_ARG \
     $MZ_ARG \
+    $MS1_ARG \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms \
     --use-quant
+# No --reanalyse (MBR), no --matrices

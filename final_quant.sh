@@ -32,6 +32,9 @@ WINDOW_ARG=""
 MZ_ARG=""
 [[ -n "$MZ_ERROR" ]] && MZ_ARG="--mass-acc $MZ_ERROR"
 
+MS1_ARG=""
+[[ -n "$MS1_ERROR" ]] && MS1_ARG="--mass-acc-ms1 $MS1_ERROR"
+
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
@@ -49,6 +52,7 @@ diann-linux \
     --matrices \
     $WINDOW_ARG \
     $MZ_ARG \
+    $MS1_ARG \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms \
