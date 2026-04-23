@@ -360,6 +360,26 @@ while true; do
         ;;
 
     # -----------------------------------------------------------------------
+    EMP_RUNNING)
+        # Reached on restart: empirical generation was interrupted mid-run.
+        # Re-run it using the file list saved before the previous attempt.
+        EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
+        if [[ ! -f "$EMP_FILE_LIST" ]]; then
+            log "WARNING: EMP_RUNNING phase but emp_files.txt missing; resetting to WAITING_FOR_EMP."
+            set_phase "WAITING_FOR_EMP"
+            continue
+        fi
+        log "Restarting empirical library generation..."
+        bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
+            2>&1 | tee "$STATE_DIR/empirical.log"
+        infer_params_from_log
+        resolve_lib_for_runs
+        write_env_file
+        set_phase "PROCESSING"
+        continue
+        ;;
+
+    # -----------------------------------------------------------------------
     PROCESSING)
         # Single call to get_stable_files updates SIZE_SNAPSHOT for this poll.
         mapfile -t stable_files < <(get_stable_files)
