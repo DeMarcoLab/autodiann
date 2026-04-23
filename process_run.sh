@@ -29,7 +29,7 @@ CONT_ARG=""
 # shellcheck disable=SC2086
 diann-linux \
     --f "$RAW_FILE" \
-    --lib "$OUT_DIR/library-empirical.predicted.speclib" \
+    --lib "$LIB_FOR_RUNS" \
     --qvalue "$QVALUE" \
     --out "$FILE_OUT_DIR/report.parquet" \
     --temp "$FILE_OUT_DIR/temp" \

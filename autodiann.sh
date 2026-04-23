@@ -8,11 +8,12 @@
 # Workflow:
 #   1. (Optional) Generate in silico predicted library from FASTA
 #   2. Accumulate raw files; once EMP_LIB_MIN_FILES reached, generate
-#      empirical library and infer scan window / m/z error from its log
-#   3. Process every file (including pre-empirical ones) sequentially
-#      against the empirical library — no MBR, no quantitation matrices
-#   4. When TOTAL_FILES_EXPECTED files present, run final MBR + quantitation
-#      and exit
+#      empirical library using the largest EMP_LIB_MIN_FILES files by size,
+#      and infer scan window / m/z error from its log
+#   3. Process every file (including pre-empirical ones) sequentially —
+#      no MBR, no quantitation matrices
+#   4. When TOTAL_FILES_EXPECTED stable files present (or crossrun.sh is run),
+#      run final MBR + quantitation and exit
 #
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh
@@ -57,8 +58,7 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
     MEM_PER_CPU="${MEM_PER_CPU:-8g}"
     TIME_LIMIT="${TIME_LIMIT:-7-00:00:00}"
     SLURM_PARTITION="${SLURM_PARTITION:-research}"
-    LOG_DIR="${OUT_DIR}"
-    mkdir -p "$LOG_DIR"
+    mkdir -p "$OUT_DIR"
     echo "Submitting autodiann job (${CPUS} CPUs, ${MEM_PER_CPU}/CPU, time ${TIME_LIMIT})..."
     exec sbatch \
         --job-name=autodiann \
@@ -66,16 +66,24 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
         --cpus-per-task="$CPUS" \
         --mem-per-cpu="$MEM_PER_CPU" \
         --time="$TIME_LIMIT" \
-        --output="$LOG_DIR/autodiann_%j.log" \
-        --error="$LOG_DIR/autodiann_%j.log" \
+        --output="$OUT_DIR/autodiann_%j.log" \
+        --error="$OUT_DIR/autodiann_%j.log" \
+        --export="ALL,AUTODIANN_SCRIPT_DIR=$SCRIPT_DIR" \
         "$0" "$CONF"
 fi
+
+# Inside a Slurm job BASH_SOURCE[0] resolves to the spool copy of this script,
+# not the original location. Use the path captured at submission time instead.
+SCRIPT_DIR="${AUTODIANN_SCRIPT_DIR:-$SCRIPT_DIR}"
 
 # ---------------------------------------------------------------------------
 # Defaults
 # ---------------------------------------------------------------------------
 
 GENERATE_INSILICO="${GENERATE_INSILICO:-false}"
+USE_INSILICO_FOR_RUNS="${USE_INSILICO_FOR_RUNS:-false}"
+SKIP_FINAL_QUANT="${SKIP_FINAL_QUANT:-false}"
+RERUN_FINAL_ONLY="${RERUN_FINAL_ONLY:-false}"
 EMP_LIB_MIN_FILES="${EMP_LIB_MIN_FILES:-6}"
 TOTAL_FILES_EXPECTED="${TOTAL_FILES_EXPECTED:-24}"
 POLL_INTERVAL="${POLL_INTERVAL:-120}"
@@ -98,12 +106,13 @@ WHITELIST="${WHITELIST:-}"
 BLACKLIST="${BLACKLIST:-}"
 FILE_STABLE_SECS="${FILE_STABLE_SECS:-120}"
 SLURM_PARTITION="${SLURM_PARTITION:-research}"
+LIB_FOR_RUNS=""   # set after empirical library generation
 
 # Threads: 2× the CPUs allocated to this job, unless overridden in config.
 THREADS="${THREADS_OVERRIDE:-$((SLURM_CPUS_PER_TASK * 2))}"
 
 # ---------------------------------------------------------------------------
-# State directory and env file
+# State directory and files
 # ---------------------------------------------------------------------------
 
 STATE_DIR="$OUT_DIR/.autodiann_state"
@@ -111,12 +120,15 @@ mkdir -p "$STATE_DIR"
 
 PROCESSED_LIST="$STATE_DIR/processed_files.txt"
 SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
+TRIGGER_FILE="$STATE_DIR/trigger_final"
 touch "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
 
 STATE_FILE="$STATE_DIR/phase"
 
-# Env file sourced by helpers — written here so helpers can also be run
-# standalone. Re-written whenever SCAN_WINDOW / MZ_ERROR are updated.
+# ---------------------------------------------------------------------------
+# Env file — sourced by helper scripts. Re-written after any variable update.
+# ---------------------------------------------------------------------------
+
 ENV_FILE="$STATE_DIR/diann_env.sh"
 export AUTODIANN_ENV_FILE="$ENV_FILE"
 export THREADS
@@ -128,6 +140,7 @@ EXTRA_FASTAS='$EXTRA_FASTAS'
 CONT_QUANT_EXCLUDE='$CONT_QUANT_EXCLUDE'
 INSILICO_LIB_DIR='$INSILICO_LIB_DIR'
 OUT_DIR='$OUT_DIR'
+LIB_FOR_RUNS='$LIB_FOR_RUNS'
 QVALUE='$QVALUE'
 MIN_PEP_LEN='$MIN_PEP_LEN'
 MAX_PEP_LEN='$MAX_PEP_LEN'
@@ -155,7 +168,7 @@ write_env_file
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
 # ---------------------------------------------------------------------------
-# File filtering
+# File filtering and stability
 # ---------------------------------------------------------------------------
 
 file_is_valid() {
@@ -167,7 +180,7 @@ file_is_valid() {
         for pat in $WHITELIST; do
             [[ "$name" == *"$pat"* ]] && return 0
         done
-        return 1   # whitelist set but no match
+        return 1
     fi
 
     if [[ -n "$BLACKLIST" ]]; then
@@ -187,9 +200,8 @@ get_valid_files() {
     \) -print0 | sort -z)
 }
 
-# Emit only files whose size is non-zero, matches the size recorded in the
-# previous poll (i.e. unchanged during POLL_INTERVAL), and whose mtime is
-# at least FILE_STABLE_SECS old. Updates SIZE_SNAPSHOT for the next call.
+# Emit only files whose size is non-zero, unchanged since the previous poll,
+# and whose mtime is at least FILE_STABLE_SECS old. Updates SIZE_SNAPSHOT.
 get_stable_files() {
     local now f size mtime age prev_size
     now=$(date +%s)
@@ -214,8 +226,15 @@ get_stable_files() {
     mv "$tmp" "$SIZE_SNAPSHOT"
 }
 
-get_unprocessed_stable_files() {
-    get_stable_files | grep -vxFf "$PROCESSED_LIST" || true
+# Return the top-N stable files by descending file size.
+top_n_by_size() {
+    local n="$1"
+    shift
+    # $@ is the list of files
+    for f in "$@"; do
+        size=$(stat -c %s "$f" 2>/dev/null) || continue
+        printf '%s\t%s\n' "$size" "$f"
+    done | sort -rn | head -n "$n" | cut -f2
 }
 
 # ---------------------------------------------------------------------------
@@ -224,7 +243,7 @@ get_unprocessed_stable_files() {
 
 infer_params_from_log() {
     local logfile="$STATE_DIR/empirical.log"
-    [[ -f "$logfile" ]] || return
+    [[ -f "$logfile" ]] || return 0
 
     if [[ -z "$SCAN_WINDOW" ]]; then
         local sw
@@ -245,6 +264,16 @@ infer_params_from_log() {
     fi
 }
 
+# Set LIB_FOR_RUNS based on USE_INSILICO_FOR_RUNS flag.
+resolve_lib_for_runs() {
+    if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
+        LIB_FOR_RUNS="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
+        log "USE_INSILICO_FOR_RUNS=true: per-run and final steps will use in silico library"
+    else
+        LIB_FOR_RUNS="$OUT_DIR/library-empirical.predicted.speclib"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Phase management
 # ---------------------------------------------------------------------------
@@ -259,6 +288,21 @@ set_phase() { echo "$1" > "$STATE_FILE"; log "Phase → $1"; }
 log "autodiann.sh starting. Config: $CONF"
 log "RAW_DIR=$RAW_DIR  OUT_DIR=$OUT_DIR  THREADS=$THREADS"
 mkdir -p "$OUT_DIR"
+
+# ---- RERUN_FINAL_ONLY override ---------------------------------------------
+# Skip all earlier phases and jump straight to FINAL. Infer parameters from
+# the existing empirical log if SCAN_WINDOW / MZ_ERROR not set in config.
+
+if [[ "$RERUN_FINAL_ONLY" == "true" ]]; then
+    log "RERUN_FINAL_ONLY=true: jumping directly to final MBR + quantitation."
+    infer_params_from_log
+    resolve_lib_for_runs
+    # Rebuild PROCESSED_LIST from all currently-valid files so the final step
+    # includes any files that were not tracked in a prior run.
+    get_valid_files > "$PROCESSED_LIST"
+    write_env_file
+    set_phase "FINAL"
+fi
 
 # ---- INIT ------------------------------------------------------------------
 
@@ -284,27 +328,40 @@ while true; do
 
     case "$phase" in
 
+    # -----------------------------------------------------------------------
     WAITING_FOR_EMP)
         mapfile -t stable_files < <(get_stable_files)
         n_stable="${#stable_files[@]}"
         log "WAITING_FOR_EMP: $n_stable / $EMP_LIB_MIN_FILES stable files present."
 
         if [[ $n_stable -ge $EMP_LIB_MIN_FILES ]]; then
+            # If more than the threshold are available, use the largest EMP_LIB_MIN_FILES
+            # by file size for empirical library generation.
             EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
-            printf '%s\n' "${stable_files[@]}" > "$EMP_FILE_LIST"
+            if [[ $n_stable -gt $EMP_LIB_MIN_FILES ]]; then
+                log "Selecting top $EMP_LIB_MIN_FILES files by size from $n_stable available."
+                mapfile -t emp_files < <(top_n_by_size "$EMP_LIB_MIN_FILES" "${stable_files[@]}")
+            else
+                emp_files=("${stable_files[@]}")
+            fi
+            printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
+
             set_phase "EMP_RUNNING"
-            log "Threshold reached. Running empirical library generation..."
+            log "Running empirical library generation (${#emp_files[@]} files)..."
             bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/empirical.log"
+
             infer_params_from_log
-            write_env_file   # persist updated SCAN_WINDOW / MZ_ERROR for helpers
+            resolve_lib_for_runs
+            write_env_file
             set_phase "PROCESSING"
-            continue         # skip sleep, start processing immediately
+            continue
         fi
         ;;
 
+    # -----------------------------------------------------------------------
     PROCESSING)
-        # get_stable_files updates SIZE_SNAPSHOT; call once and reuse the result.
+        # Single call to get_stable_files updates SIZE_SNAPSHOT for this poll.
         mapfile -t stable_files < <(get_stable_files)
 
         for f in "${stable_files[@]}"; do
@@ -317,23 +374,38 @@ while true; do
         n_stable="${#stable_files[@]}"
         log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."
 
-        if [[ $n_stable -ge $TOTAL_FILES_EXPECTED ]]; then
+        # Manual trigger from crossrun.sh always proceeds to FINAL,
+        # even if SKIP_FINAL_QUANT is set.
+        if [[ -f "$TRIGGER_FILE" ]]; then
+            log "Manual trigger detected (crossrun.sh). Proceeding to final quantitation."
+            rm -f "$TRIGGER_FILE"
             set_phase "FINAL"
+            continue
+        fi
+
+        if [[ $n_stable -ge $TOTAL_FILES_EXPECTED ]]; then
+            if [[ "$SKIP_FINAL_QUANT" == "true" ]]; then
+                log "All files processed. SKIP_FINAL_QUANT=true — skipping final step."
+                set_phase "DONE"
+            else
+                set_phase "FINAL"
+            fi
             continue
         fi
         ;;
 
+    # -----------------------------------------------------------------------
     FINAL)
         FINAL_FILE_LIST="$STATE_DIR/final_files.txt"
-        # All files in PROCESSED_LIST are stable (they passed the gate before
-        # processing). Use that as the authoritative file list for final quant.
         cp "$PROCESSED_LIST" "$FINAL_FILE_LIST"
-        log "Running final MBR + quantitation..."
+        n_final=$(wc -l < "$FINAL_FILE_LIST")
+        log "Running final MBR + quantitation ($n_final files)..."
         bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST"
         set_phase "DONE"
         continue
         ;;
 
+    # -----------------------------------------------------------------------
     DONE)
         log "Pipeline complete. Results in $OUT_DIR/final/"
         exit 0

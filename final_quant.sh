@@ -32,7 +32,7 @@ mkdir -p "$OUT_DIR/final/temp"
 # shellcheck disable=SC2086
 diann-linux \
     $FILE_ARGS \
-    --lib "$OUT_DIR/library-empirical.predicted.speclib" \
+    --lib "$LIB_FOR_RUNS" \
     --qvalue "$QVALUE" \
     --out "$OUT_DIR/final/report.parquet" \
     --temp "$OUT_DIR/final/temp" \
