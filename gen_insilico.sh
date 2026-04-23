@@ -9,6 +9,14 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$AUTODIANN_ENV_FILE"
 
+# ml is a shell function and is not inherited by bash subprocesses; re-init.
+if ! command -v ml &>/dev/null; then
+    for _mod_init in /usr/share/lmod/lmod/init/bash \
+                     /usr/local/lmod/lmod/init/bash \
+                     /etc/profile.d/modules.sh; do
+        [[ -f "$_mod_init" ]] && { source "$_mod_init"; break; }
+    done
+fi
 ml load dia-nn/2.2.0
 
 FASTA_ARGS="--fasta $FASTA"
