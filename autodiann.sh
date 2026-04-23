@@ -118,10 +118,11 @@ THREADS="${THREADS_OVERRIDE:-$((SLURM_CPUS_PER_TASK * 2))}"
 STATE_DIR="$OUT_DIR/.autodiann_state"
 mkdir -p "$STATE_DIR"
 
-PROCESSED_LIST="$STATE_DIR/processed_files.txt"
+PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"  # pre-processed with in silico lib
+PROCESSED_LIST="$STATE_DIR/processed_files.txt"    # processed post-empirical library
 SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
 TRIGGER_FILE="$STATE_DIR/trigger_final"
-touch "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
+touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
 
 STATE_FILE="$STATE_DIR/phase"
 
@@ -330,13 +331,23 @@ while true; do
 
     # -----------------------------------------------------------------------
     WAITING_FOR_EMP)
+        # Single get_stable_files call updates SIZE_SNAPSHOT for this poll.
         mapfile -t stable_files < <(get_stable_files)
+
+        # Pre-process new stable files with the in silico library, writing
+        # .quant files to the shared $OUT_DIR/temp so gen_empirical.sh can
+        # reuse them via --use-quant.
+        for f in "${stable_files[@]}"; do
+            grep -qxF "$f" "$PREPROCESS_LIST" && continue
+            log "Pre-processing (in silico): $(basename "$f")"
+            bash "$SCRIPT_DIR/preprocess_run.sh" "$f"
+            echo "$f" >> "$PREPROCESS_LIST"
+        done
+
         n_stable="${#stable_files[@]}"
-        log "WAITING_FOR_EMP: $n_stable / $EMP_LIB_MIN_FILES stable files present."
+        log "WAITING_FOR_EMP: $n_stable / $EMP_LIB_MIN_FILES stable files pre-processed."
 
         if [[ $n_stable -ge $EMP_LIB_MIN_FILES ]]; then
-            # If more than the threshold are available, use the largest EMP_LIB_MIN_FILES
-            # by file size for empirical library generation.
             EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
             if [[ $n_stable -gt $EMP_LIB_MIN_FILES ]]; then
                 log "Selecting top $EMP_LIB_MIN_FILES files by size from $n_stable available."
@@ -347,7 +358,7 @@ while true; do
             printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
 
             set_phase "EMP_RUNNING"
-            log "Running empirical library generation (${#emp_files[@]} files)..."
+            log "Running empirical library generation (${#emp_files[@]} files, reusing available .quant files)..."
             bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/empirical.log"
 
@@ -369,7 +380,7 @@ while true; do
             set_phase "WAITING_FOR_EMP"
             continue
         fi
-        log "Restarting empirical library generation..."
+        log "Restarting empirical library generation (reusing available .quant files)..."
         bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
             2>&1 | tee "$STATE_DIR/empirical.log"
         infer_params_from_log
