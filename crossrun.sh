@@ -52,7 +52,7 @@ case "$current_phase" in
         echo "Pipeline is already complete." >&2
         exit 1
         ;;
-    INIT|WAITING_FOR_EMP|EMP_RUNNING)
+    INIT|WAITING_FOR_PARAMS|OPT_RUNNING|WAITING_FOR_EMP|EMP_RUNNING)
         echo "WARNING: pipeline is in phase '$current_phase' — trigger will be picked up once PROCESSING begins."
         touch "$TRIGGER_FILE"
         ;;

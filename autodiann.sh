@@ -3,17 +3,21 @@
 #
 # Run directly (not via sbatch). Reads CPUS / MEM_PER_CPU / TIME_LIMIT from
 # autodiann.conf and re-submits itself as a Slurm job with those resources.
-# All pipeline steps then run sequentially within that single allocation.
+# All pipeline steps run sequentially within that single allocation.
 #
 # Workflow:
 #   1. (Optional) Generate in silico predicted library from FASTA
-#   2. Accumulate raw files; once EMP_LIB_MIN_FILES reached, generate
-#      empirical library using the largest EMP_LIB_MIN_FILES files by size,
-#      and infer scan window / m/z error from its log
-#   3. Process every file (including pre-empirical ones) sequentially —
-#      no MBR, no quantitation matrices
-#   4. When TOTAL_FILES_EXPECTED stable files present (or crossrun.sh is run),
-#      run final MBR + quantitation and exit
+#   2. WAITING_FOR_PARAMS: once PARAM_OPT_MIN_FILES stable files present, run a
+#      bulk search with --unrelated-runs to determine optimal scan window and
+#      mass accuracy; no .quant files saved. Skip if both params set in config.
+#   3. WAITING_FOR_EMP: pre-process each stable file with the in silico library
+#      (fixed params), writing .quant files to a shared temp dir.
+#      Once EMP_LIB_MIN_FILES stable files present, generate empirical library
+#      using the largest EMP_LIB_MIN_FILES files; --use-quant reuses quants.
+#   4. PROCESSING: reprocess every file with LIB_FOR_RUNS (empirical or in silico)
+#      using fixed params. Fresh .quant files, no MBR.
+#   5. FINAL: when TOTAL_FILES_EXPECTED files reached (or crossrun.sh triggered),
+#      run MBR + quantitation matrices across all processed files.
 #
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh
@@ -49,8 +53,7 @@ done
 EXTRA_FASTAS="${EXTRA_FASTAS_EXP# }"
 
 # ---------------------------------------------------------------------------
-# Self-submission: if not already inside a Slurm job, re-exec via sbatch
-# using the resource parameters from the config file.
+# Self-submission
 # ---------------------------------------------------------------------------
 
 if [[ -z "${SLURM_JOB_ID:-}" ]]; then
@@ -72,8 +75,8 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
         "$0" "$CONF"
 fi
 
-# Inside a Slurm job BASH_SOURCE[0] resolves to the spool copy of this script,
-# not the original location. Use the path captured at submission time instead.
+# Inside a Slurm job BASH_SOURCE[0] resolves to the spool copy; use the
+# path captured at submission time instead.
 SCRIPT_DIR="${AUTODIANN_SCRIPT_DIR:-$SCRIPT_DIR}"
 
 # ---------------------------------------------------------------------------
@@ -84,6 +87,7 @@ GENERATE_INSILICO="${GENERATE_INSILICO:-false}"
 USE_INSILICO_FOR_RUNS="${USE_INSILICO_FOR_RUNS:-false}"
 SKIP_FINAL_QUANT="${SKIP_FINAL_QUANT:-false}"
 RERUN_FINAL_ONLY="${RERUN_FINAL_ONLY:-false}"
+PARAM_OPT_MIN_FILES="${PARAM_OPT_MIN_FILES:-5}"
 EMP_LIB_MIN_FILES="${EMP_LIB_MIN_FILES:-6}"
 TOTAL_FILES_EXPECTED="${TOTAL_FILES_EXPECTED:-24}"
 POLL_INTERVAL="${POLL_INTERVAL:-120}"
@@ -108,7 +112,6 @@ FILE_STABLE_SECS="${FILE_STABLE_SECS:-120}"
 SLURM_PARTITION="${SLURM_PARTITION:-research}"
 LIB_FOR_RUNS=""   # set after empirical library generation
 
-# Threads: 2× the CPUs allocated to this job, unless overridden in config.
 THREADS="${THREADS_OVERRIDE:-$((SLURM_CPUS_PER_TASK * 2))}"
 
 # ---------------------------------------------------------------------------
@@ -118,8 +121,8 @@ THREADS="${THREADS_OVERRIDE:-$((SLURM_CPUS_PER_TASK * 2))}"
 STATE_DIR="$OUT_DIR/.autodiann_state"
 mkdir -p "$STATE_DIR"
 
-PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"  # pre-processed with in silico lib
-PROCESSED_LIST="$STATE_DIR/processed_files.txt"    # processed post-empirical library
+PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"
+PROCESSED_LIST="$STATE_DIR/processed_files.txt"
 SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
 TRIGGER_FILE="$STATE_DIR/trigger_final"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
@@ -127,7 +130,7 @@ touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
 STATE_FILE="$STATE_DIR/phase"
 
 # ---------------------------------------------------------------------------
-# Env file — sourced by helper scripts. Re-written after any variable update.
+# Env file
 # ---------------------------------------------------------------------------
 
 ENV_FILE="$STATE_DIR/diann_env.sh"
@@ -201,8 +204,6 @@ get_valid_files() {
     \) -print0 | sort -z)
 }
 
-# Emit only files whose size is non-zero, unchanged since the previous poll,
-# and whose mtime is at least FILE_STABLE_SECS old. Updates SIZE_SNAPSHOT.
 get_stable_files() {
     local now f size mtime age prev_size
     now=$(date +%s)
@@ -227,11 +228,8 @@ get_stable_files() {
     mv "$tmp" "$SIZE_SNAPSHOT"
 }
 
-# Return the top-N stable files by descending file size.
 top_n_by_size() {
-    local n="$1"
-    shift
-    # $@ is the list of files
+    local n="$1"; shift
     for f in "$@"; do
         size=$(stat -c %s "$f" 2>/dev/null) || continue
         printf '%s\t%s\n' "$size" "$f"
@@ -239,37 +237,43 @@ top_n_by_size() {
 }
 
 # ---------------------------------------------------------------------------
-# Parameter inference from empirical library log
+# Parameter inference
 # ---------------------------------------------------------------------------
 
+# Parse SCAN_WINDOW and MZ_ERROR from DIA-NN logs if not already set.
+# Checks the parameter optimisation log first (most reliable), then falls
+# back to the empirical library generation log.
 infer_params_from_log() {
-    local logfile="$STATE_DIR/empirical.log"
-    [[ -f "$logfile" ]] || return 0
+    local opt_log="$STATE_DIR/opt_params.log"
+    local emp_log="$STATE_DIR/empirical.log"
+    local sw="" me=""
 
     if [[ -z "$SCAN_WINDOW" ]]; then
-        local sw
-        sw=$(grep -oP 'Scan window radius set to \K[0-9]+' "$logfile" 2>/dev/null | tail -1)
+        # opt log: "Averaged recommended settings for this experiment: ... Scan window = N"
+        [[ -f "$opt_log" ]] && sw=$(grep -oP 'Averaged recommended settings.*?[Ss]can.?window\s*=\s*\K[0-9]+' "$opt_log" 2>/dev/null | tail -1)
+        # empirical log fallback
+        [[ -z "$sw" && -f "$emp_log" ]] && sw=$(grep -oP 'Scan window radius set to \K[0-9]+' "$emp_log" 2>/dev/null | tail -1)
         if [[ -n "$sw" ]]; then
             SCAN_WINDOW="$sw"
-            log "Inferred SCAN_WINDOW=$SCAN_WINDOW from empirical log"
+            log "Set SCAN_WINDOW=$SCAN_WINDOW"
         fi
     fi
 
     if [[ -z "$MZ_ERROR" ]]; then
-        local me
-        me=$(grep -oP 'Recommended MS2 mass accuracy: \K[0-9.]+' "$logfile" 2>/dev/null | tail -1)
+        # opt log: "Averaged recommended settings for this experiment: Mass accuracy = N ..."
+        [[ -f "$opt_log" ]] && me=$(grep -oP 'Averaged recommended settings.*?[Mm]ass.?acc(?:uracy)?\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)
+        [[ -z "$me" && -f "$emp_log" ]] && me=$(grep -oP 'Recommended MS2 mass accuracy: \K[0-9.]+' "$emp_log" 2>/dev/null | tail -1)
         if [[ -n "$me" ]]; then
             MZ_ERROR="$me"
-            log "Inferred MZ_ERROR=$MZ_ERROR from empirical log"
+            log "Set MZ_ERROR=$MZ_ERROR"
         fi
     fi
 }
 
-# Set LIB_FOR_RUNS based on USE_INSILICO_FOR_RUNS flag.
 resolve_lib_for_runs() {
     if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
         LIB_FOR_RUNS="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
-        log "USE_INSILICO_FOR_RUNS=true: per-run and final steps will use in silico library"
+        log "USE_INSILICO_FOR_RUNS=true: using in silico library for per-run and final steps"
     else
         LIB_FOR_RUNS="$OUT_DIR/library-empirical.predicted.speclib"
     fi
@@ -291,15 +295,11 @@ log "RAW_DIR=$RAW_DIR  OUT_DIR=$OUT_DIR  THREADS=$THREADS"
 mkdir -p "$OUT_DIR"
 
 # ---- RERUN_FINAL_ONLY override ---------------------------------------------
-# Skip all earlier phases and jump straight to FINAL. Infer parameters from
-# the existing empirical log if SCAN_WINDOW / MZ_ERROR not set in config.
 
 if [[ "$RERUN_FINAL_ONLY" == "true" ]]; then
     log "RERUN_FINAL_ONLY=true: jumping directly to final MBR + quantitation."
     infer_params_from_log
     resolve_lib_for_runs
-    # Rebuild PROCESSED_LIST from all currently-valid files so the final step
-    # includes any files that were not tracked in a prior run.
     get_valid_files > "$PROCESSED_LIST"
     write_env_file
     set_phase "FINAL"
@@ -319,7 +319,15 @@ if [[ "$(get_phase)" == "INIT" ]]; then
         fi
         log "Using existing in silico library: $PREDICTED_LIB"
     fi
-    set_phase "WAITING_FOR_EMP"
+
+    # Skip parameter optimisation if both values are already set in config.
+    if [[ -n "$SCAN_WINDOW" && -n "$MZ_ERROR" ]]; then
+        log "SCAN_WINDOW and MZ_ERROR already set in config; skipping parameter optimisation."
+        write_env_file
+        set_phase "WAITING_FOR_EMP"
+    else
+        set_phase "WAITING_FOR_PARAMS"
+    fi
 fi
 
 # ---- Main polling loop -----------------------------------------------------
@@ -330,13 +338,69 @@ while true; do
     case "$phase" in
 
     # -----------------------------------------------------------------------
+    WAITING_FOR_PARAMS)
+        # Check whether a previous (possibly interrupted) opt run already
+        # produced usable parameters before waiting for more files.
+        infer_params_from_log
+        if [[ -n "$SCAN_WINDOW" && -n "$MZ_ERROR" ]]; then
+            log "Parameters available (SCAN_WINDOW=$SCAN_WINDOW, MZ_ERROR=$MZ_ERROR). Proceeding."
+            write_env_file
+            set_phase "WAITING_FOR_EMP"
+            continue
+        fi
+
+        mapfile -t stable_files < <(get_stable_files)
+        n_stable="${#stable_files[@]}"
+        log "WAITING_FOR_PARAMS: $n_stable / $PARAM_OPT_MIN_FILES stable files present."
+
+        if [[ $n_stable -ge $PARAM_OPT_MIN_FILES ]]; then
+            OPT_FILE_LIST="$STATE_DIR/opt_files.txt"
+            mapfile -t opt_files < <(top_n_by_size "$PARAM_OPT_MIN_FILES" "${stable_files[@]}")
+            printf '%s\n' "${opt_files[@]}" > "$OPT_FILE_LIST"
+            set_phase "OPT_RUNNING"
+            log "Running parameter optimisation (${#opt_files[@]} files)..."
+            bash "$SCRIPT_DIR/opt_params.sh" "$OPT_FILE_LIST" \
+                2>&1 | tee "$STATE_DIR/opt_params.log"
+            infer_params_from_log
+            if [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]]; then
+                log "WARNING: could not parse parameters from opt log." \
+                    "Check $STATE_DIR/opt_params.log for 'Averaged recommended settings'." \
+                    "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
+            fi
+            write_env_file
+            set_phase "WAITING_FOR_EMP"
+            continue
+        fi
+        ;;
+
+    # -----------------------------------------------------------------------
+    OPT_RUNNING)
+        # Restart recovery: opt run was interrupted. Re-run with saved file list.
+        OPT_FILE_LIST="$STATE_DIR/opt_files.txt"
+        if [[ ! -f "$OPT_FILE_LIST" ]]; then
+            log "WARNING: OPT_RUNNING phase but opt_files.txt missing; resetting to WAITING_FOR_PARAMS."
+            set_phase "WAITING_FOR_PARAMS"
+            continue
+        fi
+        log "Restarting parameter optimisation..."
+        bash "$SCRIPT_DIR/opt_params.sh" "$OPT_FILE_LIST" \
+            2>&1 | tee "$STATE_DIR/opt_params.log"
+        infer_params_from_log
+        if [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]]; then
+            log "WARNING: could not parse parameters from opt log." \
+                "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
+        fi
+        write_env_file
+        set_phase "WAITING_FOR_EMP"
+        continue
+        ;;
+
+    # -----------------------------------------------------------------------
     WAITING_FOR_EMP)
-        # Single get_stable_files call updates SIZE_SNAPSHOT for this poll.
         mapfile -t stable_files < <(get_stable_files)
 
-        # Pre-process new stable files with the in silico library, writing
-        # .quant files to the shared $OUT_DIR/temp so gen_empirical.sh can
-        # reuse them via --use-quant.
+        # Pre-process new stable files with the in silico library + fixed params,
+        # writing .quant files to $OUT_DIR/temp for reuse by gen_empirical.sh.
         for f in "${stable_files[@]}"; do
             grep -qxF "$f" "$PREPROCESS_LIST" && continue
             log "Pre-processing (in silico): $(basename "$f")"
@@ -356,12 +420,10 @@ while true; do
                 emp_files=("${stable_files[@]}")
             fi
             printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
-
             set_phase "EMP_RUNNING"
-            log "Running empirical library generation (${#emp_files[@]} files, reusing available .quant files)..."
+            log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
             bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/empirical.log"
-
             infer_params_from_log
             resolve_lib_for_runs
             write_env_file
@@ -372,11 +434,9 @@ while true; do
 
     # -----------------------------------------------------------------------
     EMP_RUNNING)
-        # Reached on restart: empirical generation was interrupted mid-run.
-        # Re-run it using the file list saved before the previous attempt.
         EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
         if [[ ! -f "$EMP_FILE_LIST" ]]; then
-            log "WARNING: EMP_RUNNING phase but emp_files.txt missing; resetting to WAITING_FOR_EMP."
+            log "WARNING: EMP_RUNNING but emp_files.txt missing; resetting to WAITING_FOR_EMP."
             set_phase "WAITING_FOR_EMP"
             continue
         fi
@@ -392,7 +452,6 @@ while true; do
 
     # -----------------------------------------------------------------------
     PROCESSING)
-        # Single call to get_stable_files updates SIZE_SNAPSHOT for this poll.
         mapfile -t stable_files < <(get_stable_files)
 
         for f in "${stable_files[@]}"; do
@@ -405,8 +464,6 @@ while true; do
         n_stable="${#stable_files[@]}"
         log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."
 
-        # Manual trigger from crossrun.sh always proceeds to FINAL,
-        # even if SKIP_FINAL_QUANT is set.
         if [[ -f "$TRIGGER_FILE" ]]; then
             log "Manual trigger detected (crossrun.sh). Proceeding to final quantitation."
             rm -f "$TRIGGER_FILE"

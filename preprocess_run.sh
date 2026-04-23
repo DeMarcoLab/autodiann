@@ -29,6 +29,12 @@ mkdir -p "$FILE_OUT_DIR"
 # Shared temp dir — quant files written here are picked up by gen_empirical.sh
 mkdir -p "$OUT_DIR/temp"
 
+WINDOW_ARG=""
+[[ -n "$SCAN_WINDOW" ]] && WINDOW_ARG="--window $SCAN_WINDOW"
+
+MZ_ARG=""
+[[ -n "$MZ_ERROR" ]] && MZ_ARG="--mass-acc $MZ_ERROR"
+
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
@@ -41,6 +47,8 @@ diann-linux \
     --temp "$OUT_DIR/temp" \
     --threads "$THREADS" \
     --verbose 2 \
+    $WINDOW_ARG \
+    $MZ_ARG \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms \
