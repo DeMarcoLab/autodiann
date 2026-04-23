@@ -44,7 +44,8 @@ diann-linux \
     --temp "$OUT_DIR/.opt_params_temp" \
     --threads "$THREADS" \
     --verbose 2 \
-    --unrelated-runs \
+    --individual-mass-acc \
+    --individual-windows \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms
