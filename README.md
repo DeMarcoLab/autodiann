@@ -21,6 +21,7 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `final_quant.sh` | Final MBR + quantitation matrices |
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
+| `autooffload.sh` | Polls a directory and copies stable files to a destination |
 
 ## Quick start
 
@@ -177,3 +178,16 @@ The pipeline stores its state in `OUT_DIR/.autodiann_state/`. On restart (e.g. a
 - Files in `PROCESSED_LIST` whose `.quant` files are missing (deleted after a crash) are re-queued for `process_run.sh` before the final step runs
 
 To restart cleanly from scratch, set `RERUN_FROM_SCRATCH=true` in the config and resubmit.
+
+## Offloading files
+
+`autooffload.sh` can mirror stable files from one directory to another — useful for copying raw files off an instrument PC or from a staging area before or alongside an autodiann run.
+
+```bash
+bash autodiann/autooffload.sh <dest>           # copy stable files from cwd to <dest>
+bash autodiann/autooffload.sh <src> <dest>     # copy stable files from <src> to <dest>
+```
+
+It uses the same stability criterion as autodiann (size unchanged between polls, mtime ≥ `FILE_STABLE_SECS` old) and copies with `rsync --partial` so interrupted transfers resume cleanly. State is stored in `<dest>/.autooffload_state/`; restarting the script skips files already copied.
+
+`POLL_INTERVAL` and `FILE_STABLE_SECS` are set at the top of `autooffload.sh`. The script runs until interrupted with Ctrl-C.
