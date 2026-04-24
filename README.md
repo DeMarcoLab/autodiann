@@ -21,7 +21,8 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `final_quant.sh` | Final MBR + quantitation matrices |
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
-| `autooffload.sh` | Polls a directory and copies stable files to a destination |
+| `autooffload.sh` | Polls a directory and copies stable files to a destination (Linux/macOS) |
+| `autooffload.ps1` | Windows equivalent (PowerShell) |
 
 ## Quick start
 
@@ -190,4 +191,19 @@ bash autodiann/autooffload.sh <src> <dest>     # copy stable files from <src> to
 
 It uses the same stability criterion as autodiann (size unchanged between polls, mtime ≥ `FILE_STABLE_SECS` old) and copies with `rsync --partial` so interrupted transfers resume cleanly. State is stored in `<dest>/.autooffload_state/`; restarting the script skips files already copied.
 
-`POLL_INTERVAL` and `FILE_STABLE_SECS` are set at the top of `autooffload.sh`. The script runs until interrupted with Ctrl-C.
+`POLL_INTERVAL` and `FILE_STABLE_SECS` are set at the top of each script. Both run until interrupted with Ctrl-C.
+
+### Windows (`autooffload.ps1`)
+
+Copy `autooffload.ps1` to the instrument PC and run it from PowerShell:
+
+```powershell
+.\autooffload.ps1 D:\dest
+.\autooffload.ps1 C:\src D:\dest
+```
+
+If the execution policy blocks unsigned scripts, run with:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File autooffload.ps1 D:\dest
+```
