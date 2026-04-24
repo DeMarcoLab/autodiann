@@ -303,7 +303,7 @@ resolve_lib_for_runs() {
         LIB_FOR_RUNS="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
         log "USE_INSILICO_FOR_RUNS=true: using in silico library for per-run and final steps"
     else
-        LIB_FOR_RUNS="$OUT_DIR/library-empirical.predicted.speclib"
+        LIB_FOR_RUNS="$OUT_DIR/library-empirical.parquet"
     fi
 }
 
@@ -337,7 +337,6 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
 
     # Empirical library and all DIA-NN output reports
     rm -f "$OUT_DIR/library-empirical.parquet" \
-          "$OUT_DIR/library-empirical.predicted.speclib" \
           "$OUT_DIR/report-empirical.parquet" \
           "$OUT_DIR/preprocess_report.parquet" \
           "$OUT_DIR/runs/report.parquet"
