@@ -1,0 +1,179 @@
+# autodiann
+
+Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits itself to Slurm, polls a raw file directory as files arrive, and runs DIA-NN in the correct sequence without manual intervention.
+
+## Requirements
+
+- DIA-NN 2.2.0 (`dia-nn/2.2.0` Lmod module)
+- Slurm
+- Bash 4.2+
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `autodiann.conf` | All user-facing configuration |
+| `autodiann.sh` | Orchestrator; self-submits to Slurm, runs the full pipeline |
+| `opt_params.sh` | Parameter optimisation (`--unrelated-runs`) |
+| `preprocess_run.sh` | Per-run first-pass search with in silico library |
+| `gen_empirical.sh` | Empirical spectral library generation |
+| `process_run.sh` | Per-run search with empirical (or in silico) library |
+| `final_quant.sh` | Final MBR + quantitation matrices |
+| `gen_insilico.sh` | In silico library generation from FASTA (optional) |
+| `crossrun.sh` | Manually triggers final quantitation from the command line |
+
+## Quick start
+
+1. Copy `autodiann.conf` to your analysis directory and edit it (paths, file counts, Slurm resources).
+2. From that directory, run:
+
+```bash
+bash /path/to/autodiann/autodiann.sh
+```
+
+The script reads the config, `exec sbatch`s itself with the configured resources, and exits. The Slurm job runs the pipeline to completion.
+
+The config file path can also be passed explicitly:
+
+```bash
+bash autodiann/autodiann.sh /path/to/autodiann.conf
+```
+
+## Pipeline stages
+
+```
+INIT
+ └─ (optional) generate in silico library from FASTA
+ └─ if SCAN_WINDOW + MZ_ERROR already set: skip to WAITING_FOR_EMP
+
+WAITING_FOR_PARAMS
+ └─ poll until PARAM_OPT_MIN_FILES stable raw files present
+ └─ run opt_params.sh (--unrelated-runs, --individual-mass-acc, --individual-windows)
+ └─ parse "Averaged recommended settings" → set SCAN_WINDOW, MZ_ERROR, MS1_ERROR
+
+WAITING_FOR_EMP
+ └─ pre-process all stable files with in silico library (fixed params)
+    writing .quant files to OUT_DIR/temp/
+ └─ once EMP_LIB_MIN_FILES files pre-processed:
+    run gen_empirical.sh on the largest EMP_LIB_MIN_FILES files
+    (reuses .quant files via --use-quant)
+
+PROCESSING
+ └─ poll; process all newly-stable files with LIB_FOR_RUNS
+    writing .quant files to OUT_DIR/runs/temp/
+ └─ advance to FINAL when TOTAL_FILES_EXPECTED reached
+    (or crossrun.sh trigger received)
+
+FINAL
+ └─ run final_quant.sh across all processed files
+    (MBR + quantitation matrices, FASTA for protein inference)
+    reads .quant files from OUT_DIR/runs/temp/
+
+DONE
+ └─ results written to OUT_DIR/final/
+```
+
+A raw file is considered stable only when its size is unchanged between two consecutive polls and its mtime is at least `FILE_STABLE_SECS` old. This prevents partially-transferred files from being processed.
+
+## Output
+
+| Path | Contents |
+|---|---|
+| `OUT_DIR/final/report.parquet` | Main cross-run report |
+| `OUT_DIR/final/report.pr_matrix.tsv` | Precursor-level quantitation matrix |
+| `OUT_DIR/final/report.pg_matrix.tsv` | Protein group quantitation matrix |
+| `OUT_DIR/library-empirical.parquet` | Empirical spectral library |
+| `OUT_DIR/runs/report.parquet` | Per-run report (no MBR; diagnostic) |
+| `OUT_DIR/autodiann_<jobid>.log` | Full Slurm log |
+
+## Configuration reference
+
+### Paths
+
+| Parameter | Description |
+|---|---|
+| `FASTA` | Primary proteome FASTA |
+| `EXTRA_FASTAS` | Additional FASTAs (e.g. contaminant database); space-separated |
+| `CONT_QUANT_EXCLUDE` | Protein ID prefix excluded from quantitation (e.g. `cRAP-`) |
+| `RAW_DIR` | Directory watched for incoming raw files |
+| `OUT_DIR` | Output directory for this analysis |
+| `INSILICO_LIB_DIR` | Directory containing (or to receive) the in silico library |
+
+### Pipeline mode flags
+
+| Parameter | Default | Description |
+|---|---|---|
+| `GENERATE_INSILICO` | `false` | Generate in silico library from FASTA before anything else |
+| `USE_INSILICO_FOR_RUNS` | `false` | Use in silico library for per-run processing and final quantitation instead of the empirical library |
+| `SKIP_FINAL_QUANT` | `false` | Exit after per-run processing; skip MBR + matrices |
+| `RERUN_FINAL_ONLY` | `false` | Skip straight to final MBR + quantitation using all currently valid files |
+| `RERUN_FROM_SCRATCH` | `false` | Wipe all intermediate outputs and restart from step 1 (in silico library preserved) |
+
+Set `RERUN_FROM_SCRATCH` back to `false` immediately after submitting — otherwise a Slurm restart would wipe progress again.
+
+### Raw file filtering
+
+| Parameter | Default | Description |
+|---|---|---|
+| `WHITELIST` | _(empty)_ | Only process files whose names contain one of these substrings (space-separated). Empty = accept all. |
+| `BLACKLIST` | `test blank wash` | Skip files whose names contain any of these substrings. Ignored for whitelisted files. |
+
+### Thresholds
+
+| Parameter | Default | Description |
+|---|---|---|
+| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation |
+| `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation |
+| `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached |
+
+### Search parameters
+
+`QVALUE`, `MIN/MAX_PEP_LEN`, `MIN/MAX_PR_MZ`, `MIN/MAX_PR_CHARGE`, `MIN/MAX_FR_MZ`, `MISSED_CLEAVAGES`, `VAR_MODS`, `MOD_FLAGS` — passed directly to `diann-linux`.
+
+### Scan window and mass accuracy
+
+| Parameter | Description |
+|---|---|
+| `SCAN_WINDOW` | Scan window radius. Leave blank to infer from parameter optimisation log. |
+| `MZ_ERROR` | MS2 mass accuracy (ppm). Leave blank to infer. |
+| `MS1_ERROR` | MS1 mass accuracy (ppm). Leave blank to infer. |
+
+If both `SCAN_WINDOW` and `MZ_ERROR` are set in the config, the parameter optimisation step is skipped entirely.
+
+### Slurm settings
+
+| Parameter | Default | Description |
+|---|---|---|
+| `SLURM_PARTITION` | `research` | Partition to submit to |
+| `CPUS` | `40` | CPUs per task |
+| `MEM_PER_CPU` | `8g` | Memory per CPU |
+| `TIME_LIMIT` | `7-00:00:00` | Wall time |
+| `THREADS_OVERRIDE` | _(empty)_ | Fix DIA-NN thread count; default is `CPUS × 2` |
+
+### Polling
+
+| Parameter | Default | Description |
+|---|---|---|
+| `POLL_INTERVAL` | `120` | Seconds between scans of `RAW_DIR` |
+| `FILE_STABLE_SECS` | `120` | Minimum mtime age for a file to be considered complete. Should be ≥ `POLL_INTERVAL`. |
+
+## Manually triggering final quantitation
+
+If you want to run the final step before `TOTAL_FILES_EXPECTED` is reached (e.g. the experiment ended early):
+
+```bash
+bash autodiann/crossrun.sh
+```
+
+Run from the directory containing `autodiann.conf`. The running Slurm job picks up the trigger on its next poll cycle. Setting `SKIP_FINAL_QUANT=true` does not prevent a `crossrun.sh` trigger.
+
+## Crash recovery
+
+The pipeline stores its state in `OUT_DIR/.autodiann_state/`. On restart (e.g. after a Slurm job timeout or node failure):
+
+- The phase is read from `phase` and the pipeline resumes from where it left off
+- Previously inferred scan window and mass accuracy are recovered from the parameter optimisation and empirical library logs
+- Empty `.quant` files left by an interrupted DIA-NN batch are deleted automatically
+- Files in `PROCESSED_LIST` whose `.quant` files are missing (deleted after a crash) are re-queued for `process_run.sh` before the final step runs
+
+To restart cleanly from scratch, set `RERUN_FROM_SCRATCH=true` in the config and resubmit.
