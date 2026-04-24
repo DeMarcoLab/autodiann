@@ -38,15 +38,21 @@ MS1_ARG=""
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
-mkdir -p "$OUT_DIR/final/temp"
+FASTA_ARGS="--fasta $FASTA"
+for _f in $EXTRA_FASTAS; do
+    FASTA_ARGS="$FASTA_ARGS --fasta $_f"
+done
+
+mkdir -p "$OUT_DIR/final" "$OUT_DIR/runs/temp"
 
 # shellcheck disable=SC2086
 diann-linux \
     $FILE_ARGS \
+    $FASTA_ARGS \
     --lib "$LIB_FOR_RUNS" \
     --qvalue "$QVALUE" \
     --out "$OUT_DIR/final/report.parquet" \
-    --temp "$OUT_DIR/final/temp" \
+    --temp "$OUT_DIR/runs/temp" \
     --threads "$THREADS" \
     --verbose 2 \
     --matrices \

@@ -322,6 +322,13 @@ log "autodiann.sh starting. Config: $CONF"
 log "RAW_DIR=$RAW_DIR  OUT_DIR=$OUT_DIR  THREADS=$THREADS"
 mkdir -p "$OUT_DIR"
 
+# Recover params inferred during a previous run so that a restart doesn't
+# overwrite SCAN_WINDOW / MZ_ERROR / MS1_ERROR / LIB_FOR_RUNS with the blank
+# defaults from the config file. Safe no-op on the very first run.
+infer_params_from_log
+resolve_lib_for_runs
+write_env_file
+
 # ---- RERUN_FROM_SCRATCH override -------------------------------------------
 
 if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
@@ -358,6 +365,36 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
     MS1_ERROR="${MS1_ERROR:-}"
 
     log "Scratch reset complete."
+fi
+
+# ---- Revalidate PROCESSED_LIST against existing quant files ----------------
+# Quant files deleted by the startup cleanup (empty after a crash) were not
+# yet regenerated because the files were already in PROCESSED_LIST. Remove
+# those entries so process_run.sh re-runs them. If the pipeline has already
+# advanced to FINAL or DONE, reset to PROCESSING so re-processing happens
+# before the final step.
+
+if [[ "$RERUN_FINAL_ONLY" != "true" && -s "$PROCESSED_LIST" ]]; then
+    _pruned=0
+    _tmp_pl=$(mktemp "$STATE_DIR/.proclist.XXXXXX")
+    while IFS= read -r f; do
+        base=$(basename "$f")
+        if [[ -s "$OUT_DIR/runs/temp/${base}.quant" ]]; then
+            echo "$f" >> "$_tmp_pl"
+        else
+            log "Quant missing for $base — will re-process."
+            _pruned=1
+        fi
+    done < "$PROCESSED_LIST"
+    if [[ $_pruned -eq 1 ]]; then
+        mv "$_tmp_pl" "$PROCESSED_LIST"
+        _cur=$(get_phase)
+        if [[ "$_cur" == "FINAL" || "$_cur" == "DONE" ]]; then
+            set_phase "PROCESSING"
+        fi
+    else
+        rm -f "$_tmp_pl"
+    fi
 fi
 
 # ---- RERUN_FINAL_ONLY override ---------------------------------------------
