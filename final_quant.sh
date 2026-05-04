@@ -6,8 +6,10 @@
 
 set -euo pipefail
 
+_env_file="${2:-${AUTODIANN_ENV_FILE:-}}"
+: "${_env_file:?AUTODIANN_ENV_FILE not set — run via autodiann.sh, or export AUTODIANN_ENV_FILE=/path/to/.autodiann_state/diann_env.sh}"
 # shellcheck source=/dev/null
-source "$AUTODIANN_ENV_FILE"
+source "$_env_file"
 
 # ml is a shell function and is not inherited by bash subprocesses; re-init.
 if ! command -v ml &>/dev/null; then

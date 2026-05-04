@@ -605,7 +605,7 @@ while true; do
         cp "$PROCESSED_LIST" "$FINAL_FILE_LIST"
         n_final=$(wc -l < "$FINAL_FILE_LIST")
         log "Running final MBR + quantitation ($n_final files)..."
-        bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST"
+        bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST" "$ENV_FILE"
         set_phase "DONE"
         continue
         ;;
