@@ -218,9 +218,10 @@ file_is_valid() {
 get_valid_files() {
     while IFS= read -r -d '' f; do
         file_is_valid "$f" && echo "$f"
-    done < <(find "$RAW_DIR" -maxdepth 1 -type f \( \
-        -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" -o -name "*.d" \
-    \) -print0 | sort -z)
+    done < <(find "$RAW_DIR" \
+        \( -type d -name "*.d" -print0 -prune \) \
+        -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print0 \) \
+    | sort -z)
 }
 
 get_stable_files() {
