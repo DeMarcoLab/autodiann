@@ -90,6 +90,7 @@ RERUN_FINAL_ONLY="${RERUN_FINAL_ONLY:-false}"
 RERUN_FROM_SCRATCH="${RERUN_FROM_SCRATCH:-false}"
 PARAM_OPT_MIN_FILES="${PARAM_OPT_MIN_FILES:-5}"
 EMP_LIB_MIN_FILES="${EMP_LIB_MIN_FILES:-6}"
+EMP_LIB_SUBSET_ONLY="${EMP_LIB_SUBSET_ONLY:-false}"
 TOTAL_FILES_EXPECTED="${TOTAL_FILES_EXPECTED:-24}"
 POLL_INTERVAL="${POLL_INTERVAL:-120}"
 QVALUE="${QVALUE:-0.01}"
@@ -503,10 +504,19 @@ while true; do
     WAITING_FOR_EMP)
         mapfile -t stable_files < <(get_stable_files)
 
-        # Collect all stable files not yet pre-processed and run them in one
-        # DIA-NN call so the library is loaded only once.
+        # When EMP_LIB_SUBSET_ONLY is set, restrict pre-processing to the
+        # EMP_LIB_MIN_FILES largest files so the empirical-lib phase mirrors
+        # the parameter-optimisation step's file-count behaviour.
+        if [[ "$EMP_LIB_SUBSET_ONLY" == "true" && ${#stable_files[@]} -gt $EMP_LIB_MIN_FILES ]]; then
+            mapfile -t candidate_files < <(top_n_by_size "$EMP_LIB_MIN_FILES" "${stable_files[@]}")
+        else
+            candidate_files=("${stable_files[@]}")
+        fi
+
+        # Collect files not yet pre-processed and run them in one DIA-NN call
+        # so the library is loaded only once.
         mapfile -t to_preprocess < <(
-            for f in "${stable_files[@]}"; do
+            for f in "${candidate_files[@]}"; do
                 grep -qxF "$f" "$PREPROCESS_LIST" || echo "$f"
             done
         )
@@ -523,11 +533,11 @@ while true; do
 
         if [[ $n_stable -ge $EMP_LIB_MIN_FILES ]]; then
             EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
-            if [[ $n_stable -gt $EMP_LIB_MIN_FILES ]]; then
-                log "Selecting top $EMP_LIB_MIN_FILES files by size from $n_stable available."
-                mapfile -t emp_files < <(top_n_by_size "$EMP_LIB_MIN_FILES" "${stable_files[@]}")
+            if [[ ${#candidate_files[@]} -gt $EMP_LIB_MIN_FILES ]]; then
+                log "Selecting top $EMP_LIB_MIN_FILES files by size from ${#candidate_files[@]} available."
+                mapfile -t emp_files < <(top_n_by_size "$EMP_LIB_MIN_FILES" "${candidate_files[@]}")
             else
-                emp_files=("${stable_files[@]}")
+                emp_files=("${candidate_files[@]}")
             fi
             printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
             set_phase "EMP_RUNNING"
