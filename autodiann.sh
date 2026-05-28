@@ -529,7 +529,7 @@ while true; do
         fi
 
         n_stable="${#stable_files[@]}"
-        log "WAITING_FOR_EMP: $n_stable / $EMP_LIB_MIN_FILES stable files pre-processed."
+        log "WAITING_FOR_EMP: $n_stable / $EMP_LIB_MIN_FILES stable files present."
 
         if [[ $n_stable -ge $EMP_LIB_MIN_FILES ]]; then
             EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
@@ -540,13 +540,19 @@ while true; do
                 emp_files=("${candidate_files[@]}")
             fi
             printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
-            set_phase "EMP_RUNNING"
-            log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
-            bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
-                2>&1 | tee "$STATE_DIR/empirical.log"
-            infer_params_from_log
-            resolve_lib_for_runs
-            write_env_file
+            if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
+                log "USE_INSILICO_FOR_RUNS=true: skipping empirical library generation."
+                resolve_lib_for_runs
+                write_env_file
+            else
+                set_phase "EMP_RUNNING"
+                log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
+                bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
+                    2>&1 | tee "$STATE_DIR/empirical.log"
+                infer_params_from_log
+                resolve_lib_for_runs
+                write_env_file
+            fi
             set_phase "PROCESSING"
             continue
         fi
@@ -560,12 +566,18 @@ while true; do
             set_phase "WAITING_FOR_EMP"
             continue
         fi
-        log "Restarting empirical library generation (reusing available .quant files)..."
-        bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
-            2>&1 | tee "$STATE_DIR/empirical.log"
-        infer_params_from_log
-        resolve_lib_for_runs
-        write_env_file
+        if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
+            log "USE_INSILICO_FOR_RUNS=true: skipping empirical library generation."
+            resolve_lib_for_runs
+            write_env_file
+        else
+            log "Restarting empirical library generation (reusing available .quant files)..."
+            bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
+                2>&1 | tee "$STATE_DIR/empirical.log"
+            infer_params_from_log
+            resolve_lib_for_runs
+            write_env_file
+        fi
         set_phase "PROCESSING"
         continue
         ;;
