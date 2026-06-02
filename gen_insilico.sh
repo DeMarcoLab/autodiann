@@ -24,6 +24,9 @@ for f in $EXTRA_FASTAS; do
     FASTA_ARGS="$FASTA_ARGS --fasta $f"
 done
 
+CUT_ARG=""
+[[ -n "$ENZYME" ]] && CUT_ARG="--cut $ENZYME"
+
 mkdir -p "$INSILICO_LIB_DIR"
 
 # shellcheck disable=SC2086
@@ -34,6 +37,7 @@ diann-linux \
     --fasta-search \
     --predictor \
     --missed-cleavages "$MISSED_CLEAVAGES" \
+    $CUT_ARG \
     --var-mods "$VAR_MODS" \
     --min-pep-len "$MIN_PEP_LEN" \
     --max-pep-len "$MAX_PEP_LEN" \

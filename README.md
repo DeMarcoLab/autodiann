@@ -130,7 +130,17 @@ Set `RERUN_FROM_SCRATCH` back to `false` immediately after submitting — otherw
 
 ### Search parameters
 
-`QVALUE`, `MIN/MAX_PEP_LEN`, `MIN/MAX_PR_MZ`, `MIN/MAX_PR_CHARGE`, `MIN/MAX_FR_MZ`, `MISSED_CLEAVAGES`, `VAR_MODS`, `MOD_FLAGS` — passed directly to `diann-linux`.
+| Parameter | Default | Description |
+|---|---|---|
+| `QVALUE` | `0.01` | Q-value threshold |
+| `MIN_PEP_LEN` / `MAX_PEP_LEN` | `7` / `52` | Peptide length range |
+| `MIN_PR_MZ` / `MAX_PR_MZ` | `300` / `1800` | Precursor m/z range |
+| `MIN_PR_CHARGE` / `MAX_PR_CHARGE` | `1` / `4` | Precursor charge range |
+| `MIN_FR_MZ` / `MAX_FR_MZ` | `200` / `1800` | Fragment m/z range |
+| `MISSED_CLEAVAGES` | `2` | Maximum missed cleavages (in silico library generation only) |
+| `ENZYME` | _(empty)_ | Cleavage rules passed to `--cut`. Empty = DIA-NN default (trypsin). Use DIA-NN cut-site syntax, e.g. `K*,R*` for trypsin, `K*,R*;!*P` to additionally exclude cuts before proline, or `*` for non-specific digestion. Applied during in silico library generation. |
+| `VAR_MODS` | `5` | Maximum variable modifications per peptide |
+| `MOD_FLAGS` | _(see conf)_ | Fixed and variable modification flags passed verbatim to `diann-linux` |
 
 ### Scan window and mass accuracy
 
