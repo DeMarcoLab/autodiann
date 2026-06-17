@@ -52,6 +52,8 @@ for _f in ${EXTRA_FASTAS:-}; do
 done
 EXTRA_FASTAS="${EXTRA_FASTAS_EXP# }"
 
+SMTP_PASSWORD_FILE=$(expand "${SMTP_PASSWORD_FILE:-}")
+
 # ---------------------------------------------------------------------------
 # Self-submission
 # ---------------------------------------------------------------------------
@@ -162,6 +164,7 @@ FASTA='$FASTA'
 EXTRA_FASTAS='$EXTRA_FASTAS'
 CONT_QUANT_EXCLUDE='$CONT_QUANT_EXCLUDE'
 INSILICO_LIB_DIR='$INSILICO_LIB_DIR'
+RAW_DIR='$RAW_DIR'
 OUT_DIR='$OUT_DIR'
 LIB_FOR_RUNS='$LIB_FOR_RUNS'
 QVALUE='$QVALUE'
@@ -181,6 +184,13 @@ SCAN_WINDOW='$SCAN_WINDOW'
 MZ_ERROR='$MZ_ERROR'
 MS1_ERROR='$MS1_ERROR'
 THREADS='$THREADS'
+NOTIFY_EMAIL='${NOTIFY_EMAIL:-}'
+SMTP_HOST='${SMTP_HOST:-}'
+SMTP_PORT='${SMTP_PORT:-587}'
+SMTP_USER='${SMTP_USER:-}'
+SMTP_PASSWORD='${SMTP_PASSWORD:-}'
+SMTP_PASSWORD_FILE='$SMTP_PASSWORD_FILE'
+SMTP_FROM='${SMTP_FROM:-}'
 EOF
 }
 
@@ -438,6 +448,8 @@ fi
 
 # ---- Main polling loop -----------------------------------------------------
 
+PIPELINE_START=$(date '+%Y-%m-%dT%H:%M:%S')
+
 while true; do
     phase=$(get_phase)
 
@@ -630,6 +642,8 @@ while true; do
         n_final=$(wc -l < "$FINAL_FILE_LIST")
         log "Running final MBR + quantitation ($n_final files)..."
         bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST" "$ENV_FILE"
+        python3 "$SCRIPT_DIR/email_notify.py" "$ENV_FILE" "$n_final" "$PIPELINE_START" \
+            || log "WARNING: email notification failed (non-fatal)"
         set_phase "DONE"
         continue
         ;;
