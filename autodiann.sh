@@ -202,6 +202,22 @@ write_env_file
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
+# Send a pipeline notification email. Checkpoint events (all except
+# pipeline_done) are suppressed when VERBOSE_NOTIFICATIONS=false.
+send_notify() {
+    local event="$1"; shift
+    if [[ "$event" != "pipeline_done" && "${VERBOSE_NOTIFICATIONS:-true}" != "true" ]]; then
+        return 0
+    fi
+    python3 "$SCRIPT_DIR/email_notify.py" \
+        --env "$ENV_FILE" \
+        --event "$event" \
+        --start "$PIPELINE_START" \
+        --thread-file "$STATE_DIR/email_thread_id" \
+        "$@" \
+        || log "WARNING: email notification failed (non-fatal)"
+}
+
 # ---------------------------------------------------------------------------
 # File filtering and stability
 # ---------------------------------------------------------------------------
@@ -486,6 +502,7 @@ while true; do
                     "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
             fi
             write_env_file
+            send_notify opt_done
             set_phase "WAITING_FOR_EMP"
             continue
         fi
@@ -509,6 +526,7 @@ while true; do
                 "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
         fi
         write_env_file
+        send_notify opt_done
         set_phase "WAITING_FOR_EMP"
         continue
         ;;
@@ -565,6 +583,7 @@ while true; do
                 infer_params_from_log
                 resolve_lib_for_runs
                 write_env_file
+                send_notify emp_done
             fi
             set_phase "PROCESSING"
             continue
@@ -590,6 +609,7 @@ while true; do
             infer_params_from_log
             resolve_lib_for_runs
             write_env_file
+            send_notify emp_done
         fi
         set_phase "PROCESSING"
         continue
@@ -620,6 +640,7 @@ while true; do
         if [[ -f "$TRIGGER_FILE" ]]; then
             log "Manual trigger detected (crossrun.sh). Proceeding to final quantitation."
             rm -f "$TRIGGER_FILE"
+            send_notify processing_done --n-files "$n_stable"
             set_phase "FINAL"
             continue
         fi
@@ -629,6 +650,7 @@ while true; do
                 log "All files processed. SKIP_FINAL_QUANT=true — skipping final step."
                 set_phase "DONE"
             else
+                send_notify processing_done --n-files "$n_stable"
                 set_phase "FINAL"
             fi
             continue
@@ -642,8 +664,7 @@ while true; do
         n_final=$(wc -l < "$FINAL_FILE_LIST")
         log "Running final MBR + quantitation ($n_final files)..."
         bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST" "$ENV_FILE"
-        python3 "$SCRIPT_DIR/email_notify.py" "$ENV_FILE" "$n_final" "$PIPELINE_START" \
-            || log "WARNING: email notification failed (non-fatal)"
+        send_notify pipeline_done --n-files "$n_final"
         set_phase "DONE"
         continue
         ;;

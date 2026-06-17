@@ -7,6 +7,7 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 - DIA-NN 2.2.0 (`dia-nn/2.2.0` Lmod module)
 - Slurm
 - Bash 4.2+
+- Python 3 (standard library only; required for email notifications)
 
 ## Files
 
@@ -21,6 +22,8 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `final_quant.sh` | Final MBR + quantitation matrices |
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
+| `email_notify.py` | Sends pipeline checkpoint emails via SMTP |
+| `email_template.txt` | Plain-text email template (edit to customise message content) |
 | `autooffload.sh` | Polls a directory and copies stable files to a destination (Linux/macOS) |
 | `autooffload.ps1` | Windows equivalent (PowerShell) |
 
@@ -168,6 +171,42 @@ If both `SCAN_WINDOW` and `MZ_ERROR` are set in the config, the parameter optimi
 |---|---|---|
 | `POLL_INTERVAL` | `120` | Seconds between scans of `RAW_DIR` |
 | `FILE_STABLE_SECS` | `120` | Minimum mtime age for a file to be considered complete. Should be ≥ `POLL_INTERVAL`. |
+
+### Email notifications
+
+| Parameter | Default | Description |
+|---|---|---|
+| `NOTIFY_EMAIL` | _(empty)_ | Recipient address. Leave blank to disable all notifications. |
+| `SMTP_HOST` | _(empty)_ | Outgoing SMTP server (e.g. `smtp.office365.com`) |
+| `SMTP_PORT` | `587` | SMTP submission port (STARTTLS) |
+| `SMTP_USER` | _(empty)_ | SMTP login username (usually your full email address) |
+| `SMTP_FROM` | _(empty)_ | From address; defaults to `SMTP_USER` if blank |
+| `SMTP_PASSWORD_FILE` | _(empty)_ | Path to a file containing only the SMTP password. Defaults to `smtp_password` in the scripts directory if that file exists. |
+| `SMTP_PASSWORD` | _(empty)_ | Inline password fallback; ignored when a password file is present. |
+| `VERBOSE_NOTIFICATIONS` | `true` | Send checkpoint emails at each major stage. Set to `false` to receive only the final completion email. |
+
+Notifications are sent at four points (subject to `VERBOSE_NOTIFICATIONS`):
+
+| Event | Condition | Subject |
+|---|---|---|
+| `params ready` | Parameter optimisation complete | `autodiann [params ready]: <run>` |
+| `library ready` | Empirical library generation complete | `autodiann [library ready]: <run>` |
+| `processing done` | All per-run files processed; starting final cross-run quantitation | `autodiann [processing done]: <run>` |
+| `done` | Pipeline complete | `autodiann [done]: <run>` |
+
+Checkpoint emails (all except `done`) are suppressed when `VERBOSE_NOTIFICATIONS=false`. All emails in a single pipeline run are threaded as one conversation in your mail client.
+
+#### SMTP password file
+
+The recommended approach for shared installations is to store the password in a file alongside the scripts rather than in the config:
+
+```bash
+echo 'your_app_password' > /path/to/autodiann/smtp_password
+chmod 640 /path/to/autodiann/smtp_password
+chgrp <labgroup> /path/to/autodiann/smtp_password
+```
+
+`smtp_password` is gitignored and takes precedence over `SMTP_PASSWORD` in the config. A path override can be set via `SMTP_PASSWORD_FILE`. For Microsoft 365 accounts with MFA, generate an app password at [myaccount.microsoft.com](https://myaccount.microsoft.com) → Security info → App password.
 
 ## Manually triggering final quantitation
 
