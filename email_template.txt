@@ -1,0 +1,13 @@
+Subject: autodiann [{event_label}]: {run_name}
+
+{event_description}
+{extra_details}
+Run:      {run_name}
+Raw data: {raw_dir}
+Results:  {out_dir}/final/
+Files:    {n_files}
+Time:     {timestamp}
+Duration: {duration}
+
+--
+autodiann automated DIA-NN pipeline
