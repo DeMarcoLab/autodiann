@@ -209,6 +209,11 @@ send_notify() {
     if [[ "$event" != "pipeline_done" && "${VERBOSE_NOTIFICATIONS:-true}" != "true" ]]; then
         return 0
     fi
+    if [[ -z "$ENV_FILE" ]]; then
+        log "WARNING: ENV_FILE not set, skipping notification"
+        return 1
+    fi
+    log "Sending notification: event=$event, env=$ENV_FILE, start=$PIPELINE_START"
     python3 "$SCRIPT_DIR/email_notify.py" \
         --env "$ENV_FILE" \
         --event "$event" \
