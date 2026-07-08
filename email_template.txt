@@ -1,6 +1,6 @@
-Subject: autodiann [{event_label}]: {run_name}
+Subject: autodiann: {run_name}
 
-{event_description}
+[{event_label}] {event_description}
 {extra_details}
 Run:      {run_name}
 Raw data: {raw_dir}

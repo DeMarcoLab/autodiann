@@ -17,7 +17,9 @@
 #   4. PROCESSING: reprocess every file with LIB_FOR_RUNS (empirical or in silico)
 #      using fixed params. Fresh .quant files, no MBR.
 #   5. FINAL: when TOTAL_FILES_EXPECTED files reached (or crossrun.sh triggered),
-#      run MBR + quantitation matrices across all processed files.
+#      run quantitation matrices across all processed files. Match-between-runs
+#      (MBR) is applied only if USE_MBR="true", or USE_MBR is blank and
+#      USE_INSILICO_FOR_RUNS="true".
 #
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh
@@ -87,6 +89,7 @@ SCRIPT_DIR="${AUTODIANN_SCRIPT_DIR:-$SCRIPT_DIR}"
 
 GENERATE_INSILICO="${GENERATE_INSILICO:-false}"
 USE_INSILICO_FOR_RUNS="${USE_INSILICO_FOR_RUNS:-false}"
+USE_MBR="${USE_MBR:-}"
 SKIP_FINAL_QUANT="${SKIP_FINAL_QUANT:-false}"
 RERUN_FINAL_ONLY="${RERUN_FINAL_ONLY:-false}"
 RERUN_FROM_SCRATCH="${RERUN_FROM_SCRATCH:-false}"
@@ -167,6 +170,8 @@ INSILICO_LIB_DIR='$INSILICO_LIB_DIR'
 RAW_DIR='$RAW_DIR'
 OUT_DIR='$OUT_DIR'
 LIB_FOR_RUNS='$LIB_FOR_RUNS'
+USE_INSILICO_FOR_RUNS='$USE_INSILICO_FOR_RUNS'
+USE_MBR='$USE_MBR'
 QVALUE='$QVALUE'
 MIN_PEP_LEN='$MIN_PEP_LEN'
 MAX_PEP_LEN='$MAX_PEP_LEN'

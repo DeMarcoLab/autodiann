@@ -162,15 +162,22 @@ def main():
     msg["To"] = notify_email
     msg["Message-ID"] = email.utils.make_msgid(domain="autodiann")
 
-    # Thread: reply to the first email in this pipeline run
+    # Thread: reply to every prior email sent for this pipeline run. The
+    # thread file accumulates one Message-ID per line; References carries
+    # the full chain and In-Reply-To points at the most recent message, so
+    # clients that thread strictly by header (not just Subject) still group
+    # these correctly.
     thread_file = Path(args.thread_file) if args.thread_file else None
     if thread_file:
         if thread_file.exists():
-            root_id = thread_file.read_text().strip()
-            msg["In-Reply-To"] = root_id
-            msg["References"] = root_id
+            prior_ids = [l.strip() for l in thread_file.read_text().splitlines() if l.strip()]
         else:
-            thread_file.write_text(msg["Message-ID"])
+            prior_ids = []
+        if prior_ids:
+            msg["In-Reply-To"] = prior_ids[-1]
+            msg["References"] = " ".join(prior_ids)
+        with thread_file.open("a") as f:
+            f.write(msg["Message-ID"] + "\n")
 
     msg.set_content(body)
 

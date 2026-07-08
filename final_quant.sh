@@ -1,7 +1,10 @@
 #!/bin/bash
-# final_quant.sh — full cross-run MBR + quantitation matrices
+# final_quant.sh — full cross-run quantitation matrices, optionally with
+# match-between-runs (MBR).
 # Called directly by autodiann.sh; not submitted as a separate Slurm job.
 # Reads configuration from $AUTODIANN_ENV_FILE (set by autodiann.sh).
+# MBR is enabled when USE_MBR="true", or when USE_MBR is blank and
+# USE_INSILICO_FOR_RUNS="true". Otherwise MBR is disabled.
 # $1: path to newline-delimited list of raw files
 
 set -euo pipefail
@@ -45,6 +48,18 @@ for _f in $EXTRA_FASTAS; do
     FASTA_ARGS="$FASTA_ARGS --fasta $_f"
 done
 
+# Match-between-runs (MBR): controlled by USE_MBR if explicitly set
+# ("true"/"false"); otherwise defaults to whether the in silico library is
+# being used (USE_INSILICO_FOR_RUNS).
+if [[ -n "$USE_MBR" ]]; then
+    use_mbr="$USE_MBR"
+else
+    use_mbr="${USE_INSILICO_FOR_RUNS:-false}"
+fi
+
+MBR_ARGS=""
+[[ "$use_mbr" == "true" ]] && MBR_ARGS="--reanalyse --rt-profiling"
+
 mkdir -p "$OUT_DIR/final" "$OUT_DIR/runs/temp"
 
 # shellcheck disable=SC2086
@@ -64,6 +79,5 @@ diann-linux \
     $CONT_ARG \
     $MOD_FLAGS \
     --peptidoforms \
-    --reanalyse \
     --use-quant \
-    --rt-profiling
+    $MBR_ARGS

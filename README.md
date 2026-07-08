@@ -110,7 +110,8 @@ A raw file is considered stable only when its size is unchanged between two cons
 |---|---|---|
 | `GENERATE_INSILICO` | `false` | Generate in silico library from FASTA before anything else |
 | `USE_INSILICO_FOR_RUNS` | `false` | Use in silico library for per-run processing and final quantitation instead of the empirical library |
-| `SKIP_FINAL_QUANT` | `false` | Exit after per-run processing; skip MBR + matrices |
+| `USE_MBR` | *(blank)* | Whether the final quantitation step uses match-between-runs (MBR). Blank defaults to `USE_INSILICO_FOR_RUNS` (MBR on only when the in silico library is used); set explicitly to `true`/`false` to override |
+| `SKIP_FINAL_QUANT` | `false` | Exit after per-run processing; skip final quantitation (+ MBR if enabled) |
 | `RERUN_FINAL_ONLY` | `false` | Skip straight to final MBR + quantitation using all currently valid files |
 | `RERUN_FROM_SCRATCH` | `false` | Wipe all intermediate outputs and restart from step 1 (in silico library preserved) |
 
