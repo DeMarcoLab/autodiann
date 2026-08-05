@@ -53,7 +53,9 @@ INIT
 
 WAITING_FOR_PARAMS
  └─ poll until PARAM_OPT_MIN_FILES stable raw files present
- └─ run opt_params.sh (--unrelated-runs, --individual-mass-acc, --individual-windows)
+ └─ run opt_params.sh on only the largest PARAM_OPT_MIN_FILES stable files
+    (--unrelated-runs, --individual-mass-acc, --individual-windows) — even
+    if more files are already stable, the rest are not included
  └─ parse "Averaged recommended settings" → set SCAN_WINDOW, MZ_ERROR, MS1_ERROR
 
 WAITING_FOR_EMP
@@ -109,8 +111,8 @@ A raw file is considered stable only when its size is unchanged between two cons
 | Parameter | Default | Description |
 |---|---|---|
 | `GENERATE_INSILICO` | `false` | Generate in silico library from FASTA before anything else |
-| `USE_INSILICO_FOR_RUNS` | `false` | Use in silico library for per-run processing and final quantitation instead of the empirical library |
-| `USE_MBR` | *(blank)* | Whether the final quantitation step uses match-between-runs (MBR). Blank defaults to `USE_INSILICO_FOR_RUNS` (MBR on only when the in silico library is used); set explicitly to `true`/`false` to override |
+| `USE_EMPIRICAL_FOR_RUNS` | `false` | Use empirical library for per-run processing and final quantitation instead of the in silico library. Default (`false`) uses the in silico library and skips empirical library generation entirely |
+| `USE_MBR` | *(blank)* | Whether the final quantitation step uses match-between-runs (MBR). Blank defaults to MBR on only when the in silico library is used (`USE_EMPIRICAL_FOR_RUNS=false`); set explicitly to `true`/`false` to override |
 | `SKIP_FINAL_QUANT` | `false` | Exit after per-run processing; skip final quantitation (+ MBR if enabled) |
 | `RERUN_FINAL_ONLY` | `false` | Skip straight to final MBR + quantitation using all currently valid files |
 | `RERUN_FROM_SCRATCH` | `false` | Wipe all intermediate outputs and restart from step 1 (in silico library preserved) |
@@ -128,7 +130,7 @@ Set `RERUN_FROM_SCRATCH` back to `false` immediately after submitting — otherw
 
 | Parameter | Default | Description |
 |---|---|---|
-| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation |
+| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation; the run then uses only the largest N stable files, never more, however many are stable at that point |
 | `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation |
 | `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached |
 

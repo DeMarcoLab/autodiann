@@ -4,7 +4,8 @@
 # Called directly by autodiann.sh; not submitted as a separate Slurm job.
 # Reads configuration from $AUTODIANN_ENV_FILE (set by autodiann.sh).
 # MBR is enabled when USE_MBR="true", or when USE_MBR is blank and
-# USE_INSILICO_FOR_RUNS="true". Otherwise MBR is disabled.
+# USE_EMPIRICAL_FOR_RUNS="false" (i.e. the in silico library is used).
+# Otherwise MBR is disabled.
 # $1: path to newline-delimited list of raw files
 
 set -euo pipefail
@@ -50,11 +51,13 @@ done
 
 # Match-between-runs (MBR): controlled by USE_MBR if explicitly set
 # ("true"/"false"); otherwise defaults to whether the in silico library is
-# being used (USE_INSILICO_FOR_RUNS).
+# being used (USE_EMPIRICAL_FOR_RUNS="false").
 if [[ -n "$USE_MBR" ]]; then
     use_mbr="$USE_MBR"
+elif [[ "${USE_EMPIRICAL_FOR_RUNS:-false}" == "true" ]]; then
+    use_mbr="false"
 else
-    use_mbr="${USE_INSILICO_FOR_RUNS:-false}"
+    use_mbr="true"
 fi
 
 MBR_ARGS=""

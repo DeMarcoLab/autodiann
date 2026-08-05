@@ -8,8 +8,10 @@
 # Workflow:
 #   1. (Optional) Generate in silico predicted library from FASTA
 #   2. WAITING_FOR_PARAMS: once PARAM_OPT_MIN_FILES stable files present, run a
-#      bulk search with --unrelated-runs to determine optimal scan window and
-#      mass accuracy; no .quant files saved. Skip if both params set in config.
+#      bulk search with --unrelated-runs on only the largest PARAM_OPT_MIN_FILES
+#      of those stable files (never more, even if the full dataset has already
+#      landed) to determine optimal scan window and mass accuracy; no .quant
+#      files saved. Skip if both params set in config.
 #   3. WAITING_FOR_EMP: pre-process each stable file with the in silico library
 #      (fixed params), writing .quant files to a shared temp dir.
 #      Once EMP_LIB_MIN_FILES stable files present, generate empirical library
@@ -19,7 +21,7 @@
 #   5. FINAL: when TOTAL_FILES_EXPECTED files reached (or crossrun.sh triggered),
 #      run quantitation matrices across all processed files. Match-between-runs
 #      (MBR) is applied only if USE_MBR="true", or USE_MBR is blank and
-#      USE_INSILICO_FOR_RUNS="true".
+#      USE_EMPIRICAL_FOR_RUNS="false".
 #
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh
@@ -88,7 +90,7 @@ SCRIPT_DIR="${AUTODIANN_SCRIPT_DIR:-$SCRIPT_DIR}"
 # ---------------------------------------------------------------------------
 
 GENERATE_INSILICO="${GENERATE_INSILICO:-false}"
-USE_INSILICO_FOR_RUNS="${USE_INSILICO_FOR_RUNS:-false}"
+USE_EMPIRICAL_FOR_RUNS="${USE_EMPIRICAL_FOR_RUNS:-false}"
 USE_MBR="${USE_MBR:-}"
 SKIP_FINAL_QUANT="${SKIP_FINAL_QUANT:-false}"
 RERUN_FINAL_ONLY="${RERUN_FINAL_ONLY:-false}"
@@ -170,7 +172,7 @@ INSILICO_LIB_DIR='$INSILICO_LIB_DIR'
 RAW_DIR='$RAW_DIR'
 OUT_DIR='$OUT_DIR'
 LIB_FOR_RUNS='$LIB_FOR_RUNS'
-USE_INSILICO_FOR_RUNS='$USE_INSILICO_FOR_RUNS'
+USE_EMPIRICAL_FOR_RUNS='$USE_EMPIRICAL_FOR_RUNS'
 USE_MBR='$USE_MBR'
 QVALUE='$QVALUE'
 MIN_PEP_LEN='$MIN_PEP_LEN'
@@ -338,11 +340,11 @@ infer_params_from_log() {
 }
 
 resolve_lib_for_runs() {
-    if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
-        LIB_FOR_RUNS="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
-        log "USE_INSILICO_FOR_RUNS=true: using in silico library for per-run and final steps"
-    else
+    if [[ "$USE_EMPIRICAL_FOR_RUNS" == "true" ]]; then
         LIB_FOR_RUNS="$OUT_DIR/library-empirical.parquet"
+    else
+        LIB_FOR_RUNS="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
+        log "USE_EMPIRICAL_FOR_RUNS=false: using in silico library for per-run and final steps"
     fi
 }
 
@@ -581,8 +583,8 @@ while true; do
                 emp_files=("${candidate_files[@]}")
             fi
             printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
-            if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
-                log "USE_INSILICO_FOR_RUNS=true: skipping empirical library generation."
+            if [[ "$USE_EMPIRICAL_FOR_RUNS" != "true" ]]; then
+                log "USE_EMPIRICAL_FOR_RUNS=false: skipping empirical library generation."
                 resolve_lib_for_runs
                 write_env_file
             else
@@ -608,8 +610,8 @@ while true; do
             set_phase "WAITING_FOR_EMP"
             continue
         fi
-        if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
-            log "USE_INSILICO_FOR_RUNS=true: skipping empirical library generation."
+        if [[ "$USE_EMPIRICAL_FOR_RUNS" != "true" ]]; then
+            log "USE_EMPIRICAL_FOR_RUNS=false: skipping empirical library generation."
             resolve_lib_for_runs
             write_env_file
         else
