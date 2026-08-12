@@ -134,7 +134,14 @@ def main():
         except ValueError:
             pass
 
-    run_name = Path(raw_dir).name if raw_dir else Path(out_dir).name if out_dir else "unknown"
+    # RAW_DIR may hold several space-separated directories; name the run after
+    # the first and list them all in the body.
+    raw_dirs = raw_dir.split()
+    if raw_dirs:
+        run_name = Path(raw_dirs[0]).name
+    else:
+        run_name = Path(out_dir).name if out_dir else "unknown"
+    raw_dir = ", ".join(raw_dirs)
 
     evars = event_vars(args.event, env, args.n_files, duration)
 

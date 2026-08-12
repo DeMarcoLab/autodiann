@@ -102,7 +102,7 @@ A raw file is considered stable only when its size is unchanged between two cons
 | `FASTA` | Primary proteome FASTA |
 | `EXTRA_FASTAS` | Additional FASTAs (e.g. contaminant database); space-separated |
 | `CONT_QUANT_EXCLUDE` | Protein ID prefix excluded from quantitation (e.g. `cRAP-`) |
-| `RAW_DIR` | Directory watched for incoming raw files |
+| `RAW_DIR` | Directory watched for incoming raw files; may list several directories, space-separated (see [Multiple raw directories](#multiple-raw-directories)) |
 | `OUT_DIR` | Output directory for this analysis |
 | `INSILICO_LIB_DIR` | Directory containing (or to receive) the in silico library |
 
@@ -125,6 +125,36 @@ Set `RERUN_FROM_SCRATCH` back to `false` immediately after submitting — otherw
 |---|---|---|
 | `WHITELIST` | _(empty)_ | Only process files whose names contain one of these substrings (space-separated). Empty = accept all. |
 | `BLACKLIST` | `test blank wash` | Skip files whose names contain any of these substrings. Ignored for whitelisted files. |
+
+### Multiple raw directories
+
+`RAW_DIR` accepts one or more directories, space-separated:
+
+```bash
+RAW_DIR="~/spectra/exploris1/MS-DATA/day1 ~/spectra/exploris1/MS-DATA/day2 /mnt/shared/reruns"
+```
+
+Each entry is `~`-expanded, made absolute, and searched recursively on every
+poll; entries that do not exist yet are skipped (and reported at startup) so a
+directory can be created mid-run. Overlapping or repeated entries are fine —
+each file is only counted once. Because entries are whitespace-separated,
+directory paths must not contain spaces.
+
+DIA-NN identifies runs by filename alone, and all `.quant` files for a given
+stage share one temp directory, so raw files with the same basename in different
+directories would otherwise overwrite each other's quants. autodiann detects
+this and processes the colliding files through disambiguated symlinks in
+`OUT_DIR/.autodiann_state/staged/`, named `<parent-dir>__<filename>` (a short
+path hash is inserted when the parent directory name is not itself unique).
+`OUT_DIR/.autodiann_state/staged_map.tsv` maps each staged name back to its real
+path, and the count of staged files is logged whenever it changes. Those staged
+names are what appear as run names in the DIA-NN reports and matrices; files
+with unique basenames are passed to DIA-NN by their real path and are unaffected,
+so single-directory runs behave exactly as before.
+
+Renaming the raw files so basenames are unique is still the cleaner option when
+that is possible, since it keeps report run names identical to the acquisition
+filenames.
 
 ### Thresholds
 

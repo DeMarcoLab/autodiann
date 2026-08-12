@@ -47,8 +47,25 @@ expand() { eval echo "$1"; }
 
 FASTA=$(expand "$FASTA")
 INSILICO_LIB_DIR=$(expand "$INSILICO_LIB_DIR")
-RAW_DIR=$(expand "$RAW_DIR")
 OUT_DIR=$(expand "$OUT_DIR")
+
+# RAW_DIR may name one directory or several, whitespace-separated (same
+# convention as EXTRA_FASTAS). Each entry is ~-expanded independently, so
+# directory paths must not themselves contain whitespace.
+RAW_DIRS=()
+for _d in ${RAW_DIR:-}; do
+    _d=$(expand "$_d")
+    # Absolute paths only: raw file paths end up in state files and, for
+    # duplicate basenames, in symlink targets resolved from another directory.
+    [[ "$_d" == /* ]] || _d="${SLURM_SUBMIT_DIR:-$PWD}/$_d"
+    RAW_DIRS+=("$_d")
+done
+if [[ ${#RAW_DIRS[@]} -eq 0 ]]; then
+    echo "ERROR: RAW_DIR is not set in $CONF" >&2
+    exit 1
+fi
+# Canonical space-joined form for logging and the env file.
+RAW_DIR="${RAW_DIRS[*]}"
 
 EXTRA_FASTAS_EXP=""
 for _f in ${EXTRA_FASTAS:-}; do
@@ -125,6 +142,13 @@ LIB_FOR_RUNS=""   # set after empirical library generation
 THREADS="${THREADS_OVERRIDE:-$((SLURM_CPUS_PER_TASK * 2))}"
 
 # ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+# Defined before any step that logs (e.g. the startup .quant cleanup below).
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+# ---------------------------------------------------------------------------
 # State directory and files
 # ---------------------------------------------------------------------------
 
@@ -135,6 +159,8 @@ PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"
 PROCESSED_LIST="$STATE_DIR/processed_files.txt"
 SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
 TRIGGER_FILE="$STATE_DIR/trigger_final"
+STAGE_DIR="$STATE_DIR/staged"
+STAGE_MAP="$STATE_DIR/staged_map.tsv"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
 
 STATE_FILE="$STATE_DIR/phase"
@@ -204,10 +230,8 @@ EOF
 write_env_file
 
 # ---------------------------------------------------------------------------
-# Logging
+# Notifications
 # ---------------------------------------------------------------------------
-
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
 # Send a pipeline notification email. Checkpoint events (all except
 # pipeline_done) are suppressed when VERBOSE_NOTIFICATIONS=false.
@@ -255,13 +279,101 @@ file_is_valid() {
     return 0
 }
 
+# Stand-in name for a raw file whose basename is not unique across RAW_DIRS.
+# Prefixed with the containing directory's name; $2="hash" additionally mixes in
+# a digest of the full path, for when that prefix is itself ambiguous.
+staged_name() {
+    local real="$1" mode="$2" base parent
+    base="$(basename "$real")"
+    parent="$(basename "$(dirname "$real")")"
+    parent="${parent//[^A-Za-z0-9._-]/_}"
+    if [[ "$mode" == "hash" ]]; then
+        printf '%s-%s__%s\n' "$parent" \
+            "$(printf '%s' "$real" | md5sum | cut -c1-8)" "$base"
+    else
+        printf '%s__%s\n' "$parent" "$base"
+    fi
+}
+
+# Emit one path per valid raw file found across all RAW_DIRS.
+#
+# DIA-NN keys .quant files (and report run names) on the basename alone, so
+# files that share a basename across raw directories — or across subdirectories
+# of one — would overwrite each other's quants. Such files are emitted as
+# disambiguated symlinks under $STAGE_DIR instead of their real paths. Files
+# with a unique basename are emitted unchanged, so single-directory runs (and
+# existing state files) are unaffected.
 get_valid_files() {
+    local -a roots=() dupes=()
+    local d f name flag scan ambiguous n_dupes=0
+
+    for d in "${RAW_DIRS[@]}"; do
+        [[ -d "$d" ]] && roots+=("$d")
+    done
+    [[ ${#roots[@]} -gt 0 ]] || return 0
+
+    scan=$(mktemp "$STATE_DIR/.scan.XXXXXX")
+
+    # Field 1 is the symlink-resolved path, used only to drop files reached
+    # twice via overlapping or repeated RAW_DIRS entries; field 2 is the path
+    # as found, which is what the pipeline uses.
     while IFS= read -r -d '' f; do
-        file_is_valid "$f" && echo "$f"
-    done < <(find "$RAW_DIR" \
+        file_is_valid "$f" || continue
+        printf '%s\t%s\n' "$(readlink -f "$f" 2>/dev/null || echo "$f")" "$f"
+    done < <(find "${roots[@]}" \
         \( -type d -name "*.d" -print0 -prune \) \
         -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print0 \) \
-    | sort -z)
+    | sort -z) | sort -u -t"$(printf '\t')" -k1,1 > "$scan"
+
+    # Mark each file U (basename unique across all raw dirs) or D (duplicated).
+    while IFS="$(printf '\t')" read -r flag f; do
+        if [[ "$flag" == "U" ]]; then
+            echo "$f"
+        else
+            dupes+=("$f")
+        fi
+    done < <(awk -F'\t' '
+        NR==FNR { n=split($2,p,"/"); c[p[n]]++; next }
+        { n=split($2,p,"/"); printf "%s\t%s\n", (c[p[n]]>1 ? "D" : "U"), $2 }
+    ' "$scan" "$scan")
+
+    n_dupes=${#dupes[@]}
+    if [[ $n_dupes -eq 0 ]]; then
+        rm -f "$scan"
+        return 0
+    fi
+
+    # Assign each duplicate a staged name. The directory-name prefix is enough
+    # in the common case; where it is not (identical directory names, or a
+    # subdirectory layout that maps two files to the same prefix) every file in
+    # that group falls back to the path-hash form, so the assignment depends
+    # only on the file set and not on what is already in $STAGE_DIR.
+    : > "$scan.names"
+    for f in "${dupes[@]}"; do
+        printf '%s\t%s\n' "$(staged_name "$f" plain)" "$f" >> "$scan.names"
+    done
+    ambiguous=$(awk -F'\t' '{c[$1]++} END {for (n in c) if (c[n]>1) print n}' "$scan.names")
+
+    mkdir -p "$STAGE_DIR"
+    : > "$STAGE_MAP.tmp"
+    while IFS="$(printf '\t')" read -r name f; do
+        if [[ -n "$ambiguous" ]] && grep -qxF "$name" <<<"$ambiguous"; then
+            name="$(staged_name "$f" hash)"
+        fi
+        ln -sfn "$f" "$STAGE_DIR/$name"
+        printf '%s\t%s\n' "$STAGE_DIR/$name" "$f" >> "$STAGE_MAP.tmp"
+        echo "$STAGE_DIR/$name"
+    done < "$scan.names"
+
+    # Report only when the duplicate set changes — this runs every poll, and
+    # stdout is the file list, so the notice goes to stderr.
+    if ! cmp -s "$STAGE_MAP.tmp" "$STAGE_MAP" 2>/dev/null; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] $n_dupes raw file(s) share a basename" \
+             "across RAW_DIR entries; processing them under disambiguated names in" \
+             "$STAGE_DIR (mapping: $STAGE_MAP)" >&2
+    fi
+    mv "$STAGE_MAP.tmp" "$STAGE_MAP"
+    rm -f "$scan" "$scan.names"
 }
 
 get_stable_files() {
@@ -360,7 +472,15 @@ set_phase() { echo "$1" > "$STATE_FILE"; log "Phase → $1"; }
 # ---------------------------------------------------------------------------
 
 log "autodiann.sh starting. Config: $CONF"
-log "RAW_DIR=$RAW_DIR  OUT_DIR=$OUT_DIR  THREADS=$THREADS"
+log "RAW_DIR (${#RAW_DIRS[@]} dir(s)):"
+for _d in "${RAW_DIRS[@]}"; do
+    if [[ -d "$_d" ]]; then
+        log "  $_d"
+    else
+        log "  $_d  [does not exist yet — will be picked up if created]"
+    fi
+done
+log "OUT_DIR=$OUT_DIR  THREADS=$THREADS"
 mkdir -p "$OUT_DIR"
 
 # Recover params inferred during a previous run so that a restart doesn't
@@ -394,6 +514,10 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
           "$STATE_DIR/empirical.log"  "$STATE_DIR/emp_files.txt" \
           "$STATE_DIR/diann_env.sh"
 
+    # Disambiguation symlinks for duplicate raw filenames — rebuilt on scan
+    rm -rf "$STAGE_DIR"
+    rm -f "$STAGE_MAP"
+
     # Tracking lists and phase — resets state machine to INIT
     > "$PREPROCESS_LIST"
     > "$PROCESSED_LIST"
@@ -424,6 +548,16 @@ if [[ "$RERUN_FINAL_ONLY" != "true" && -s "$PROCESSED_LIST" ]]; then
             echo "$f" >> "$_tmp_pl"
         else
             log "Quant missing for $base — will re-process."
+            # A staged file whose quant landed under the real basename means
+            # DIA-NN resolved the symlink, defeating the disambiguation.
+            if [[ -L "$f" ]]; then
+                _real_base=$(basename "$(readlink -f "$f")")
+                if [[ -s "$OUT_DIR/runs/temp/${_real_base}.quant" ]]; then
+                    log "WARNING: DIA-NN wrote ${_real_base}.quant rather than ${base}.quant —" \
+                        "it resolved the staging symlink, so raw files sharing a basename cannot be" \
+                        "disambiguated automatically. Rename the colliding files under RAW_DIR."
+                fi
+            fi
             _pruned=1
         fi
     done < "$PROCESSED_LIST"
