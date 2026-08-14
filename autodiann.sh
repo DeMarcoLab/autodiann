@@ -360,7 +360,12 @@ get_valid_files() {
         if [[ -n "$ambiguous" ]] && grep -qxF "$name" <<<"$ambiguous"; then
             name="$(staged_name "$f" hash)"
         fi
-        ln -sfn "$f" "$STAGE_DIR/$name"
+        # Only (re)create the link when it is missing or points elsewhere;
+        # relinking unconditionally would reset the link's own timestamps on
+        # every poll.
+        if [[ "$(readlink "$STAGE_DIR/$name" 2>/dev/null)" != "$f" ]]; then
+            ln -sfn "$f" "$STAGE_DIR/$name"
+        fi
         printf '%s\t%s\n' "$STAGE_DIR/$name" "$f" >> "$STAGE_MAP.tmp"
         echo "$STAGE_DIR/$name"
     done < "$scan.names"
@@ -383,9 +388,11 @@ get_stable_files() {
     tmp=$(mktemp "$STATE_DIR/.snapshot.XXXXXX")
 
     while IFS= read -r f; do
-        size=$(stat -c %s "$f" 2>/dev/null) || continue
+        # -L: staged entries are symlinks; the size/mtime that matter are the
+        # real raw file's, not the link's.
+        size=$(stat -Lc %s "$f" 2>/dev/null) || continue
         [[ $size -gt 0 ]] || continue
-        mtime=$(stat -c %Y "$f" 2>/dev/null) || continue
+        mtime=$(stat -Lc %Y "$f" 2>/dev/null) || continue
         age=$(( now - mtime ))
 
         printf '%s\t%s\n' "$f" "$size" >> "$tmp"
@@ -403,7 +410,7 @@ get_stable_files() {
 top_n_by_size() {
     local n="$1"; shift
     for f in "$@"; do
-        size=$(stat -c %s "$f" 2>/dev/null) || continue
+        size=$(stat -Lc %s "$f" 2>/dev/null) || continue
         printf '%s\t%s\n' "$size" "$f"
     done | sort -rn | head -n "$n" | cut -f2
 }
