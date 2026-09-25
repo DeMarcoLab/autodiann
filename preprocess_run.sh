@@ -58,3 +58,8 @@ diann-linux \
     $MOD_FLAGS \
     --peptidoforms \
     --use-quant
+
+# Explicit exit: prevents bash from reading this script file again after the
+# long DIA-NN call, which can fail with ESTALE ("Stale file handle") if the
+# script lives on NFS and was replaced/re-exported mid-run.
+exit 0

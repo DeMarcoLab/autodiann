@@ -56,7 +56,7 @@ RAW_DIRS=()
 for _d in ${RAW_DIR:-}; do
     _d=$(expand "$_d")
     # Absolute paths only: raw file paths end up in state files and, for
-    # duplicate basenames, in symlink targets resolved from another directory.
+    # duplicate basenames, in the staging map read from another directory.
     [[ "$_d" == /* ]] || _d="${SLURM_SUBMIT_DIR:-$PWD}/$_d"
     RAW_DIRS+=("$_d")
 done
@@ -297,11 +297,13 @@ staged_name() {
 
 # Emit one path per valid raw file found across all RAW_DIRS.
 #
-# DIA-NN keys .quant files (and report run names) on the basename alone, so
-# files that share a basename across raw directories — or across subdirectories
-# of one — would overwrite each other's quants. Such files are emitted as
-# disambiguated symlinks under $STAGE_DIR instead of their real paths. Files
-# with a unique basename are emitted unchanged, so single-directory runs (and
+# DIA-NN keys report run names (and, before 2.x, .quant files) on the basename
+# alone, so files that share a basename across raw directories — or across
+# subdirectories of one — would collide in the report and matrices. Such files
+# are emitted as disambiguated paths under $STAGE_DIR instead of their real
+# paths; those paths hold a copy of the raw file only while a DIA-NN step is
+# using it (see stage_in / stage_out — symlinks are not an option, as DIA-NN's
+# Thermo reader cannot open .raw files through them). Files with a unique basename are emitted unchanged, so single-directory runs (and
 # existing state files) are unaffected.
 get_valid_files() {
     local -a roots=() dupes=()
@@ -354,17 +356,12 @@ get_valid_files() {
     done
     ambiguous=$(awk -F'\t' '{c[$1]++} END {for (n in c) if (c[n]>1) print n}' "$scan.names")
 
-    mkdir -p "$STAGE_DIR"
+    # Only the name and mapping are assigned here; the copy itself is made by
+    # stage_in just before a DIA-NN step that needs it.
     : > "$STAGE_MAP.tmp"
     while IFS="$(printf '\t')" read -r name f; do
         if [[ -n "$ambiguous" ]] && grep -qxF "$name" <<<"$ambiguous"; then
             name="$(staged_name "$f" hash)"
-        fi
-        # Only (re)create the link when it is missing or points elsewhere;
-        # relinking unconditionally would reset the link's own timestamps on
-        # every poll.
-        if [[ "$(readlink "$STAGE_DIR/$name" 2>/dev/null)" != "$f" ]]; then
-            ln -sfn "$f" "$STAGE_DIR/$name"
         fi
         printf '%s\t%s\n' "$STAGE_DIR/$name" "$f" >> "$STAGE_MAP.tmp"
         echo "$STAGE_DIR/$name"
@@ -381,18 +378,77 @@ get_valid_files() {
     rm -f "$scan" "$scan.names"
 }
 
+# Real raw file behind pipeline path $1: the source recorded in $STAGE_MAP for
+# a staged path, otherwise $1 itself.
+source_of() {
+    local src=""
+    if [[ "$1" == "$STAGE_DIR/"* && -f "$STAGE_MAP" ]]; then
+        src=$(awk -F'\t' -v p="$1" '$1==p { print $2; exit }' "$STAGE_MAP")
+    fi
+    echo "${src:-$1}"
+}
+
+# Materialise the staged entries of file list $1 as copies of their sources.
+# A copy whose size and mtime already match its source is kept. Copies go via
+# a temp name so an interrupted copy never looks complete. If a copy cannot be
+# made, halt: running without it would silently drop that run.
+stage_in() {
+    local f src tmp
+    mkdir -p "$STAGE_DIR"
+    while IFS= read -r f; do
+        [[ "$f" == "$STAGE_DIR/"* ]] || continue
+        src=$(source_of "$f")
+        if [[ "$src" == "$f" ]]; then
+            log "ERROR: staged file $f has no source in $STAGE_MAP." >&2
+            exit 1
+        fi
+        if [[ -f "$f" && ! -L "$f" \
+              && "$(stat -c '%s %Y' "$f")" == "$(stat -Lc '%s %Y' "$src" 2>/dev/null)" ]]; then
+            continue
+        fi
+        rm -f "$f"
+        tmp="$f.partial"
+        # Keep the source's mtime so the copy is indistinguishable across steps.
+        if ! cp --preserve=timestamps "$src" "$tmp" || ! mv -f "$tmp" "$f"; then
+            rm -f "$tmp"
+            log "ERROR: could not copy $src to $f (disk full or source unreadable?)." \
+                "Free space under $STAGE_DIR, or rename the raw files so basenames are" \
+                "unique across RAW_DIR, then restart." >&2
+            exit 1
+        fi
+    done < "$1"
+}
+
+# Delete the staged copies named in file list $1 once a DIA-NN step is done.
+stage_out() {
+    local f
+    while IFS= read -r f; do
+        [[ "$f" == "$STAGE_DIR/"* ]] && rm -f "$f" "$f.partial"
+    done < "$1"
+    return 0
+}
+
+# Delete every staged copy (leftovers of an interrupted step, or links made by
+# older versions). Keeps $STAGE_MAP, which lives outside $STAGE_DIR.
+clear_staged_copies() {
+    [[ -d "$STAGE_DIR" ]] && find "$STAGE_DIR" -mindepth 1 -maxdepth 1 \
+        \( -type f -o -type l \) -delete
+    return 0
+}
+
 get_stable_files() {
-    local now f size mtime age prev_size
+    local now f src size mtime age prev_size
     now=$(date +%s)
     local tmp
     tmp=$(mktemp "$STATE_DIR/.snapshot.XXXXXX")
 
     while IFS= read -r f; do
-        # -L: staged entries are symlinks; the size/mtime that matter are the
-        # real raw file's, not the link's.
-        size=$(stat -Lc %s "$f" 2>/dev/null) || continue
+        # Staged entries are usually absent between steps; the size/mtime
+        # that matter are the source raw file's.
+        src=$(source_of "$f")
+        size=$(stat -Lc %s "$src" 2>/dev/null) || continue
         [[ $size -gt 0 ]] || continue
-        mtime=$(stat -Lc %Y "$f" 2>/dev/null) || continue
+        mtime=$(stat -Lc %Y "$src" 2>/dev/null) || continue
         age=$(( now - mtime ))
 
         printf '%s\t%s\n' "$f" "$size" >> "$tmp"
@@ -410,7 +466,7 @@ get_stable_files() {
 top_n_by_size() {
     local n="$1"; shift
     for f in "$@"; do
-        size=$(stat -Lc %s "$f" 2>/dev/null) || continue
+        size=$(stat -Lc %s "$(source_of "$f")" 2>/dev/null) || continue
         printf '%s\t%s\n' "$size" "$f"
     done | sort -rn | head -n "$n" | cut -f2
 }
@@ -419,9 +475,25 @@ top_n_by_size() {
 # Parameter inference
 # ---------------------------------------------------------------------------
 
+# Echo $1 if it is a positive number, else nothing. DIA-NN reports 0 (its
+# "automatic" value) when it could not determine a setting.
+positive_or_empty() {
+    awk -v v="$1" 'BEGIN { if (v ~ /^[0-9]*\.?[0-9]+$/ && v + 0 > 0) print v }'
+}
+
+# Median of the positive values matching the grep -oP pattern $1 in log $2
+# (lower middle for an even count, so the result is always an observed value).
+per_run_median() {
+    [[ -f "$2" ]] || return 0
+    grep -oP "$1" "$2" 2>/dev/null | awk '$1 + 0 > 0' | sort -g \
+        | awk '{ v[NR] = $1 } END { if (NR) print v[int((NR + 1) / 2)] }'
+}
+
 # Parse SCAN_WINDOW and MZ_ERROR from DIA-NN logs if not already set.
-# Checks the parameter optimisation log first (most reliable), then falls
-# back to the empirical library generation log.
+# Checks the parameter optimisation log's averaged line first; if that is
+# missing or zero (DIA-NN averages in runs that failed to load, yielding 0),
+# falls back to the median of the per-run values in the same log, then to the
+# empirical library generation log.
 infer_params_from_log() {
     local opt_log="$STATE_DIR/opt_params.log"
     local emp_log="$STATE_DIR/empirical.log"
@@ -429,9 +501,14 @@ infer_params_from_log() {
 
     if [[ -z "$SCAN_WINDOW" ]]; then
         # opt log: "Averaged recommended settings for this experiment: ... Scan window = N"
-        [[ -f "$opt_log" ]] && sw=$(grep -oP 'Averaged recommended settings.*?[Ss]can.?window\s*=\s*\K[0-9]+' "$opt_log" 2>/dev/null | tail -1)
+        [[ -f "$opt_log" ]] && sw=$(positive_or_empty "$(grep -oP 'Averaged recommended settings.*?[Ss]can.?window\s*=\s*\K[0-9]+' "$opt_log" 2>/dev/null | tail -1)")
+        # per-run values in the opt log: "Scan window radius set to N"
+        if [[ -z "$sw" ]]; then
+            sw=$(per_run_median 'Scan window radius set to \K[0-9]+' "$opt_log")
+            [[ -n "$sw" ]] && log "Opt log averaged scan window missing or 0; using per-run median."
+        fi
         # empirical log fallback
-        [[ -z "$sw" && -f "$emp_log" ]] && sw=$(grep -oP 'Scan window radius set to \K[0-9]+' "$emp_log" 2>/dev/null | tail -1)
+        [[ -z "$sw" && -f "$emp_log" ]] && sw=$(positive_or_empty "$(grep -oP 'Scan window radius set to \K[0-9]+' "$emp_log" 2>/dev/null | tail -1)")
         if [[ -n "$sw" ]]; then
             SCAN_WINDOW="$sw"
             log "Set SCAN_WINDOW=$SCAN_WINDOW"
@@ -440,8 +517,13 @@ infer_params_from_log() {
 
     if [[ -z "$MZ_ERROR" ]]; then
         # opt log: "... Mass accuracy = Nppm ..." (MS2)
-        [[ -f "$opt_log" ]] && me=$(grep -oP 'Averaged recommended settings.*?[Mm]ass accuracy\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)
-        [[ -z "$me" && -f "$emp_log" ]] && me=$(grep -oP 'Recommended MS2 mass accuracy: \K[0-9.]+' "$emp_log" 2>/dev/null | tail -1)
+        [[ -f "$opt_log" ]] && me=$(positive_or_empty "$(grep -oP 'Averaged recommended settings.*?[Mm]ass accuracy\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)")
+        # per-run values in the opt log: "Optimised mass accuracy: X ppm"
+        if [[ -z "$me" ]]; then
+            me=$(per_run_median 'Optimised mass accuracy: \K[0-9.]+' "$opt_log")
+            [[ -n "$me" ]] && log "Opt log averaged mass accuracy missing or 0; using per-run median."
+        fi
+        [[ -z "$me" && -f "$emp_log" ]] && me=$(positive_or_empty "$(grep -oP 'Recommended MS2 mass accuracy: \K[0-9.]+' "$emp_log" 2>/dev/null | tail -1)")
         if [[ -n "$me" ]]; then
             MZ_ERROR="$me"
             log "Set MZ_ERROR=$MZ_ERROR"
@@ -450,12 +532,46 @@ infer_params_from_log() {
 
     if [[ -z "$MS1_ERROR" ]]; then
         # opt log: "... MS1 accuracy = Nppm ..."
-        [[ -f "$opt_log" ]] && ms1=$(grep -oP 'Averaged recommended settings.*?MS1 accuracy\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)
+        [[ -f "$opt_log" ]] && ms1=$(positive_or_empty "$(grep -oP 'Averaged recommended settings.*?MS1 accuracy\s*=\s*\K[0-9.]+' "$opt_log" 2>/dev/null | tail -1)")
+        # per-run values in the opt log: "Recommended MS1 mass accuracy setting: X ppm"
+        if [[ -z "$ms1" ]]; then
+            ms1=$(per_run_median 'Recommended MS1 mass accuracy setting: \K[0-9.]+' "$opt_log")
+            [[ -n "$ms1" ]] && log "Opt log averaged MS1 accuracy missing or 0; using per-run median."
+        fi
         if [[ -n "$ms1" ]]; then
             MS1_ERROR="$ms1"
             log "Set MS1_ERROR=$MS1_ERROR"
         fi
     fi
+}
+
+# Warn loudly when DIA-NN skipped raw files in log $1 (they contribute zeros to
+# its "Averaged recommended settings" line and nothing to the report).
+warn_failed_loads() {
+    local lg="$1" n_failed
+    [[ -f "$lg" ]] || return 0
+    n_failed=$(grep -c 'ERROR: cannot load the file, skipping' "$lg" 2>/dev/null || true)
+    if [[ ${n_failed:-0} -gt 0 ]]; then
+        log "WARNING: DIA-NN failed to load $n_failed raw file(s); see $lg:"
+        grep -B3 'ERROR: cannot load the file, skipping' "$lg" \
+            | grep -oP 'Loading run \K.*' | while IFS= read -r f; do log "  $f"; done
+    fi
+}
+
+# Path of the .quant file DIA-NN 2.x writes to temp dir $1 for raw file $2:
+# the raw path exactly as passed to --f (symlinks not resolved), with '/' and
+# '.' replaced by '_'.
+quant_file_for() {
+    local p="$2"
+    p="${p//\//_}"
+    p="${p//./_}"
+    printf '%s/%s.quant\n' "$1" "$p"
+}
+
+# True if temp dir $1 holds a non-empty .quant for raw file $2, under either
+# the DIA-NN 2.x full-path name or the older basename name.
+has_quant() {
+    [[ -s "$(quant_file_for "$1" "$2")" || -s "$1/$(basename "$2").quant" ]]
 }
 
 resolve_lib_for_runs() {
@@ -490,6 +606,11 @@ done
 log "OUT_DIR=$OUT_DIR  THREADS=$THREADS"
 mkdir -p "$OUT_DIR"
 
+# Staged raw-file copies exist only for the duration of the DIA-NN step using
+# them; drop any left by an interrupted step now, and on any exit.
+clear_staged_copies
+trap clear_staged_copies EXIT
+
 # Recover params inferred during a previous run so that a restart doesn't
 # overwrite SCAN_WINDOW / MZ_ERROR / MS1_ERROR / LIB_FOR_RUNS with the blank
 # defaults from the config file. Safe no-op on the very first run.
@@ -521,7 +642,7 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
           "$STATE_DIR/empirical.log"  "$STATE_DIR/emp_files.txt" \
           "$STATE_DIR/diann_env.sh"
 
-    # Disambiguation symlinks for duplicate raw filenames — rebuilt on scan
+    # Staged copies of duplicate raw filenames and their mapping — rebuilt on scan
     rm -rf "$STAGE_DIR"
     rm -f "$STAGE_MAP"
 
@@ -550,21 +671,10 @@ if [[ "$RERUN_FINAL_ONLY" != "true" && -s "$PROCESSED_LIST" ]]; then
     _pruned=0
     _tmp_pl=$(mktemp "$STATE_DIR/.proclist.XXXXXX")
     while IFS= read -r f; do
-        base=$(basename "$f")
-        if [[ -s "$OUT_DIR/runs/temp/${base}.quant" ]]; then
+        if has_quant "$OUT_DIR/runs/temp" "$f"; then
             echo "$f" >> "$_tmp_pl"
         else
-            log "Quant missing for $base — will re-process."
-            # A staged file whose quant landed under the real basename means
-            # DIA-NN resolved the symlink, defeating the disambiguation.
-            if [[ -L "$f" ]]; then
-                _real_base=$(basename "$(readlink -f "$f")")
-                if [[ -s "$OUT_DIR/runs/temp/${_real_base}.quant" ]]; then
-                    log "WARNING: DIA-NN wrote ${_real_base}.quant rather than ${base}.quant —" \
-                        "it resolved the staging symlink, so raw files sharing a basename cannot be" \
-                        "disambiguated automatically. Rename the colliding files under RAW_DIR."
-                fi
-            fi
+            log "Quant missing for $(basename "$f") — will re-process."
             _pruned=1
         fi
     done < "$PROCESSED_LIST"
@@ -646,8 +756,11 @@ while true; do
             printf '%s\n' "${opt_files[@]}" > "$OPT_FILE_LIST"
             set_phase "OPT_RUNNING"
             log "Running parameter optimisation (${#opt_files[@]} files)..."
+            stage_in "$OPT_FILE_LIST"
             bash "$SCRIPT_DIR/opt_params.sh" "$OPT_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/opt_params.log"
+            stage_out "$OPT_FILE_LIST"
+            warn_failed_loads "$STATE_DIR/opt_params.log"
             infer_params_from_log
             if [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]]; then
                 log "WARNING: could not parse parameters from opt log." \
@@ -671,8 +784,11 @@ while true; do
             continue
         fi
         log "Restarting parameter optimisation..."
+        stage_in "$OPT_FILE_LIST"
         bash "$SCRIPT_DIR/opt_params.sh" "$OPT_FILE_LIST" \
             2>&1 | tee "$STATE_DIR/opt_params.log"
+        stage_out "$OPT_FILE_LIST"
+        warn_failed_loads "$STATE_DIR/opt_params.log"
         infer_params_from_log
         if [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]]; then
             log "WARNING: could not parse parameters from opt log." \
@@ -708,7 +824,9 @@ while true; do
             PRE_BATCH="$STATE_DIR/preprocess_batch.txt"
             printf '%s\n' "${to_preprocess[@]}" > "$PRE_BATCH"
             log "Pre-processing (in silico): ${#to_preprocess[@]} file(s)."
+            stage_in "$PRE_BATCH"
             bash "$SCRIPT_DIR/preprocess_run.sh" "$PRE_BATCH"
+            stage_out "$PRE_BATCH"
             printf '%s\n' "${to_preprocess[@]}" >> "$PREPROCESS_LIST"
         fi
 
@@ -731,8 +849,10 @@ while true; do
             else
                 set_phase "EMP_RUNNING"
                 log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
+                stage_in "$EMP_FILE_LIST"
                 bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                     2>&1 | tee "$STATE_DIR/empirical.log"
+                stage_out "$EMP_FILE_LIST"
                 infer_params_from_log
                 resolve_lib_for_runs
                 write_env_file
@@ -757,8 +877,10 @@ while true; do
             write_env_file
         else
             log "Restarting empirical library generation (reusing available .quant files)..."
+            stage_in "$EMP_FILE_LIST"
             bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/empirical.log"
+            stage_out "$EMP_FILE_LIST"
             infer_params_from_log
             resolve_lib_for_runs
             write_env_file
@@ -783,7 +905,9 @@ while true; do
             PROC_BATCH="$STATE_DIR/process_batch.txt"
             printf '%s\n' "${to_process[@]}" > "$PROC_BATCH"
             log "Processing: ${#to_process[@]} file(s)."
+            stage_in "$PROC_BATCH"
             bash "$SCRIPT_DIR/process_run.sh" "$PROC_BATCH"
+            stage_out "$PROC_BATCH"
             printf '%s\n' "${to_process[@]}" >> "$PROCESSED_LIST"
         fi
 
@@ -816,7 +940,9 @@ while true; do
         cp "$PROCESSED_LIST" "$FINAL_FILE_LIST"
         n_final=$(wc -l < "$FINAL_FILE_LIST")
         log "Running final MBR + quantitation ($n_final files)..."
+        stage_in "$FINAL_FILE_LIST"
         bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST" "$ENV_FILE"
+        stage_out "$FINAL_FILE_LIST"
         send_notify pipeline_done --n-files "$n_final"
         set_phase "DONE"
         continue

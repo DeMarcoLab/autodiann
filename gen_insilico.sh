@@ -52,3 +52,8 @@ diann-linux \
     --out-lib "$INSILICO_LIB_DIR/library-predict.parquet" \
     --gen-spec-lib \
     $MOD_FLAGS
+
+# Explicit exit: prevents bash from reading this script file again after the
+# long DIA-NN call, which can fail with ESTALE ("Stale file handle") if the
+# script lives on NFS and was replaced/re-exported mid-run.
+exit 0

@@ -73,7 +73,8 @@ PROCESSING
 
 FINAL
  └─ run final_quant.sh across all processed files
-    (MBR + quantitation matrices, FASTA for protein inference)
+    (quantitation matrices, FASTA for protein inference; MBR
+     --reanalyse --rt-profiling — on by default with the in silico library)
     reads .quant files from OUT_DIR/runs/temp/
 
 DONE
@@ -100,8 +101,8 @@ A raw file is considered stable only when its size is unchanged between two cons
 | Parameter | Description |
 |---|---|
 | `FASTA` | Primary proteome FASTA |
-| `EXTRA_FASTAS` | Additional FASTAs (e.g. contaminant database); space-separated |
-| `CONT_QUANT_EXCLUDE` | Protein ID prefix excluded from quantitation (e.g. `cRAP-`) |
+| `EXTRA_FASTAS` | Additional FASTAs (e.g. contaminant database); space-separated. Current default: `0602_Universal_Contaminants.fasta` (381 entries, accessions prefixed `Cont_`) |
+| `CONT_QUANT_EXCLUDE` | Contaminant accession prefix excluded from quantitation, passed to `--cont-quant-exclude`. Must match the prefix in `EXTRA_FASTAS`: `Cont_` for `0602_Universal_Contaminants.fasta`, `cRAP-` for the older camprotR cRAP database |
 | `RAW_DIR` | Directory watched for incoming raw files; may list several directories, space-separated (see [Multiple raw directories](#multiple-raw-directories)) |
 | `OUT_DIR` | Output directory for this analysis |
 | `INSILICO_LIB_DIR` | Directory containing (or to receive) the in silico library |
@@ -112,7 +113,7 @@ A raw file is considered stable only when its size is unchanged between two cons
 |---|---|---|
 | `GENERATE_INSILICO` | `false` | Generate in silico library from FASTA before anything else |
 | `USE_EMPIRICAL_FOR_RUNS` | `false` | Use empirical library for per-run processing and final quantitation instead of the in silico library. Default (`false`) uses the in silico library and skips empirical library generation entirely |
-| `USE_MBR` | *(blank)* | Whether the final quantitation step uses match-between-runs (MBR). Blank defaults to MBR on only when the in silico library is used (`USE_EMPIRICAL_FOR_RUNS=false`); set explicitly to `true`/`false` to override |
+| `USE_MBR` | *(blank)* | Whether the final quantitation step uses match-between-runs (MBR). Blank defaults to MBR **on** when the in silico library is used (`USE_EMPIRICAL_FOR_RUNS=false`, the default) and **off** when the empirical library is used; set explicitly to `true`/`false` to override. Resolved in `final_quant.sh`; MBR adds `--reanalyse --rt-profiling` to the final DIA-NN call |
 | `SKIP_FINAL_QUANT` | `false` | Exit after per-run processing; skip final quantitation (+ MBR if enabled) |
 | `RERUN_FINAL_ONLY` | `false` | Skip straight to final MBR + quantitation using all currently valid files |
 | `RERUN_FROM_SCRATCH` | `false` | Wipe all intermediate outputs and restart from step 1 (in silico library preserved) |
@@ -140,10 +141,9 @@ directory can be created mid-run. Overlapping or repeated entries are fine —
 each file is only counted once. Because entries are whitespace-separated,
 directory paths must not contain spaces.
 
-DIA-NN identifies runs by filename alone, and all `.quant` files for a given
-stage share one temp directory, so raw files with the same basename in different
-directories would otherwise overwrite each other's quants. autodiann detects
-this and processes the colliding files through disambiguated symlinks in
+DIA-NN names runs in its reports and matrices by filename alone, so raw files
+with the same basename in different directories would collide. autodiann detects
+this and processes the colliding files under disambiguated names in
 `OUT_DIR/.autodiann_state/staged/`, named `<parent-dir>__<filename>` (a short
 path hash is inserted when the parent directory name is not itself unique).
 `OUT_DIR/.autodiann_state/staged_map.tsv` maps each staged name back to its real
@@ -151,6 +151,13 @@ path, and the count of staged files is logged whenever it changes. Those staged
 names are what appear as run names in the DIA-NN reports and matrices; files
 with unique basenames are passed to DIA-NN by their real path and are unaffected,
 so single-directory runs behave exactly as before.
+
+Staged files are temporary **copies** (DIA-NN's Thermo reader cannot open `.raw`
+files through symlinks): each is copied in just before a DIA-NN step that uses
+it and deleted as soon as that step finishes, and any left by an interrupted
+step are removed on startup and exit. Budget scratch space in `OUT_DIR` for the
+largest batch of colliding files. If a copy fails (disk full, unreadable
+source) the pipeline stops with an error rather than silently dropping the run.
 
 Renaming the raw files so basenames are unique is still the cleaner option when
 that is possible, since it keeps report run names identical to the acquisition
@@ -160,8 +167,9 @@ filenames.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation; the run then uses only the largest N stable files, never more, however many are stable at that point |
+| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation; the run then uses only the largest N stable files, never more, however many are stable at that point. Must be ≤ `EMP_LIB_MIN_FILES` |
 | `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation |
+| `EMP_LIB_SUBSET_ONLY` | `false` | Pre-process and build the empirical library from only the `EMP_LIB_MIN_FILES` largest files, even when more are already stable. Mirrors the parameter-optimisation behaviour and speeds up the empirical-library phase on large existing datasets |
 | `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached |
 
 ### Search parameters
@@ -202,8 +210,8 @@ If both `SCAN_WINDOW` and `MZ_ERROR` are set in the config, the parameter optimi
 
 | Parameter | Default | Description |
 |---|---|---|
-| `POLL_INTERVAL` | `120` | Seconds between scans of `RAW_DIR` |
-| `FILE_STABLE_SECS` | `120` | Minimum mtime age for a file to be considered complete. Should be ≥ `POLL_INTERVAL`. |
+| `POLL_INTERVAL` | `600` | Seconds between scans of `RAW_DIR` |
+| `FILE_STABLE_SECS` | `600` | Minimum mtime age for a file to be considered complete. Should be ≥ `POLL_INTERVAL`, so at least one stable-size observation is guaranteed. |
 
 ### Email notifications
 

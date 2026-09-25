@@ -51,3 +51,8 @@ diann-linux \
     --peptidoforms
 # No --use-quant: this run's quant files are intentionally discarded.
 # No --gen-spec-lib, --out-lib, --reanalyse, --matrices.
+
+# Explicit exit: prevents bash from reading this script file again after the
+# long DIA-NN call, which can fail with ESTALE ("Stale file handle") if the
+# script lives on NFS and was replaced/re-exported mid-run.
+exit 0
