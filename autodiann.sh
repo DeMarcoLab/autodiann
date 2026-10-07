@@ -23,6 +23,10 @@
 #      (MBR) is applied only if USE_MBR="true", or USE_MBR is blank and
 #      USE_EMPIRICAL_FOR_RUNS="false".
 #
+# Multi-channel labelled samples (SILAC / plexDIA): set MULTIPLEX=true in the
+# config; every DIA-NN search step then adds the channel flags built by
+# multiplex_args.sh. The in silico library stays label-free.
+#
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh
 #   bash autodiann/autodiann.sh /path/to/autodiann.conf
@@ -74,6 +78,84 @@ done
 EXTRA_FASTAS="${EXTRA_FASTAS_EXP# }"
 
 SMTP_PASSWORD_FILE=$(expand "${SMTP_PASSWORD_FILE:-}")
+
+# ---------------------------------------------------------------------------
+# Multiplexing (SILAC / plexDIA)
+# ---------------------------------------------------------------------------
+# Validated here, before self-submission, so a config mistake fails at the
+# command line rather than inside the Slurm job.
+
+MULTIPLEX="${MULTIPLEX:-false}"
+MULTIPLEX_LABEL="${MULTIPLEX_LABEL:-SILAC}"
+MULTIPLEX_SITES="${MULTIPLEX_SITES:-KR}"
+MULTIPLEX_CHANNELS="${MULTIPLEX_CHANNELS:-}"
+MULTIPLEX_NORM="${MULTIPLEX_NORM:-channel-run-norm}"
+MULTIPLEX_DECOY_CHANNEL="${MULTIPLEX_DECOY_CHANNEL:-}"
+MULTIPLEX_EXTRA_FLAGS="${MULTIPLEX_EXTRA_FLAGS:-}"
+MULTIPLEX_CHANNELS_SPEC=""
+
+# Turn MULTIPLEX_CHANNELS ("L:0:0 M:4.025107:6.020129 ...") into the DIA-NN
+# --channels value ("SILAC,L,KR,0:0; SILAC,M,KR,4.025107:6.020129; ...").
+# Each channel needs one mass shift per residue in MULTIPLEX_SITES, in order.
+build_multiplex_spec() {
+    local err="ERROR: invalid multiplexing config in $CONF:"
+    local entry name masses m n_sites
+    local -a fields=() names=() parts=()
+
+    MULTIPLEX_NORM="${MULTIPLEX_NORM#--}"
+    case "$MULTIPLEX_NORM" in
+        channel-run-norm|channel-spec-norm) ;;
+        *) echo "$err MULTIPLEX_NORM must be channel-run-norm or channel-spec-norm (got '$MULTIPLEX_NORM')" >&2
+           return 1 ;;
+    esac
+    if [[ ! "$MULTIPLEX_LABEL" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        echo "$err MULTIPLEX_LABEL must be letters, digits, '_' or '-' (got '$MULTIPLEX_LABEL')" >&2
+        return 1
+    fi
+    if [[ ! "$MULTIPLEX_SITES" =~ ^[A-Za-z]+$ ]]; then
+        echo "$err MULTIPLEX_SITES must be residue letters, e.g. KR (got '$MULTIPLEX_SITES')" >&2
+        return 1
+    fi
+    n_sites=${#MULTIPLEX_SITES}
+
+    for entry in $MULTIPLEX_CHANNELS; do
+        IFS=: read -ra fields <<<"$entry"
+        name="${fields[0]}"
+        if [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "$err channel '$entry': name must be letters, digits, '_' or '-'" >&2
+            return 1
+        fi
+        if [[ $(( ${#fields[@]} - 1 )) -ne $n_sites ]]; then
+            echo "$err channel '$entry': expected $n_sites mass shift(s) (one per residue in" \
+                 "MULTIPLEX_SITES=$MULTIPLEX_SITES), got $(( ${#fields[@]} - 1 ))" >&2
+            return 1
+        fi
+        for m in "${fields[@]:1}"; do
+            if [[ ! "$m" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+                echo "$err channel '$entry': mass shift '$m' is not a number" >&2
+                return 1
+            fi
+        done
+        if [[ " ${names[*]-} " == *" $name "* ]]; then
+            echo "$err channel name '$name' is used more than once" >&2
+            return 1
+        fi
+        names+=("$name")
+        masses=$(IFS=:; echo "${fields[*]:1}")
+        parts+=("$MULTIPLEX_LABEL,$name,$MULTIPLEX_SITES,$masses")
+    done
+
+    if [[ ${#names[@]} -lt 2 ]]; then
+        echo "$err MULTIPLEX_CHANNELS must list at least two channels" >&2
+        return 1
+    fi
+    MULTIPLEX_CHANNELS_SPEC=$(printf '%s; ' "${parts[@]}")
+    MULTIPLEX_CHANNELS_SPEC="${MULTIPLEX_CHANNELS_SPEC%; }"
+}
+
+if [[ "$MULTIPLEX" == "true" ]]; then
+    build_multiplex_spec || exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # Self-submission
@@ -217,6 +299,13 @@ SCAN_WINDOW='$SCAN_WINDOW'
 MZ_ERROR='$MZ_ERROR'
 MS1_ERROR='$MS1_ERROR'
 THREADS='$THREADS'
+MULTIPLEX='$MULTIPLEX'
+MULTIPLEX_LABEL='$MULTIPLEX_LABEL'
+MULTIPLEX_SITES='$MULTIPLEX_SITES'
+MULTIPLEX_CHANNELS_SPEC='$MULTIPLEX_CHANNELS_SPEC'
+MULTIPLEX_NORM='$MULTIPLEX_NORM'
+MULTIPLEX_DECOY_CHANNEL='$MULTIPLEX_DECOY_CHANNEL'
+MULTIPLEX_EXTRA_FLAGS='$MULTIPLEX_EXTRA_FLAGS'
 NOTIFY_EMAIL='${NOTIFY_EMAIL:-}'
 SMTP_HOST='${SMTP_HOST:-}'
 SMTP_PORT='${SMTP_PORT:-587}'
@@ -604,6 +693,10 @@ for _d in "${RAW_DIRS[@]}"; do
     fi
 done
 log "OUT_DIR=$OUT_DIR  THREADS=$THREADS"
+if [[ "$MULTIPLEX" == "true" ]]; then
+    log "Multiplexing: $MULTIPLEX_LABEL on $MULTIPLEX_SITES, --$MULTIPLEX_NORM"
+    log "  --channels $MULTIPLEX_CHANNELS_SPEC"
+fi
 mkdir -p "$OUT_DIR"
 
 # Staged raw-file copies exist only for the duration of the DIA-NN step using

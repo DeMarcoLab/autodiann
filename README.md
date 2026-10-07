@@ -21,6 +21,7 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `process_run.sh` | Per-run search with empirical (or in silico) library |
 | `final_quant.sh` | Final MBR + quantitation matrices |
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
+| `multiplex_args.sh` | Builds the DIA-NN multiplexing (SILAC / plexDIA) flags; sourced by the search steps |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
 | `email_notify.py` | Sends pipeline checkpoint emails via SMTP |
 | `email_template.txt` | Plain-text email template (edit to customise message content) |
@@ -186,6 +187,22 @@ filenames.
 | `VAR_MODS` | `5` | Maximum variable modifications per peptide |
 | `MOD_FLAGS` | _(see conf)_ | Fixed and variable modification flags passed verbatim to `diann-linux` |
 
+### Multiplexing (SILAC / plexDIA)
+
+See [Multiplexed / SILAC experiments](#multiplexed--silac-experiments) for how these are used.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `MULTIPLEX` | `false` | Search every run as a multi-channel labelled sample |
+| `MULTIPLEX_LABEL` | `SILAC` | Label name used in `--fixed-mod`, `--lib-fixed-mod` and `--channels` |
+| `MULTIPLEX_SITES` | `KR` | Labelled residues (`n` = peptide N-terminus). Mass shifts in `MULTIPLEX_CHANNELS` are given in this order |
+| `MULTIPLEX_CHANNELS` | `L:0:0 M:4.025107:6.020129 H:8.014199:10.008269` | Channels, space-separated, each `NAME:<shift site 1>:<shift site 2>...` in Da. Default is 3-plex SILAC: light; Lys4/Arg6; Lys8/Arg10 |
+| `MULTIPLEX_NORM` | `channel-run-norm` | Channel normalisation: `channel-run-norm` for pulsed SILAC / protein turnover, `channel-spec-norm` for independent samples multiplexed into one run |
+| `MULTIPLEX_DECOY_CHANNEL` | _(empty)_ | Optional `--decoy-channel` override (one `--channels` entry). Empty = DIA-NN's automatic decoy channel |
+| `MULTIPLEX_EXTRA_FLAGS` | _(empty)_ | Extra flags passed verbatim to every search step, e.g. `--matrix-ch-qvalue 0.01` |
+
+The multiplexing config is validated when `autodiann.sh` is run, before the job is submitted: a channel with the wrong number of mass shifts, a non-numeric shift, a duplicate channel name, fewer than two channels or an unknown `MULTIPLEX_NORM` stops with an error.
+
 ### Scan window and mass accuracy
 
 | Parameter | Description |
@@ -248,6 +265,77 @@ chgrp <labgroup> /path/to/autodiann/smtp_password
 ```
 
 `smtp_password` is gitignored and takes precedence over `SMTP_PASSWORD` in the config. A path override can be set via `SMTP_PASSWORD_FILE`. For Microsoft 365 accounts with MFA, generate an app password at [myaccount.microsoft.com](https://myaccount.microsoft.com) → Security info → App password.
+
+## Multiplexed / SILAC experiments
+
+Set `MULTIPLEX=true` to analyse multi-channel labelled samples (SILAC, or other
+plexDIA labels). Everything is configured in `autodiann.conf`; the pipeline
+stages are unchanged. A 3-plex pulsed SILAC experiment (light / Lys4-Arg6 /
+Lys8-Arg10) needs only:
+
+```bash
+MULTIPLEX=true
+MULTIPLEX_LABEL="SILAC"
+MULTIPLEX_SITES="KR"                  # mass shifts below are Lys, then Arg
+MULTIPLEX_CHANNELS="L:0:0 M:4.025107:6.020129 H:8.014199:10.008269"
+MULTIPLEX_NORM="channel-run-norm"     # channel-spec-norm for independent samples
+```
+
+For a 2-plex (light/heavy) experiment drop the `M` entry; for other label
+masses edit the shifts. `MOD_FLAGS` (carbamidomethylation, Met oxidation,
+etc.) applies as usual.
+
+### What autodiann passes to DIA-NN
+
+This follows the DIA-NN multiplexing guide ("isotopic labelling with a
+label-free library"). The config above becomes:
+
+```
+--fixed-mod SILAC,0.0,KR,label
+--channels SILAC,L,KR,0:0; SILAC,M,KR,4.025107:6.020129; SILAC,H,KR,8.014199:10.008269
+--original-mods
+--channel-run-norm
+--lib-fixed-mod SILAC          (only when searching the in silico library)
+```
+
+| Step | Library | `--lib-fixed-mod` |
+|---|---|---|
+| `opt_params.sh`, `preprocess_run.sh`, `gen_empirical.sh` | in silico (label-free) | yes |
+| `process_run.sh`, `final_quant.sh` | in silico (`USE_EMPIRICAL_FOR_RUNS=false`) | yes |
+| `process_run.sh`, `final_quant.sh` | empirical (`USE_EMPIRICAL_FOR_RUNS=true`) | **no** |
+
+- The **in silico library stays label-free**: the label is declared with zero
+  mass and applied to the library in silico (`--lib-fixed-mod`) at search time,
+  and `--channels` supplies the per-channel shifts. `gen_insilico.sh` is
+  unchanged, so an existing library in `INSILICO_LIB_DIR` is reused as-is for
+  SILAC analyses.
+- An **empirical library** generated from the multiplexed data already carries
+  the label, and DIA-NN requires `--lib-fixed-mod` to be omitted when searching
+  it; autodiann does this automatically.
+- **Normalisation:** DIA-NN requires a channel normalisation strategy when
+  multiplexing. Use `channel-run-norm` for pulsed SILAC / protein turnover
+  (the default) and `channel-spec-norm` when each channel is an independent
+  sample.
+- The resolved `--channels` value is printed at the start of the job log.
+
+### Output
+
+- `report.parquet` has a `Channel` column (L / M / H) and a channel-level
+  `Channel.Q.Value`; `PG.Q.Value` and `GG.Q.Value` are channel-specific.
+  Filter on `Channel.Q.Value` (or set `--matrix-ch-qvalue` via
+  `MULTIPLEX_EXTRA_FLAGS` for the matrices) to control channel confidence.
+- `PG.MaxLFQ`, `Genes.MaxLFQ` and `Genes.MaxLFQ.Unique` are only
+  channel-specific when QuantUMS is used and the report comes from the second
+  MBR pass or MBR is off — the `final/report.parquet` written by autodiann
+  satisfies the MBR condition.
+- DIA-NN does not write PTM site matrices when multiplexing; use the main
+  report instead.
+
+### Switching an existing analysis
+
+`.quant` files from a label-free search are not channel-aware. If `MULTIPLEX`
+(or the channel definitions) change for an analysis that has already started,
+set `RERUN_FROM_SCRATCH=true` and resubmit.
 
 ## Manually triggering final quantitation
 

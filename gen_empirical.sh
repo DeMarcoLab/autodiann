@@ -38,6 +38,11 @@ MS1_ARG=""
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
+# Multiplexing (SILAC / plexDIA) flags; empty unless MULTIPLEX=true.
+# shellcheck source=multiplex_args.sh
+source "$(dirname "${BASH_SOURCE[0]}")/multiplex_args.sh"
+multiplex_args "$INSILICO_LIB_DIR/library-predict.predicted.speclib"
+
 mkdir -p "$OUT_DIR/temp"
 
 # shellcheck disable=SC2086
@@ -56,6 +61,7 @@ diann-linux \
     $MS1_ARG \
     $CONT_ARG \
     $MOD_FLAGS \
+    ${MPLEX_ARGS[@]+"${MPLEX_ARGS[@]}"} \
     --peptidoforms \
     --reanalyse \
     --use-quant \
