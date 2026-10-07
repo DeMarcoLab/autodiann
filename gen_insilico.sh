@@ -29,6 +29,12 @@ CUT_ARG=""
 
 mkdir -p "$INSILICO_LIB_DIR"
 
+# Modification flags via a --cfg file (no multiplexing: the library stays
+# label-free).
+# shellcheck source=diann_cfg.sh
+source "$(dirname "${BASH_SOURCE[0]}")/diann_cfg.sh"
+diann_cfg insilico_gen
+
 # shellcheck disable=SC2086
 diann-linux \
     $FASTA_ARGS \
@@ -51,7 +57,7 @@ diann-linux \
     --verbose 2 \
     --out-lib "$INSILICO_LIB_DIR/library-predict.parquet" \
     --gen-spec-lib \
-    $MOD_FLAGS
+    ${DIANN_CFG_ARGS[@]+"${DIANN_CFG_ARGS[@]}"}
 
 # Explicit exit: prevents bash from reading this script file again after the
 # long DIA-NN call, which can fail with ESTALE ("Stale file handle") if the

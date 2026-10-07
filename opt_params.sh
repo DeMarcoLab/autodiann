@@ -32,10 +32,10 @@ done < "$FILE_LIST"
 CONT_ARG=""
 [[ -n "$CONT_QUANT_EXCLUDE" ]] && CONT_ARG="--cont-quant-exclude $CONT_QUANT_EXCLUDE"
 
-# Multiplexing (SILAC / plexDIA) flags; empty unless MULTIPLEX=true.
-# shellcheck source=multiplex_args.sh
-source "$(dirname "${BASH_SOURCE[0]}")/multiplex_args.sh"
-multiplex_args "$INSILICO_LIB_DIR/library-predict.predicted.speclib"
+# Modification and multiplexing (SILAC / plexDIA) flags, via a --cfg file.
+# shellcheck source=diann_cfg.sh
+source "$(dirname "${BASH_SOURCE[0]}")/diann_cfg.sh"
+diann_cfg opt_params "$INSILICO_LIB_DIR/library-predict.predicted.speclib"
 
 # Separate temp dir; quants written here (if any) are not used downstream.
 mkdir -p "$OUT_DIR/.opt_params_temp"
@@ -52,8 +52,7 @@ diann-linux \
     --individual-mass-acc \
     --individual-windows \
     $CONT_ARG \
-    $MOD_FLAGS \
-    ${MPLEX_ARGS[@]+"${MPLEX_ARGS[@]}"} \
+    ${DIANN_CFG_ARGS[@]+"${DIANN_CFG_ARGS[@]}"} \
     --peptidoforms
 # No --use-quant: this run's quant files are intentionally discarded.
 # No --gen-spec-lib, --out-lib, --reanalyse, --matrices.

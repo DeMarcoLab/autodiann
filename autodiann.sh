@@ -25,7 +25,7 @@
 #
 # Multi-channel labelled samples (SILAC / plexDIA): set MULTIPLEX=true in the
 # config; every DIA-NN search step then adds the channel flags built by
-# multiplex_args.sh. The in silico library stays label-free.
+# diann_cfg.sh. The in silico library stays label-free.
 #
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh

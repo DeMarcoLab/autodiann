@@ -21,7 +21,7 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `process_run.sh` | Per-run search with empirical (or in silico) library |
 | `final_quant.sh` | Final MBR + quantitation matrices |
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
-| `multiplex_args.sh` | Builds the DIA-NN multiplexing (SILAC / plexDIA) flags; sourced by the search steps |
+| `diann_cfg.sh` | Writes each step's DIA-NN option file (`MOD_FLAGS` + multiplexing flags), passed as `--cfg`; sourced by the DIA-NN step scripts |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
 | `email_notify.py` | Sends pipeline checkpoint emails via SMTP |
 | `email_template.txt` | Plain-text email template (edit to customise message content) |
@@ -185,7 +185,7 @@ filenames.
 | `MISSED_CLEAVAGES` | `2` | Maximum missed cleavages (in silico library generation only) |
 | `ENZYME` | _(empty)_ | Cleavage rules passed to `--cut`. Empty = DIA-NN default (trypsin). Use DIA-NN cut-site syntax, e.g. `K*,R*` for trypsin, `K*,R*;!*P` to additionally exclude cuts before proline, or `*` for non-specific digestion. Applied during in silico library generation. |
 | `VAR_MODS` | `5` | Maximum variable modifications per peptide |
-| `MOD_FLAGS` | _(see conf)_ | Fixed and variable modification flags passed verbatim to `diann-linux` |
+| `MOD_FLAGS` | _(see conf)_ | Fixed and variable modification flags, passed verbatim to DIA-NN in each step's `--cfg` option file (see [DIA-NN option files](#dia-nn-option-files)) |
 
 ### Multiplexing (SILAC / plexDIA)
 
@@ -288,7 +288,8 @@ etc.) applies as usual.
 ### What autodiann passes to DIA-NN
 
 This follows the DIA-NN multiplexing guide ("isotopic labelling with a
-label-free library"). The config above becomes:
+label-free library"). The flags are added, after `MOD_FLAGS`, to each search
+step's [DIA-NN option file](#dia-nn-option-files). For the config above they are:
 
 ```
 --fixed-mod SILAC,0.0,KR,label
@@ -316,7 +317,8 @@ label-free library"). The config above becomes:
   multiplexing. Use `channel-run-norm` for pulsed SILAC / protein turnover
   (the default) and `channel-spec-norm` when each channel is an independent
   sample.
-- The resolved `--channels` value is printed at the start of the job log.
+- The resolved `--channels` value is printed at the start of the job log, and
+  DIA-NN's log should show one `Registered SILAC channel` line per channel.
 
 ### Output
 
@@ -336,6 +338,21 @@ label-free library"). The config above becomes:
 `.quant` files from a label-free search are not channel-aware. If `MULTIPLEX`
 (or the channel definitions) change for an analysis that has already started,
 set `RERUN_FROM_SCRATCH=true` and resubmit.
+
+## DIA-NN option files
+
+`MOD_FLAGS` and, when `MULTIPLEX=true`, the multiplexing flags are not put on
+the `diann-linux` command line. Each DIA-NN step writes them to an option file,
+`OUT_DIR/.autodiann_state/diann-<step>.cfg`, and passes `--cfg <file>` in their
+place. DIA-NN reads that file itself and applies its options in the same order
+they had on the command line. The steps are `insilico_gen`, `opt_params`,
+`preprocess`, `empirical`, `process` and `final`. Each file is rewritten every
+time its step runs, so it always shows what the last run used.
+
+This is needed because the cluster's `diann-linux` is a wrapper that re-parses
+its arguments through a shell, and the `;` separating `--channels` entries
+would end the DIA-NN command there. Keeping all modification and label options
+in one file also means future options with shell-special characters are safe.
 
 ## Manually triggering final quantitation
 
