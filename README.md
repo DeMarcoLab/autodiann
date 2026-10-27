@@ -7,7 +7,7 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 - DIA-NN 2.2.0 (`dia-nn/2.2.0` Lmod module)
 - Slurm
 - Bash 4.2+
-- Python 3 (standard library only; required for email notifications)
+- Python 3 (standard library only; required for email notifications and the value checks in `--validate`)
 
 ## Files
 
@@ -23,10 +23,12 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
 | `diann_cfg.sh` | Writes each step's DIA-NN option file (`MOD_FLAGS` + multiplexing flags), passed as `--cfg`; sourced by the DIA-NN step scripts |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
+| `conf_schema.py` | Describes `autodiann.conf` as JSON (types, defaults, help text) and checks a config's values; used by `--validate` and by tools that edit the config |
 | `email_notify.py` | Sends pipeline checkpoint emails via SMTP |
 | `email_template.txt` | Plain-text email template (edit to customise message content) |
 | `autooffload.sh` | Polls a directory and copies stable files to a destination (Linux/macOS) |
 | `autooffload.ps1` | Windows equivalent (PowerShell) |
+| `ui/` | `autodiann-ui`: local web UI to configure, submit, monitor and download runs over SSH (see [ui/README.md](ui/README.md)) |
 
 ## Quick start
 
@@ -37,13 +39,15 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 bash /path/to/autodiann/autodiann.sh
 ```
 
-The script reads the config, `exec sbatch`s itself with the configured resources, and exits. The Slurm job runs the pipeline to completion.
+The script reads the config, submits itself with `sbatch` using the configured resources, prints the job ID, and exits. The Slurm job runs the pipeline to completion.
 
 The config file path can also be passed explicitly:
 
 ```bash
 bash autodiann/autodiann.sh /path/to/autodiann.conf
 ```
+
+To check a config before submitting, see [Validating a config](#validating-a-config).
 
 ## Pipeline stages
 
@@ -353,6 +357,91 @@ This is needed because the cluster's `diann-linux` is a wrapper that re-parses
 its arguments through a shell, and the `;` separating `--channels` entries
 would end the DIA-NN command there. Keeping all modification and label options
 in one file also means future options with shell-special characters are safe.
+
+## Validating a config
+
+```bash
+bash autodiann/autodiann.sh --validate [/path/to/autodiann.conf]
+bash autodiann/autodiann.sh --validate --json [/path/to/autodiann.conf]
+```
+
+Checks the config without submitting anything:
+
+- values: types, ranges, choices, unknown keys (likely typos), and consistency such as `MIN_*` ≤ `MAX_*` and `PARAM_OPT_MIN_FILES` ≤ `EMP_LIB_MIN_FILES` (done by `conf_schema.py`)
+- multiplexing settings, as at submission
+- `FASTA` and `EXTRA_FASTAS` exist; the predicted library exists (or `GENERATE_INSILICO=true` and its directory is writable); `OUT_DIR` is writable
+- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far, before `WHITELIST`/`BLACKLIST`
+- whether `OUT_DIR` already holds an analysis that a new job would resume, and whether an autodiann job for it is still queued or running
+- `sbatch` is available and `SLURM_PARTITION` exists
+- with `NOTIFY_EMAIL` set, that an SMTP host and password are configured
+
+Exit status is 0 if there are no errors (warnings allowed) and 1 otherwise. With `--json` the result is one object:
+
+```json
+{
+  "ok": false,
+  "conf": "/path/to/autodiann.conf",
+  "errors":   [{"key": "FASTA", "message": "FASTA file not found: ..."}],
+  "warnings": [{"key": "RAW_DIR", "message": "raw directory does not exist yet ..."}],
+  "info": {"raw_files_found": "12", "out_dir": "...", "status_file": "..."}
+}
+```
+
+Normal submission does not run these checks (only the multiplexing ones), so existing workflows are unchanged.
+
+## Status file
+
+The job keeps a machine-readable summary of its progress in `OUT_DIR/.autodiann_state/status.json`, for monitoring tools such as a UI. It is written on submission, at every phase change, before every DIA-NN step, at every poll, and when the job exits. Each write replaces the file atomically, so readers never see a partial file.
+
+```json
+{
+  "schema_version": 1,
+  "state": "running",
+  "phase": "PROCESSING",
+  "step": "Processing 3 file(s)",
+  "job_id": "123456",
+  "conf": "/path/to/autodiann.conf",
+  "out_dir": "/path/to/diann-result",
+  "log": "/path/to/diann-result/autodiann_123456.log",
+  "started_at": "2026-10-27T09:12:03-0400",
+  "updated_at": "2026-10-27T11:40:51-0400",
+  "files": {"stable": 14, "preprocessed": 6, "processed": 11,
+            "param_opt_min": 5, "emp_lib_min": 6, "expected": 24},
+  "params": {"scan_window": "8", "mz_error": "12.5", "ms1_error": "6.1"},
+  "last_warning": "",
+  "error": "",
+  "exit_code": null
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `state` | `queued` (submitted, not started), `running`, `done`, `failed` (non-zero exit), or `terminated` (killed by a signal: `scancel` or the Slurm time limit) |
+| `phase` | Pipeline phase, as in `.autodiann_state/phase` (see [Pipeline stages](#pipeline-stages)) |
+| `step` | What the job is doing now, e.g. a DIA-NN step or `Waiting for raw files (next scan in 600s)` |
+| `files.stable` | Stable raw files at the last scan (`null` before the first scan). Compare with `param_opt_min`, `emp_lib_min` or `expected`, depending on the phase |
+| `files.preprocessed` / `files.processed` | Files done in the pre-processing / per-run processing steps |
+| `params` | Scan window and mass accuracies in use (blank until known) |
+| `last_warning` / `error` | Last `WARNING:` / `ERROR:` line logged; on `failed` or `terminated`, `error` says why the job stopped |
+| `exit_code` | Set once the job has exited |
+
+`updated_at` advances at least every `POLL_INTERVAL`, except during a DIA-NN step, which can take hours. A job killed with `SIGKILL` (e.g. a node failure) cannot update the file, so a monitor should also check the job with `squeue -j <job_id>`. If the file says `queued` or `running` but the job is gone, the job died without recording it.
+
+The job runs under Slurm, not in your login session, so it is unaffected if your SSH connection drops. Even a submission cut off mid-way completes: `autodiann.sh` ignores the hangup and writes the job ID to `status.json` before printing anything. To pick up monitoring after reconnecting, read `status.json`, check `squeue -j <job_id>`, and follow the `log` file.
+
+## Config schema
+
+`conf_schema.py` describes `autodiann.conf` for tools that edit it, generating the description from the template `autodiann.conf` next to the script. The template's comments supply the help text and its values the defaults:
+
+```bash
+python3 autodiann/conf_schema.py schema               # sections and fields as JSON
+python3 autodiann/conf_schema.py values my.conf       # {KEY: value} from a config
+python3 autodiann/conf_schema.py validate my.conf     # value checks (TSV; --json for JSON)
+```
+
+Each field has `key`, `type` (`bool`, `int`, `float`, `string`, `enum`, `path`, `paths`, `list`), `default` and `help`, and may also have `required`, `choices`, `min`/`max`, `pattern`, `path_kind` (`file`/`dir`), `when` (shown only when another key has a given value, e.g. `MULTIPLEX_*` when `MULTIPLEX=true`), `advanced`, `danger` (destructive, e.g. `RERUN_FROM_SCRATCH`) or `secret`. A blank value means "use the built-in default" unless the field is `required`.
+
+When you add a setting, add it with a comment to `autodiann.conf`. It then appears in the schema automatically. Add an entry to `OVERRIDES` in `conf_schema.py` only if it needs a type or constraint that its default value doesn't imply.
 
 ## Manually triggering final quantitation
 

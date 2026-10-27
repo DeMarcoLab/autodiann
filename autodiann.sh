@@ -30,13 +30,123 @@
 # Usage (from the directory containing autodiann.conf):
 #   bash autodiann/autodiann.sh
 #   bash autodiann/autodiann.sh /path/to/autodiann.conf
+#   bash autodiann/autodiann.sh --validate [--json] [/path/to/autodiann.conf]
+#
+# --validate checks the config, paths and Slurm access without submitting
+# anything; exit status 0 = no errors, 1 = errors. --json prints the result as
+# JSON (for tools such as a UI).
+#
+# While running, the job keeps a machine-readable summary of its progress in
+# OUT_DIR/.autodiann_state/status.json (see "Status file" in README.md).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+VALIDATE=false
+VALIDATE_JSON=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --validate) VALIDATE=true ;;
+        --json)     VALIDATE_JSON=true ;;
+        --)         shift; break ;;
+        -*)         echo "ERROR: unknown option: $1" >&2
+                    echo "Usage: $(basename "$0") [--validate [--json]] [autodiann.conf]" >&2
+                    exit 2 ;;
+        *)          break ;;
+    esac
+    shift
+done
 CONF="${1:-${SLURM_SUBMIT_DIR:-$PWD}/autodiann.conf}"
 
+# ---------------------------------------------------------------------------
+# JSON output and config validation helpers
+# ---------------------------------------------------------------------------
+
+# Print $1 as a JSON string.
+json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '"%s"' "$s"
+}
+
+# Print $1 as a JSON number, or null if it is not a whole number.
+json_int() {
+    if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf 'null'; fi
+}
+
+# Findings of --validate, each "KEY<TAB>message" (info: "name<TAB>value").
+VALIDATE_ERRORS=()
+VALIDATE_WARNINGS=()
+VALIDATE_INFO=()
+
+# A config problem: fatal normally, collected under --validate.
+conf_error() {
+    if [[ "$VALIDATE" == "true" ]]; then
+        VALIDATE_ERRORS+=("$1"$'\t'"$2")
+    else
+        echo "ERROR: $2" >&2
+        exit 1
+    fi
+}
+conf_warning() { VALIDATE_WARNINGS+=("$1"$'\t'"$2"); }
+conf_info()    { VALIDATE_INFO+=("$1"$'\t'"$2"); }
+
+# Print the --validate result (text or JSON); exit 1 if there were errors.
+validate_report() {
+    local entry first n_err=${#VALIDATE_ERRORS[@]}
+    if [[ "$VALIDATE_JSON" == "true" ]]; then
+        _json_list() {
+            local e first=1
+            printf '['
+            for e in "$@"; do
+                [[ $first -eq 1 ]] || printf ','
+                first=0
+                printf '\n    {"key": %s, "message": %s}' \
+                    "$(json_str "${e%%$'\t'*}")" "$(json_str "${e#*$'\t'}")"
+            done
+            [[ $first -eq 1 ]] && printf ']' || printf '\n  ]'
+        }
+        printf '{\n  "ok": %s,\n  "conf": %s,\n' \
+            "$([[ $n_err -eq 0 ]] && echo true || echo false)" "$(json_str "$CONF")"
+        printf '  "errors": %s,\n' "$(_json_list ${VALIDATE_ERRORS[@]+"${VALIDATE_ERRORS[@]}"})"
+        printf '  "warnings": %s,\n' "$(_json_list ${VALIDATE_WARNINGS[@]+"${VALIDATE_WARNINGS[@]}"})"
+        printf '  "info": {'
+        first=1
+        for entry in ${VALIDATE_INFO[@]+"${VALIDATE_INFO[@]}"}; do
+            [[ $first -eq 1 ]] || printf ','
+            first=0
+            printf '\n    %s: %s' "$(json_str "${entry%%$'\t'*}")" "$(json_str "${entry#*$'\t'}")"
+        done
+        [[ $first -eq 1 ]] && printf '}\n}\n' || printf '\n  }\n}\n'
+    else
+        for entry in ${VALIDATE_ERRORS[@]+"${VALIDATE_ERRORS[@]}"}; do
+            echo "ERROR   [${entry%%$'\t'*}] ${entry#*$'\t'}"
+        done
+        for entry in ${VALIDATE_WARNINGS[@]+"${VALIDATE_WARNINGS[@]}"}; do
+            echo "WARNING [${entry%%$'\t'*}] ${entry#*$'\t'}"
+        done
+        for entry in ${VALIDATE_INFO[@]+"${VALIDATE_INFO[@]}"}; do
+            echo "INFO    ${entry%%$'\t'*}: ${entry#*$'\t'}"
+        done
+        if [[ $n_err -eq 0 ]]; then
+            echo "Config OK: $CONF"
+        else
+            echo "$n_err error(s) in $CONF"
+        fi
+    fi
+    [[ $n_err -eq 0 ]]
+}
+
 if [[ ! -f "$CONF" ]]; then
+    if [[ "$VALIDATE" == "true" ]]; then
+        conf_error CONF "config file not found: $CONF"
+        validate_report || exit 1
+    fi
     echo "ERROR: config file not found: $CONF" >&2
     exit 1
 fi
@@ -65,8 +175,7 @@ for _d in ${RAW_DIR:-}; do
     RAW_DIRS+=("$_d")
 done
 if [[ ${#RAW_DIRS[@]} -eq 0 ]]; then
-    echo "ERROR: RAW_DIR is not set in $CONF" >&2
-    exit 1
+    conf_error RAW_DIR "RAW_DIR is not set in $CONF"
 fi
 # Canonical space-joined form for logging and the env file.
 RAW_DIR="${RAW_DIRS[*]}"
@@ -154,7 +263,192 @@ build_multiplex_spec() {
 }
 
 if [[ "$MULTIPLEX" == "true" ]]; then
-    build_multiplex_spec || exit 1
+    if [[ "$VALIDATE" == "true" ]]; then
+        _mx_err=$(build_multiplex_spec 2>&1) \
+            || conf_error MULTIPLEX_CHANNELS "${_mx_err#ERROR: }"
+    else
+        build_multiplex_spec || exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Status file
+# ---------------------------------------------------------------------------
+# OUT_DIR/.autodiann_state/status.json is a machine-readable summary of the
+# run for tools that monitor it. It is replaced atomically on submission,
+# every phase change, every DIA-NN step and every poll, and once more when the
+# job exits. Failing to write it never stops the pipeline.
+
+STATE_DIR="$OUT_DIR/.autodiann_state"
+STATUS_FILE="$STATE_DIR/status.json"
+STATUS_JOB_ID="${SLURM_JOB_ID:-}"
+STATUS_STARTED=""   # when the Slurm job started
+STATUS_STEP=""      # what the pipeline is doing right now
+STATUS_WARNING=""   # last WARNING logged
+STATUS_ERROR=""     # last ERROR logged, or why the job stopped
+n_stable=""         # stable raw files at the last scan
+
+now_iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+# Number of lines in file $1; nothing if it does not exist.
+count_lines() {
+    [[ -f "$1" ]] && echo $(( $(wc -l < "$1") ))
+    return 0
+}
+
+# write_status <state> [exit code]. state: queued, running, done, failed or
+# terminated (killed by a signal: scancel or the Slurm time limit).
+write_status() {
+    local state="$1" exit_code="${2:-}" tmp="$STATUS_FILE.tmp.$$"
+    [[ -d "$STATE_DIR" ]] || return 0
+    {
+        cat > "$tmp" <<EOF
+{
+  "schema_version": 1,
+  "state": $(json_str "$state"),
+  "phase": $(json_str "$(cat "$STATE_DIR/phase" 2>/dev/null || echo INIT)"),
+  "step": $(json_str "$STATUS_STEP"),
+  "job_id": $(json_str "$STATUS_JOB_ID"),
+  "conf": $(json_str "$CONF"),
+  "out_dir": $(json_str "$OUT_DIR"),
+  "log": $(json_str "${STATUS_JOB_ID:+$OUT_DIR/autodiann_$STATUS_JOB_ID.log}"),
+  "started_at": $(json_str "$STATUS_STARTED"),
+  "updated_at": $(json_str "$(now_iso)"),
+  "files": {
+    "stable": $(json_int "$n_stable"),
+    "preprocessed": $(json_int "$(count_lines "$STATE_DIR/preprocess_files.txt")"),
+    "processed": $(json_int "$(count_lines "$STATE_DIR/processed_files.txt")"),
+    "param_opt_min": $(json_int "${PARAM_OPT_MIN_FILES:-}"),
+    "emp_lib_min": $(json_int "${EMP_LIB_MIN_FILES:-}"),
+    "expected": $(json_int "${TOTAL_FILES_EXPECTED:-}")
+  },
+  "params": {
+    "scan_window": $(json_str "${SCAN_WINDOW:-}"),
+    "mz_error": $(json_str "${MZ_ERROR:-}"),
+    "ms1_error": $(json_str "${MS1_ERROR:-}")
+  },
+  "last_warning": $(json_str "$STATUS_WARNING"),
+  "error": $(json_str "$STATUS_ERROR"),
+  "exit_code": $(json_int "$exit_code")
+}
+EOF
+        mv -f "$tmp" "$STATUS_FILE"
+    } 2>/dev/null || rm -f "$tmp" 2>/dev/null
+    return 0
+}
+
+# Record what the pipeline is about to do (shown as "step" in status.json).
+set_step() { STATUS_STEP="$1"; write_status running; }
+
+# ---------------------------------------------------------------------------
+# --validate
+# ---------------------------------------------------------------------------
+
+# Deepest existing directory on the path to $1.
+nearest_dir() {
+    local d="$1"
+    while [[ ! -d "$d" ]]; do d=$(dirname "$d"); done
+    echo "$d"
+}
+
+# Checks that need the cluster (paths, Slurm) on top of the value checks in
+# conf_schema.py. Problems are collected for validate_report, not fatal.
+validate_config() {
+    local d f n out level key msg job rc=0 lib
+    local -a roots=()
+
+    if command -v python3 >/dev/null 2>&1; then
+        out=$(python3 "$SCRIPT_DIR/conf_schema.py" validate "$CONF" 2>&1) || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            conf_warning CONF "value checks skipped; conf_schema.py failed: $out"
+        else
+            while IFS=$'\t' read -r level key msg; do
+                case "$level" in
+                    ERROR)   conf_error "$key" "$msg" ;;
+                    WARNING) conf_warning "$key" "$msg" ;;
+                esac
+            done <<<"$out"
+        fi
+    else
+        conf_warning CONF "python3 not found; value checks skipped"
+    fi
+
+    if [[ -n "$FASTA" && ! -r "$FASTA" ]]; then
+        conf_error FASTA "FASTA file not found: $FASTA"
+    fi
+    for f in $EXTRA_FASTAS; do
+        if [[ ! -r "$f" ]]; then
+            conf_error EXTRA_FASTAS "extra FASTA file not found: $f"
+        fi
+    done
+
+    lib="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
+    if [[ "${GENERATE_INSILICO:-false}" == "true" ]]; then
+        d=$(nearest_dir "$INSILICO_LIB_DIR")
+        if [[ ! -w "$d" ]]; then
+            conf_error INSILICO_LIB_DIR "cannot create the in silico library: $d is not writable"
+        fi
+    elif [[ ! -f "$lib" ]]; then
+        conf_error INSILICO_LIB_DIR "predicted library not found: $lib (set GENERATE_INSILICO=true to create it)"
+    fi
+
+    for d in ${RAW_DIRS[@]+"${RAW_DIRS[@]}"}; do
+        if [[ -d "$d" ]]; then
+            roots+=("$d")
+        else
+            conf_warning RAW_DIR "raw directory does not exist yet (will be picked up if created): $d"
+        fi
+    done
+    if [[ ${#roots[@]} -gt 0 ]]; then
+        n=$( { find "${roots[@]}" \( -type d -name "*.d" -print -prune \) \
+                 -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print \) \
+                 2>/dev/null || true; } | wc -l)
+        conf_info raw_files_found "$(( n ))"
+    fi
+
+    if [[ -n "$OUT_DIR" ]]; then
+        d=$(nearest_dir "$OUT_DIR")
+        if [[ ! -w "$d" ]]; then
+            conf_error OUT_DIR "OUT_DIR is not writable: $d"
+        fi
+        if [[ -f "$STATE_DIR/phase" ]]; then
+            conf_info existing_phase "$(cat "$STATE_DIR/phase")"
+            if [[ "${RERUN_FROM_SCRATCH:-false}" == "true" ]]; then
+                conf_warning RERUN_FROM_SCRATCH "RERUN_FROM_SCRATCH=true discards the existing analysis in $OUT_DIR"
+            else
+                conf_warning OUT_DIR "OUT_DIR already holds an analysis (phase $(cat "$STATE_DIR/phase")); a new job resumes it"
+            fi
+        fi
+        job=$(grep -oP '"job_id": *"\K[0-9]+' "$STATUS_FILE" 2>/dev/null || true)
+        if [[ -n "$job" ]] && command -v squeue >/dev/null 2>&1 \
+           && [[ -n "$(squeue -h -j "$job" -o %i 2>/dev/null || true)" ]]; then
+            conf_error OUT_DIR "autodiann job $job is already queued or running for this OUT_DIR"
+        fi
+    fi
+
+    if ! command -v sbatch >/dev/null 2>&1; then
+        conf_error SLURM "sbatch not found; run from a Slurm login node"
+    elif command -v sinfo >/dev/null 2>&1 \
+         && [[ -z "$(sinfo -h -p "${SLURM_PARTITION:-research}" -o %P 2>/dev/null || true)" ]]; then
+        conf_error SLURM_PARTITION "Slurm partition not found: ${SLURM_PARTITION:-research}"
+    fi
+
+    if [[ -n "${NOTIFY_EMAIL:-}" ]]; then
+        if [[ -z "${SMTP_HOST:-}" ]]; then
+            conf_warning SMTP_HOST "NOTIFY_EMAIL is set but SMTP_HOST is blank; no emails will be sent"
+        elif [[ ! -r "${SMTP_PASSWORD_FILE:-}" && ! -r "$SCRIPT_DIR/smtp_password" \
+                && -z "${SMTP_PASSWORD:-}" ]]; then
+            conf_warning SMTP_PASSWORD "no SMTP password found (SMTP_PASSWORD_FILE, $SCRIPT_DIR/smtp_password or SMTP_PASSWORD); emails may fail"
+        fi
+    fi
+
+    conf_info out_dir "$OUT_DIR"
+    conf_info status_file "$STATUS_FILE"
+}
+
+if [[ "$VALIDATE" == "true" ]]; then
+    validate_config
+    validate_report && exit 0 || exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -166,9 +460,15 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
     MEM_PER_CPU="${MEM_PER_CPU:-8g}"
     TIME_LIMIT="${TIME_LIMIT:-7-00:00:00}"
     SLURM_PARTITION="${SLURM_PARTITION:-research}"
-    mkdir -p "$OUT_DIR"
-    echo "Submitting autodiann job (${CPUS} CPUs, ${MEM_PER_CPU}/CPU, time ${TIME_LIMIT})..."
-    exec sbatch \
+    mkdir -p "$STATE_DIR"
+    # If the SSH session drops mid-submit, finish anyway: ignore the hangup,
+    # don't let a write to the dead terminal abort us, and record the job ID
+    # in status.json before printing it, so a reconnecting client can find it.
+    # Nothing goes to stdout until then (a failed buffered write could
+    # otherwise leak into the status file's command substitutions).
+    trap '' HUP PIPE
+    echo "Submitting autodiann job (${CPUS} CPUs, ${MEM_PER_CPU}/CPU, time ${TIME_LIMIT})..." >&2 || true
+    _sbatch_out=$(sbatch --parsable \
         --job-name=autodiann \
         --partition="$SLURM_PARTITION" \
         --cpus-per-task="$CPUS" \
@@ -177,7 +477,11 @@ if [[ -z "${SLURM_JOB_ID:-}" ]]; then
         --output="$OUT_DIR/autodiann_%j.log" \
         --error="$OUT_DIR/autodiann_%j.log" \
         --export="ALL,AUTODIANN_SCRIPT_DIR=$SCRIPT_DIR" \
-        "$0" "$CONF"
+        "$0" "$CONF") || exit $?
+    STATUS_JOB_ID="${_sbatch_out%%;*}"
+    write_status queued
+    echo "Submitted batch job $STATUS_JOB_ID" || true
+    exit 0
 fi
 
 # Inside a Slurm job BASH_SOURCE[0] resolves to the spool copy; use the
@@ -228,13 +532,18 @@ THREADS="${THREADS_OVERRIDE:-$((SLURM_CPUS_PER_TASK * 2))}"
 # ---------------------------------------------------------------------------
 # Defined before any step that logs (e.g. the startup .quant cleanup below).
 
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+log() {
+    case "$*" in
+        ERROR:*)   STATUS_ERROR="$*" ;;
+        WARNING:*) STATUS_WARNING="$*" ;;
+    esac
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
 
 # ---------------------------------------------------------------------------
 # State directory and files
 # ---------------------------------------------------------------------------
 
-STATE_DIR="$OUT_DIR/.autodiann_state"
 mkdir -p "$STATE_DIR"
 
 PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"
@@ -246,6 +555,29 @@ STAGE_MAP="$STATE_DIR/staged_map.tsv"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
 
 STATE_FILE="$STATE_DIR/phase"
+
+# Mark the job running in status.json, and record how it ended on any exit
+# other than DONE (which writes its own status).
+STATUS_STARTED=$(now_iso)
+write_status running
+
+on_exit() {
+    local rc=$?
+    if declare -F clear_staged_copies >/dev/null; then
+        clear_staged_copies
+    fi
+    [[ $rc -eq 0 ]] && return 0
+    if [[ $rc -ge 128 ]]; then
+        STATUS_ERROR="Terminated by signal $(( rc - 128 )) (scancel or Slurm time limit)${STATUS_STEP:+ during: $STATUS_STEP}"
+        write_status terminated "$rc"
+    else
+        STATUS_ERROR="${STATUS_ERROR:-Exited with status $rc${STATUS_STEP:+ during: $STATUS_STEP}}"
+        write_status failed "$rc"
+    fi
+}
+trap on_exit EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # ---------------------------------------------------------------------------
 # Startup cleanup: remove empty .quant files left by interrupted batch runs.
@@ -677,7 +1009,12 @@ resolve_lib_for_runs() {
 # ---------------------------------------------------------------------------
 
 get_phase() { cat "$STATE_FILE" 2>/dev/null || echo "INIT"; }
-set_phase() { echo "$1" > "$STATE_FILE"; log "Phase → $1"; }
+set_phase() {
+    echo "$1" > "$STATE_FILE"
+    log "Phase → $1"
+    STATUS_STEP=""
+    write_status running
+}
 
 # ---------------------------------------------------------------------------
 # Main
@@ -700,9 +1037,8 @@ fi
 mkdir -p "$OUT_DIR"
 
 # Staged raw-file copies exist only for the duration of the DIA-NN step using
-# them; drop any left by an interrupted step now, and on any exit.
+# them; drop any left by an interrupted step now (on_exit does so on any exit).
 clear_staged_copies
-trap clear_staged_copies EXIT
 
 # Recover params inferred during a previous run so that a restart doesn't
 # overwrite SCAN_WINDOW / MZ_ERROR / MS1_ERROR / LIB_FOR_RUNS with the blank
@@ -798,6 +1134,7 @@ fi
 if [[ "$(get_phase)" == "INIT" ]]; then
     if [[ "$GENERATE_INSILICO" == "true" ]]; then
         log "Running in silico library generation..."
+        set_step "Generating in silico library"
         bash "$SCRIPT_DIR/gen_insilico.sh"
     else
         PREDICTED_LIB="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
@@ -849,6 +1186,7 @@ while true; do
             printf '%s\n' "${opt_files[@]}" > "$OPT_FILE_LIST"
             set_phase "OPT_RUNNING"
             log "Running parameter optimisation (${#opt_files[@]} files)..."
+            set_step "Optimising search parameters (${#opt_files[@]} files)"
             stage_in "$OPT_FILE_LIST"
             bash "$SCRIPT_DIR/opt_params.sh" "$OPT_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/opt_params.log"
@@ -877,6 +1215,7 @@ while true; do
             continue
         fi
         log "Restarting parameter optimisation..."
+        set_step "Optimising search parameters ($(count_lines "$OPT_FILE_LIST") files)"
         stage_in "$OPT_FILE_LIST"
         bash "$SCRIPT_DIR/opt_params.sh" "$OPT_FILE_LIST" \
             2>&1 | tee "$STATE_DIR/opt_params.log"
@@ -917,6 +1256,7 @@ while true; do
             PRE_BATCH="$STATE_DIR/preprocess_batch.txt"
             printf '%s\n' "${to_preprocess[@]}" > "$PRE_BATCH"
             log "Pre-processing (in silico): ${#to_preprocess[@]} file(s)."
+            set_step "Pre-processing ${#to_preprocess[@]} file(s) with the in silico library"
             stage_in "$PRE_BATCH"
             bash "$SCRIPT_DIR/preprocess_run.sh" "$PRE_BATCH"
             stage_out "$PRE_BATCH"
@@ -942,6 +1282,7 @@ while true; do
             else
                 set_phase "EMP_RUNNING"
                 log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
+                set_step "Generating empirical library (${#emp_files[@]} files)"
                 stage_in "$EMP_FILE_LIST"
                 bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                     2>&1 | tee "$STATE_DIR/empirical.log"
@@ -970,6 +1311,7 @@ while true; do
             write_env_file
         else
             log "Restarting empirical library generation (reusing available .quant files)..."
+            set_step "Generating empirical library ($(count_lines "$EMP_FILE_LIST") files)"
             stage_in "$EMP_FILE_LIST"
             bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/empirical.log"
@@ -998,6 +1340,7 @@ while true; do
             PROC_BATCH="$STATE_DIR/process_batch.txt"
             printf '%s\n' "${to_process[@]}" > "$PROC_BATCH"
             log "Processing: ${#to_process[@]} file(s)."
+            set_step "Processing ${#to_process[@]} file(s)"
             stage_in "$PROC_BATCH"
             bash "$SCRIPT_DIR/process_run.sh" "$PROC_BATCH"
             stage_out "$PROC_BATCH"
@@ -1033,6 +1376,7 @@ while true; do
         cp "$PROCESSED_LIST" "$FINAL_FILE_LIST"
         n_final=$(wc -l < "$FINAL_FILE_LIST")
         log "Running final MBR + quantitation ($n_final files)..."
+        set_step "Final quantitation ($n_final files)"
         stage_in "$FINAL_FILE_LIST"
         bash "$SCRIPT_DIR/final_quant.sh" "$FINAL_FILE_LIST" "$ENV_FILE"
         stage_out "$FINAL_FILE_LIST"
@@ -1044,6 +1388,7 @@ while true; do
     # -----------------------------------------------------------------------
     DONE)
         log "Pipeline complete. Results in $OUT_DIR/final/"
+        write_status done 0
         exit 0
         ;;
 
@@ -1053,5 +1398,6 @@ while true; do
         ;;
     esac
 
+    set_step "Waiting for raw files (next scan in ${POLL_INTERVAL}s)"
     sleep "$POLL_INTERVAL"
 done
