@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>autodiann</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/">autodiann</a>
+  <nav>
+    <a href="#/" data-nav="runs">Runs</a>
+    <a href="#/analysis" data-nav="analysis">Analysis</a>
+    <a href="#/inspect" data-nav="inspect">Inspect</a>
+    <a href="#/settings" data-nav="settings">Settings</a>
+  </nav>
+  <div class="spacer"></div>
+  <select id="profile" title="Cluster profile" hidden></select>
+  <button id="conn" class="conn" type="button"><span class="dot"></span><span class="label">…</span></button>
+</header>
+<div id="banner"></div>
+<main id="view"></main>
+<div id="modal-root"></div>
+<div id="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>
