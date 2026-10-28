@@ -857,26 +857,60 @@ clear_staged_copies() {
     return 0
 }
 
-get_stable_files() {
-    local now f src size mtime age prev_size
+# Seconds this node's clock runs ahead of the file server's, or 0. Timestamps on
+# a network filesystem come from the server, so a lagging server clock would
+# make files look older than they are. Measured by writing a probe file in
+# STATE_DIR, which is assumed to share a server with RAW_DIR; a lead in the
+# other direction only delays files, so it is ignored.
+clock_lag() {
+    local probe="$STATE_DIR/.clock_probe" now ts
     now=$(date +%s)
+    : > "$probe" 2>/dev/null || { echo 0; return; }
+    ts=$(stat -c %Z "$probe" 2>/dev/null) || { echo 0; return; }
+    rm -f "$probe"
+    echo $(( now > ts ? now - ts : 0 ))
+}
+
+# "<size> <last change>" for raw file $1, where last change is the latest mtime
+# or ctime in epoch seconds. ctime cannot be set by copy tools, so a copy that
+# preserves the source's old mtime (cp -p, rsync -t, robocopy, Globus) still
+# looks recent until it is finished. A Bruker .d is a directory whose own size
+# and times do not move while the files inside it grow, so it is summed over
+# its contents.
+file_state() {
+    if [[ -d "$1" ]]; then
+        find -L "$1" -printf '%s %T@ %C@\n' 2>/dev/null | awk '
+            { s += $1; t = int($2 > $3 ? $2 : $3); if (t > m) m = t }
+            END { if (NR) print s + 0, m + 0; else exit 1 }'
+    else
+        stat -Lc '%s %Y %Z' "$1" 2>/dev/null | awk '{ print $1, ($2 > $3 ? $2 : $3) }'
+    fi
+}
+
+# Raw files that are complete: non-empty, with no change to their data or
+# metadata for at least FILE_STABLE_SECS, and the same size as at the previous
+# scan if they were seen then. A file needs no earlier sighting, so files that
+# were already in place when autodiann started are used at the first scan.
+get_stable_files() {
+    local now f src state size changed prev_size
+    now=$(( $(date +%s) - $(clock_lag) ))
     local tmp
     tmp=$(mktemp "$STATE_DIR/.snapshot.XXXXXX")
 
     while IFS= read -r f; do
-        # Staged entries are usually absent between steps; the size/mtime
+        # Staged entries are usually absent between steps; the size/times
         # that matter are the source raw file's.
         src=$(source_of "$f")
-        size=$(stat -Lc %s "$src" 2>/dev/null) || continue
+        state=$(file_state "$src") && [[ -n "$state" ]] || continue
+        read -r size changed <<<"$state"
         [[ $size -gt 0 ]] || continue
-        mtime=$(stat -Lc %Y "$src" 2>/dev/null) || continue
-        age=$(( now - mtime ))
 
         printf '%s\t%s\n' "$f" "$size" >> "$tmp"
 
         prev_size=$(awk -F'\t' -v p="$f" '$1==p{print $2}' "$SIZE_SNAPSHOT")
 
-        if [[ "$size" == "$prev_size" && $age -ge $FILE_STABLE_SECS ]]; then
+        if [[ ( -z "$prev_size" || "$size" == "$prev_size" ) \
+              && $(( now - changed )) -ge $FILE_STABLE_SECS ]]; then
             echo "$f"
         fi
     done < <(get_valid_files)
@@ -887,8 +921,8 @@ get_stable_files() {
 top_n_by_size() {
     local n="$1"; shift
     for f in "$@"; do
-        size=$(stat -Lc %s "$(source_of "$f")" 2>/dev/null) || continue
-        printf '%s\t%s\n' "$size" "$f"
+        size=$(file_state "$(source_of "$f")") && [[ -n "$size" ]] || continue
+        printf '%s\t%s\n' "${size%% *}" "$f"
     done | sort -rn | head -n "$n" | cut -f2
 }
 

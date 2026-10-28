@@ -86,7 +86,7 @@ DONE
  └─ results written to OUT_DIR/final/
 ```
 
-A raw file is considered stable only when its size is unchanged between two consecutive polls and its mtime is at least `FILE_STABLE_SECS` old. This prevents partially-transferred files from being processed.
+A raw file is considered stable only when it is non-empty and nothing about it — data or metadata — has changed for at least `FILE_STABLE_SECS`: both its mtime and its ctime must be that old, and its size must match the previous poll if it was seen then. ctime cannot be set by copy tools, so a copy that keeps the original's old mtime (`cp -p`, `rsync -t`, robocopy, Globus) still waits until it has finished; files that were already in place when autodiann started are used at the first scan, with no extra poll. A Bruker `.d` folder is judged by the total size and newest change of the files inside it. The node clock is checked against the file server's at every scan, so a lagging server clock cannot make a file look older than it is. A transfer that dies and leaves a truncated file under its final name cannot be told apart from a complete one; remove such files before they go quiet.
 
 ## Output
 
@@ -232,7 +232,7 @@ If both `SCAN_WINDOW` and `MZ_ERROR` are set in the config, the parameter optimi
 | Parameter | Default | Description |
 |---|---|---|
 | `POLL_INTERVAL` | `600` | Seconds between scans of `RAW_DIR` |
-| `FILE_STABLE_SECS` | `600` | Minimum mtime age for a file to be considered complete. Should be ≥ `POLL_INTERVAL`, so at least one stable-size observation is guaranteed. |
+| `FILE_STABLE_SECS` | `600` | Seconds a file's data and metadata (mtime and ctime) must have been unchanged for it to be considered complete. Independent of `POLL_INTERVAL`. |
 
 ### Email notifications
 
@@ -473,7 +473,7 @@ bash autodiann/autooffload.sh <dest>           # copy stable files from cwd to <
 bash autodiann/autooffload.sh <src> <dest>     # copy stable files from <src> to <dest>
 ```
 
-It uses the same stability criterion as autodiann (size unchanged between polls, mtime ≥ `FILE_STABLE_SECS` old) and copies with `rsync --partial` so interrupted transfers resume cleanly. State is stored in `<dest>/.autooffload_state/`; restarting the script skips files already copied.
+It uses autodiann's earlier stability criterion (size unchanged between polls, mtime ≥ `FILE_STABLE_SECS` old) and copies with `rsync --partial` so interrupted transfers resume cleanly. State is stored in `<dest>/.autooffload_state/`; restarting the script skips files already copied.
 
 `POLL_INTERVAL` and `FILE_STABLE_SECS` are set at the top of each script. Both run until interrupted with Ctrl-C.
 
