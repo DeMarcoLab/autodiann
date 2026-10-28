@@ -53,6 +53,30 @@ def parse(text):
     return values
 
 
+def migrate(text, renamed):
+    """text with renamed settings ({old: {"key": new, "invert": bool}}, from
+    the schema) written under their new key. An old key is dropped when the
+    text also sets the new one, which then applies."""
+    present = set(parse(text))
+    lines = []
+    for line in text.splitlines():
+        m = _ASSIGN.match(line)
+        r = renamed.get(m.group(2)) if m else None
+        if r is None:
+            lines.append(line)
+            continue
+        if r["key"] in present:
+            continue
+        indent, _, rhs = m.groups()
+        raw, rest = split_inline_comment(rhs)
+        value = shell_value(raw)
+        if r.get("invert") and value in ("true", "false"):
+            value = "false" if value == "true" else "true"
+        lines.append(f"{indent}{r['key']}={shell_quote(value)}{rest}")
+        present.add(r["key"])
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
 def render(text, values):
     """text with each KEY in values set to values[KEY]."""
     lines = text.splitlines()

@@ -30,6 +30,13 @@ TEMPLATE = Path(__file__).resolve().parent / "autodiann.conf"
 ACRONYMS = {"DIA-NN", "MBR", "SILAC", "SMTP", "plexDIA"}
 
 _MULTIPLEX = {"when": {"MULTIPLEX": "true"}}
+_EMPIRICAL = {"when": {"USE_EMPIRICAL_FOR_RUNS": "true"}}
+
+# Settings replaced by another key: old key -> (new key, value inverted).
+# autodiann.sh still reads the old key when the new one is not set.
+RENAMED = {
+    "USE_INSILICO_FOR_RUNS": ("USE_EMPIRICAL_FOR_RUNS", True),
+}
 
 # Per-key details the template cannot express. Types inferred from the
 # template's default (bool / int / float / string) are overridden here.
@@ -47,7 +54,8 @@ OVERRIDES = {
     "WHITELIST": {"type": "list"},
     "BLACKLIST": {"type": "list"},
     "PARAM_OPT_MIN_FILES": {"min": 1},
-    "EMP_LIB_MIN_FILES": {"min": 1},
+    "EMP_LIB_MIN_FILES": dict(_EMPIRICAL, min=1),
+    "EMP_LIB_SUBSET_ONLY": _EMPIRICAL,
     "TOTAL_FILES_EXPECTED": {"min": 1},
     "QVALUE": {"min": 0, "max": 1},
     "MIN_PEP_LEN": {"min": 1},
@@ -206,8 +214,16 @@ def build_schema(template=TEMPLATE):
         if key not in known:
             print(f"conf_schema.py: OVERRIDES key {key} not in {template}",
                   file=sys.stderr)
+    renamed = {old: {"key": new, "invert": inv}
+               for old, (new, inv) in RENAMED.items()}
     return {"schema_version": SCHEMA_VERSION, "template": str(template),
-            "sections": sections}
+            "sections": sections, "renamed": renamed}
+
+
+def _renamed_value(value, invert):
+    if invert and value in ("true", "false"):
+        return "false" if value == "true" else "true"
+    return value
 
 
 def _num(field, value):
@@ -230,10 +246,30 @@ def validate(conf, template=TEMPLATE):
     def warn(key, msg):
         issues.append(("WARNING", key, msg))
 
+    for old, (new, invert) in RENAMED.items():
+        if old not in values:
+            continue
+        implied = _renamed_value(values[old], invert)
+        if new not in values:
+            values[new] = implied
+            warn(old, f"{old} is replaced by {new}; read as {new}={implied}")
+        elif values[new] != implied:
+            warn(old, f"{old} is replaced by {new} and is ignored "
+                      f"({new}={values[new]} applies)")
+
+    def applies(field):
+        """False for a field whose 'when' condition does not hold."""
+        return all(values.get(k, fields[k]["default"] if k in fields else "") == v
+                   for k, v in field.get("when", {}).items())
+
     for key, value in values.items():
+        if key in RENAMED:
+            continue
         field = fields.get(key)
         if field is None:
             warn(key, f"unknown setting {key} (not in the template; typo?)")
+            continue
+        if not applies(field):
             continue
         t = field["type"]
         if value == "":
@@ -260,7 +296,7 @@ def validate(conf, template=TEMPLATE):
             err(key, f"{key} has an invalid value '{value}'")
 
     for key, field in fields.items():
-        if field.get("required") and key not in values:
+        if field.get("required") and key not in values and applies(field):
             err(key, f"{key} must be set")
 
     def num(key):
@@ -275,19 +311,13 @@ def validate(conf, template=TEMPLATE):
             err(lo, f"{lo} ({a:g}) is greater than {hi} ({b:g})")
 
     a, b = num("PARAM_OPT_MIN_FILES"), num("EMP_LIB_MIN_FILES")
-    if a is not None and b is not None and a > b:
+    if a is not None and b is not None and a > b and applies(fields["EMP_LIB_MIN_FILES"]):
         err("PARAM_OPT_MIN_FILES",
             f"PARAM_OPT_MIN_FILES ({a}) must be <= EMP_LIB_MIN_FILES ({b})")
     b = num("TOTAL_FILES_EXPECTED")
     if a is not None and b is not None and a > b:
         warn("PARAM_OPT_MIN_FILES",
              f"PARAM_OPT_MIN_FILES ({a}) is more than TOTAL_FILES_EXPECTED ({b})")
-
-    a, b = num("FILE_STABLE_SECS"), num("POLL_INTERVAL")
-    if a is not None and b is not None and a < b:
-        warn("FILE_STABLE_SECS",
-             f"FILE_STABLE_SECS ({a}) is less than POLL_INTERVAL ({b}); a file "
-             "may be used before one stable-size check")
 
     sw, me = values.get("SCAN_WINDOW", ""), values.get("MZ_ERROR", "")
     if bool(sw) != bool(me):

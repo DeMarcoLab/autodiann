@@ -56,6 +56,51 @@ class ConfFileTest(unittest.TestCase):
             out = conffile.render("K=old\n", {"K": value})
             self.assertEqual(conffile.parse(out)["K"], value, out)
 
+    RENAMED = {"OLD": {"key": "NEW", "invert": True}}
+
+    def test_migrate_renames_and_inverts(self):
+        out = conffile.migrate("# c\nOLD=true  # note\nX=1\n", self.RENAMED)
+        self.assertEqual(out, "# c\nNEW=false  # note\nX=1\n")
+
+    def test_migrate_drops_old_key_when_new_is_set(self):
+        out = conffile.migrate("OLD=true\nX=1\nNEW=true\n", self.RENAMED)
+        self.assertEqual(conffile.parse(out), {"X": "1", "NEW": "true"})
+
+
+def _load_conf_schema():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("conf_schema", REPO / "conf_schema.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ConfSchemaTest(unittest.TestCase):
+    def issues(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+            f.write(text)
+        try:
+            return {(level, key) for level, key, _ in _load_conf_schema().validate(f.name)}
+        finally:
+            os.unlink(f.name)
+
+    BASE = 'FASTA=/f\nRAW_DIR=/r\nOUT_DIR=/o\nINSILICO_LIB_DIR=/l\n'
+
+    def test_empirical_settings_ignored_with_in_silico_library(self):
+        text = self.BASE + "EMP_LIB_MIN_FILES=0\nPARAM_OPT_MIN_FILES=9\n"
+        self.assertEqual(self.issues(text + "USE_EMPIRICAL_FOR_RUNS=false\n"), set())
+        self.assertEqual(self.issues(text + "USE_EMPIRICAL_FOR_RUNS=true\n"),
+                         {("ERROR", "EMP_LIB_MIN_FILES"), ("ERROR", "PARAM_OPT_MIN_FILES")})
+
+    def test_renamed_key(self):
+        # Consistent with the new key: no message. Alone: read and reported.
+        self.assertEqual(self.issues(self.BASE + "USE_INSILICO_FOR_RUNS=true\n"
+                                     "USE_EMPIRICAL_FOR_RUNS=false\n"), set())
+        self.assertEqual(self.issues(self.BASE + "USE_INSILICO_FOR_RUNS=false\n"
+                                     "EMP_LIB_MIN_FILES=0\n"),
+                         {("WARNING", "USE_INSILICO_FOR_RUNS"), ("ERROR", "EMP_LIB_MIN_FILES"),
+                          ("ERROR", "PARAM_OPT_MIN_FILES")})
+
 
 class SummarizeTest(unittest.TestCase):
     def raw(self, state=None, job="5", phase="", sacct=""):
@@ -75,6 +120,12 @@ class SummarizeTest(unittest.TestCase):
     def test_not_lost_if_queue_unreadable(self):
         s = summarize(self.raw("running"), False, {})
         self.assertEqual(s["state"], "running")
+
+    def test_use_empirical_passed_through(self):
+        raw = self.raw("running")
+        self.assertIsNone(summarize(raw, True, {})["use_empirical"])
+        raw["status"]["use_empirical"] = False
+        self.assertIs(summarize(raw, True, {})["use_empirical"], False)
 
     def test_finished_states(self):
         self.assertEqual(summarize(self.raw("done"), True, {})["state"], "done")
@@ -185,6 +236,27 @@ class EndToEndTest(unittest.TestCase):
         self.assertFalse(res["saved"])
         self.assertEqual(res["job_id"], "")
         self.assertFalse((self.tmp / "analysis" / "autodiann.conf").exists())
+
+    def test_03b_count_and_migrate(self):
+        a = self.tmp / "analysis-old"
+        a.mkdir()
+        (a / "autodiann.conf").write_text("USE_INSILICO_FOR_RUNS=true\nCPUS=4\n")
+        code, res = self.api("POST", "/api/conf/load", {"dir": str(a)})
+        self.assertEqual(res["values"], {"USE_EMPIRICAL_FOR_RUNS": "false", "CPUS": "4"})
+
+        # raw_files_found applies BLACKLIST, as the pipeline does.
+        extra = self.tmp / "raw" / "wash_01.raw"
+        extra.write_text("raw")
+        try:
+            values = dict(self.good_values(), BLACKLIST="wash")
+            code, v = self.api("POST", "/api/validate", {"dir": str(a), "values": values})
+            self.assertEqual(v["info"]["raw_files_found"], "1", v)
+            code, v = self.api("POST", "/api/validate",
+                               {"dir": str(a), "values": dict(values, BLACKLIST="")})
+            self.assertEqual(v["info"]["raw_files_found"], "2", v)
+            self.assertNotIn("USE_INSILICO_FOR_RUNS", {w["key"] for w in v["warnings"]})
+        finally:
+            extra.unlink()
 
     def test_04_submit_monitor_control(self):
         a = f"{self.tmp}/analysis"

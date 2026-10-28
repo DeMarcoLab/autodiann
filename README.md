@@ -54,7 +54,7 @@ To check a config before submitting, see [Validating a config](#validating-a-con
 ```
 INIT
  └─ (optional) generate in silico library from FASTA
- └─ if SCAN_WINDOW + MZ_ERROR already set: skip to WAITING_FOR_EMP
+ └─ if SCAN_WINDOW + MZ_ERROR already set: skip parameter optimisation
 
 WAITING_FOR_PARAMS
  └─ poll until PARAM_OPT_MIN_FILES stable raw files present
@@ -63,7 +63,8 @@ WAITING_FOR_PARAMS
     if more files are already stable, the rest are not included
  └─ parse "Averaged recommended settings" → set SCAN_WINDOW, MZ_ERROR, MS1_ERROR
 
-WAITING_FOR_EMP
+WAITING_FOR_EMP (only with USE_EMPIRICAL_FOR_RUNS=true; otherwise
+                 straight to PROCESSING with the in silico library)
  └─ pre-process all stable files with in silico library (fixed params)
     writing .quant files to OUT_DIR/temp/
  └─ once EMP_LIB_MIN_FILES files pre-processed:
@@ -117,7 +118,7 @@ A raw file is considered stable only when it is non-empty and nothing about it �
 | Parameter | Default | Description |
 |---|---|---|
 | `GENERATE_INSILICO` | `false` | Generate in silico library from FASTA before anything else |
-| `USE_EMPIRICAL_FOR_RUNS` | `false` | Use empirical library for per-run processing and final quantitation instead of the in silico library. Default (`false`) uses the in silico library and skips empirical library generation entirely |
+| `USE_EMPIRICAL_FOR_RUNS` | `false` | Use empirical library for per-run processing and final quantitation instead of the in silico library. Default (`false`) uses the in silico library and skips the pre-processing pass and empirical library generation entirely. Replaces `USE_INSILICO_FOR_RUNS` (its inverse), which is still read from older configs that do not set this |
 | `USE_MBR` | *(blank)* | Whether the final quantitation step uses match-between-runs (MBR). Blank defaults to MBR **on** when the in silico library is used (`USE_EMPIRICAL_FOR_RUNS=false`, the default) and **off** when the empirical library is used; set explicitly to `true`/`false` to override. Resolved in `final_quant.sh`; MBR adds `--reanalyse --rt-profiling` to the final DIA-NN call |
 | `SKIP_FINAL_QUANT` | `false` | Exit after per-run processing; skip final quantitation (+ MBR if enabled) |
 | `RERUN_FINAL_ONLY` | `false` | Skip straight to final MBR + quantitation using all currently valid files |
@@ -172,8 +173,8 @@ filenames.
 
 | Parameter | Default | Description |
 |---|---|---|
-| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation; the run then uses only the largest N stable files, never more, however many are stable at that point. Must be ≤ `EMP_LIB_MIN_FILES` |
-| `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation |
+| `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation; the run then uses only the largest N stable files, never more, however many are stable at that point. Must be ≤ `EMP_LIB_MIN_FILES` when the empirical library is used |
+| `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation. Ignored unless `USE_EMPIRICAL_FOR_RUNS=true` |
 | `EMP_LIB_SUBSET_ONLY` | `false` | Pre-process and build the empirical library from only the `EMP_LIB_MIN_FILES` largest files, even when more are already stable. Mirrors the parameter-optimisation behaviour and speeds up the empirical-library phase on large existing datasets |
 | `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached |
 
@@ -367,10 +368,10 @@ bash autodiann/autodiann.sh --validate --json [/path/to/autodiann.conf]
 
 Checks the config without submitting anything:
 
-- values: types, ranges, choices, unknown keys (likely typos), and consistency such as `MIN_*` ≤ `MAX_*` and `PARAM_OPT_MIN_FILES` ≤ `EMP_LIB_MIN_FILES` (done by `conf_schema.py`)
+- values: types, ranges, choices, unknown keys (likely typos), and consistency such as `MIN_*` ≤ `MAX_*` and `PARAM_OPT_MIN_FILES` ≤ `EMP_LIB_MIN_FILES` (done by `conf_schema.py`; settings that do not apply, such as the empirical-library ones with the in silico library, are not checked)
 - multiplexing settings, as at submission
 - `FASTA` and `EXTRA_FASTAS` exist; the predicted library exists (or `GENERATE_INSILICO=true` and its directory is writable); `OUT_DIR` is writable
-- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far, before `WHITELIST`/`BLACKLIST`
+- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far that pass `WHITELIST`/`BLACKLIST` (the UI's *Count files* button for `TOTAL_FILES_EXPECTED` uses this)
 - whether `OUT_DIR` already holds an analysis that a new job would resume, and whether an autodiann job for it is still queued or running
 - `sbatch` is available and `SLURM_PARTITION` exists
 - with `NOTIFY_EMAIL` set, that an SMTP host and password are configured
@@ -401,6 +402,7 @@ The job keeps a machine-readable summary of its progress in `OUT_DIR/.autodiann_
   "step": "Processing 3 file(s)",
   "job_id": "123456",
   "conf": "/path/to/autodiann.conf",
+  "use_empirical": false,
   "out_dir": "/path/to/diann-result",
   "log": "/path/to/diann-result/autodiann_123456.log",
   "started_at": "2026-10-27T09:12:03-0400",
@@ -417,10 +419,11 @@ The job keeps a machine-readable summary of its progress in `OUT_DIR/.autodiann_
 | Field | Meaning |
 |---|---|
 | `state` | `queued` (submitted, not started), `running`, `done`, `failed` (non-zero exit), or `terminated` (killed by a signal: `scancel` or the Slurm time limit) |
+| `use_empirical` | Whether the run builds and uses the empirical library (`USE_EMPIRICAL_FOR_RUNS`); when `false` the run skips the `WAITING_FOR_EMP` / `EMP_RUNNING` phases |
 | `phase` | Pipeline phase, as in `.autodiann_state/phase` (see [Pipeline stages](#pipeline-stages)) |
 | `step` | What the job is doing now, e.g. a DIA-NN step or `Waiting for raw files (next scan in 600s)` |
 | `files.stable` | Stable raw files at the last scan (`null` before the first scan). Compare with `param_opt_min`, `emp_lib_min` or `expected`, depending on the phase |
-| `files.preprocessed` / `files.processed` | Files done in the pre-processing / per-run processing steps |
+| `files.preprocessed` / `files.processed` | Files done in the pre-processing (empirical library only) / per-run processing steps |
 | `params` | Scan window and mass accuracies in use (blank until known) |
 | `last_warning` / `error` | Last `WARNING:` / `ERROR:` line logged; on `failed` or `terminated`, `error` says why the job stopped |
 | `exit_code` | Set once the job has exited |

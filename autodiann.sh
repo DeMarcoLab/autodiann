@@ -12,11 +12,12 @@
 #      of those stable files (never more, even if the full dataset has already
 #      landed) to determine optimal scan window and mass accuracy; no .quant
 #      files saved. Skip if both params set in config.
-#   3. WAITING_FOR_EMP: pre-process each stable file with the in silico library
+#   3. WAITING_FOR_EMP (only with USE_EMPIRICAL_FOR_RUNS="true"; skipped
+#      otherwise): pre-process each stable file with the in silico library
 #      (fixed params), writing .quant files to a shared temp dir.
 #      Once EMP_LIB_MIN_FILES stable files present, generate empirical library
 #      using the largest EMP_LIB_MIN_FILES files; --use-quant reuses quants.
-#   4. PROCESSING: reprocess every file with LIB_FOR_RUNS (empirical or in silico)
+#   4. PROCESSING: process every file with LIB_FOR_RUNS (empirical or in silico)
 #      using fixed params. Fresh .quant files, no MBR.
 #   5. FINAL: when TOTAL_FILES_EXPECTED files reached (or crossrun.sh triggered),
 #      run quantitation matrices across all processed files. Match-between-runs
@@ -153,6 +154,16 @@ fi
 
 # shellcheck source=/dev/null
 source "$CONF"
+
+# USE_INSILICO_FOR_RUNS (older configs) is the inverse of USE_EMPIRICAL_FOR_RUNS,
+# which wins when both are set.
+if [[ -z "${USE_EMPIRICAL_FOR_RUNS:-}" && -n "${USE_INSILICO_FOR_RUNS:-}" ]]; then
+    if [[ "$USE_INSILICO_FOR_RUNS" == "true" ]]; then
+        USE_EMPIRICAL_FOR_RUNS=false
+    else
+        USE_EMPIRICAL_FOR_RUNS=true
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # Resolve ~ in paths
@@ -310,6 +321,7 @@ write_status() {
   "step": $(json_str "$STATUS_STEP"),
   "job_id": $(json_str "$STATUS_JOB_ID"),
   "conf": $(json_str "$CONF"),
+  "use_empirical": $([[ "${USE_EMPIRICAL_FOR_RUNS:-false}" == "true" ]] && echo true || echo false),
   "out_dir": $(json_str "$OUT_DIR"),
   "log": $(json_str "${STATUS_JOB_ID:+$OUT_DIR/autodiann_$STATUS_JOB_ID.log}"),
   "started_at": $(json_str "$STATUS_STARTED"),
@@ -343,6 +355,28 @@ set_step() { STATUS_STEP="$1"; write_status running; }
 # ---------------------------------------------------------------------------
 # --validate
 # ---------------------------------------------------------------------------
+
+# True if raw file $1 has a supported extension and passes WHITELIST/BLACKLIST.
+file_is_valid() {
+    local name
+    name="$(basename "$1")"
+    [[ "$name" =~ \.(raw|mzML|mzml|d)$ ]] || return 1
+
+    if [[ -n "${WHITELIST:-}" ]]; then
+        for pat in $WHITELIST; do
+            [[ "$name" == *"$pat"* ]] && return 0
+        done
+        return 1
+    fi
+
+    if [[ -n "${BLACKLIST:-}" ]]; then
+        for pat in $BLACKLIST; do
+            [[ "$name" == *"$pat"* ]] && return 1
+        done
+    fi
+
+    return 0
+}
 
 # Deepest existing directory on the path to $1.
 nearest_dir() {
@@ -400,9 +434,14 @@ validate_config() {
         fi
     done
     if [[ ${#roots[@]} -gt 0 ]]; then
-        n=$( { find "${roots[@]}" \( -type d -name "*.d" -print -prune \) \
-                 -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print \) \
-                 2>/dev/null || true; } | wc -l)
+        # Files the pipeline would use (WHITELIST/BLACKLIST applied, each
+        # file once even if reached through overlapping RAW_DIR entries).
+        n=$( { find "${roots[@]}" \( -type d -name "*.d" -print0 -prune \) \
+                 -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print0 \) \
+                 2>/dev/null || true; } \
+             | while IFS= read -r -d '' f; do
+                   if file_is_valid "$f"; then readlink -f "$f"; fi
+               done | sort -u | wc -l)
         conf_info raw_files_found "$(( n ))"
     fi
 
@@ -678,27 +717,6 @@ send_notify() {
 # ---------------------------------------------------------------------------
 # File filtering and stability
 # ---------------------------------------------------------------------------
-
-file_is_valid() {
-    local name
-    name="$(basename "$1")"
-    [[ "$name" =~ \.(raw|mzML|mzml|d)$ ]] || return 1
-
-    if [[ -n "$WHITELIST" ]]; then
-        for pat in $WHITELIST; do
-            [[ "$name" == *"$pat"* ]] && return 0
-        done
-        return 1
-    fi
-
-    if [[ -n "$BLACKLIST" ]]; then
-        for pat in $BLACKLIST; do
-            [[ "$name" == *"$pat"* ]] && return 1
-        done
-    fi
-
-    return 0
-}
 
 # Stand-in name for a raw file whose basename is not unique across RAW_DIRS.
 # Prefixed with the containing directory's name; $2="hash" additionally mixes in
@@ -1038,6 +1056,18 @@ resolve_lib_for_runs() {
     fi
 }
 
+# Next phase once search parameters are known: WAITING_FOR_EMP to build the
+# empirical library, or straight to PROCESSING with the in silico library.
+set_phase_after_params() {
+    if [[ "$USE_EMPIRICAL_FOR_RUNS" == "true" ]]; then
+        set_phase "WAITING_FOR_EMP"
+    else
+        resolve_lib_for_runs
+        write_env_file
+        set_phase "PROCESSING"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Phase management
 # ---------------------------------------------------------------------------
@@ -1183,7 +1213,7 @@ if [[ "$(get_phase)" == "INIT" ]]; then
     if [[ -n "$SCAN_WINDOW" && -n "$MZ_ERROR" ]]; then
         log "SCAN_WINDOW and MZ_ERROR already set in config; skipping parameter optimisation."
         write_env_file
-        set_phase "WAITING_FOR_EMP"
+        set_phase_after_params
     else
         set_phase "WAITING_FOR_PARAMS"
     fi
@@ -1206,7 +1236,7 @@ while true; do
         if [[ -n "$SCAN_WINDOW" && -n "$MZ_ERROR" ]]; then
             log "Parameters available (SCAN_WINDOW=$SCAN_WINDOW, MZ_ERROR=$MZ_ERROR). Proceeding."
             write_env_file
-            set_phase "WAITING_FOR_EMP"
+            set_phase_after_params
             continue
         fi
 
@@ -1234,7 +1264,7 @@ while true; do
             fi
             write_env_file
             send_notify opt_done
-            set_phase "WAITING_FOR_EMP"
+            set_phase_after_params
             continue
         fi
         ;;
@@ -1262,12 +1292,19 @@ while true; do
         fi
         write_env_file
         send_notify opt_done
-        set_phase "WAITING_FOR_EMP"
+        set_phase_after_params
         continue
         ;;
 
     # -----------------------------------------------------------------------
     WAITING_FOR_EMP)
+        # Only the empirical library needs this phase (a run started with
+        # USE_EMPIRICAL_FOR_RUNS=true and resumed with false moves on).
+        if [[ "$USE_EMPIRICAL_FOR_RUNS" != "true" ]]; then
+            set_phase_after_params
+            continue
+        fi
+
         mapfile -t stable_files < <(get_stable_files)
 
         # When EMP_LIB_SUBSET_ONLY is set, restrict pre-processing to the
@@ -1309,43 +1346,9 @@ while true; do
                 emp_files=("${candidate_files[@]}")
             fi
             printf '%s\n' "${emp_files[@]}" > "$EMP_FILE_LIST"
-            if [[ "$USE_EMPIRICAL_FOR_RUNS" != "true" ]]; then
-                log "USE_EMPIRICAL_FOR_RUNS=false: skipping empirical library generation."
-                resolve_lib_for_runs
-                write_env_file
-            else
-                set_phase "EMP_RUNNING"
-                log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
-                set_step "Generating empirical library (${#emp_files[@]} files)"
-                stage_in "$EMP_FILE_LIST"
-                bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
-                    2>&1 | tee "$STATE_DIR/empirical.log"
-                stage_out "$EMP_FILE_LIST"
-                infer_params_from_log
-                resolve_lib_for_runs
-                write_env_file
-                send_notify emp_done
-            fi
-            set_phase "PROCESSING"
-            continue
-        fi
-        ;;
-
-    # -----------------------------------------------------------------------
-    EMP_RUNNING)
-        EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
-        if [[ ! -f "$EMP_FILE_LIST" ]]; then
-            log "WARNING: EMP_RUNNING but emp_files.txt missing; resetting to WAITING_FOR_EMP."
-            set_phase "WAITING_FOR_EMP"
-            continue
-        fi
-        if [[ "$USE_EMPIRICAL_FOR_RUNS" != "true" ]]; then
-            log "USE_EMPIRICAL_FOR_RUNS=false: skipping empirical library generation."
-            resolve_lib_for_runs
-            write_env_file
-        else
-            log "Restarting empirical library generation (reusing available .quant files)..."
-            set_step "Generating empirical library ($(count_lines "$EMP_FILE_LIST") files)"
+            set_phase "EMP_RUNNING"
+            log "Running empirical library generation (${#emp_files[@]} files, reusing .quant files)..."
+            set_step "Generating empirical library (${#emp_files[@]} files)"
             stage_in "$EMP_FILE_LIST"
             bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
                 2>&1 | tee "$STATE_DIR/empirical.log"
@@ -1354,7 +1357,33 @@ while true; do
             resolve_lib_for_runs
             write_env_file
             send_notify emp_done
+            set_phase "PROCESSING"
+            continue
         fi
+        ;;
+
+    # -----------------------------------------------------------------------
+    EMP_RUNNING)
+        if [[ "$USE_EMPIRICAL_FOR_RUNS" != "true" ]]; then
+            set_phase_after_params
+            continue
+        fi
+        EMP_FILE_LIST="$STATE_DIR/emp_files.txt"
+        if [[ ! -f "$EMP_FILE_LIST" ]]; then
+            log "WARNING: EMP_RUNNING but emp_files.txt missing; resetting to WAITING_FOR_EMP."
+            set_phase "WAITING_FOR_EMP"
+            continue
+        fi
+        log "Restarting empirical library generation (reusing available .quant files)..."
+        set_step "Generating empirical library ($(count_lines "$EMP_FILE_LIST") files)"
+        stage_in "$EMP_FILE_LIST"
+        bash "$SCRIPT_DIR/gen_empirical.sh" "$EMP_FILE_LIST" \
+            2>&1 | tee "$STATE_DIR/empirical.log"
+        stage_out "$EMP_FILE_LIST"
+        infer_params_from_log
+        resolve_lib_for_runs
+        write_env_file
+        send_notify emp_done
         set_phase "PROCESSING"
         continue
         ;;

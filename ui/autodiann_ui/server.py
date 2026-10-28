@@ -65,6 +65,7 @@ def summarize(raw, queue_ok, queue, known_job=""):
         "phase": phase, "step": st.get("step", "") if q or state in ACTIVE else "",
         "job_id": job, "slurm": q, "sacct_state": sacct[0] if sacct else "",
         "sacct_exit": sacct[1] if len(sacct) > 1 else "",
+        "use_empirical": st.get("use_empirical"),
         "files": st.get("files") or {}, "params": st.get("params") or {},
         "error": st.get("error", ""), "last_warning": st.get("last_warning", ""),
         "started_at": st.get("started_at", ""), "updated_at": st.get("updated_at", ""),
@@ -150,7 +151,11 @@ class App:
         base = remote.read_file(conf_path)
         if base is None:
             base = remote.template_text()
-        return conffile.render(base, values)
+        return conffile.render(self.migrate(base), values)
+
+    def migrate(self, text):
+        """Config text with renamed settings under their current names."""
+        return conffile.migrate(text, self.schema().get("renamed") or {})
 
 
 # -- routes ---------------------------------------------------------------------
@@ -255,7 +260,7 @@ def conf_load(app, body, query):
     _, _, path = _conf_path(body)
     text = app.remote().read_file(path)
     return {"conf": path, "exists": text is not None,
-            "values": conffile.parse(text) if text is not None else {}}
+            "values": conffile.parse(app.migrate(text)) if text is not None else {}}
 
 
 @route("POST", "/api/validate")

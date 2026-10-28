@@ -2,7 +2,7 @@
 # autooffload.sh — poll a directory and copy stable files to a destination
 #
 # A file is considered stable when its size is unchanged between two consecutive
-# polls and its mtime is at least FILE_STABLE_SECS old (same criterion as autodiann).
+# polls and its mtime is at least FILE_STABLE_SECS old (autodiann's earlier criterion).
 #
 # Usage:
 #   bash autooffload.sh <dest>           # copies stable files from cwd to <dest>

@@ -270,6 +270,10 @@ const STAGES = [
   ["Done", ["DONE"]],
 ];
 
+// The stages a run goes through: no library step with the in silico library
+// (status files written before use_empirical existed keep every stage).
+const stagesOf = (s) => STAGES.filter(([label]) => label !== "Library" || s.use_empirical !== false);
+
 // {value, max, label} describing progress through the current phase.
 function progressOf(s) {
   const f = (s && s.files) || {};
@@ -429,9 +433,10 @@ async function viewRun(id, rid) {
       callouts.push(h("div", { class: "callout ok" }, "Finished. Results are in ",
         h("code", {}, `${run.out_dir}/final`), " (download below)."));
 
-    const phaseIdx = STAGES.findIndex(([, ps]) => ps.includes(s.phase));
+    const runStages = stagesOf(s);
+    const phaseIdx = runStages.findIndex(([, ps]) => ps.includes(s.phase));
     const bad = ["failed", "terminated", "lost"].includes(s.state);
-    const stages = h("div", { class: "stages" }, STAGES.map(([label], i) => {
+    const stages = h("div", { class: "stages" }, runStages.map(([label], i) => {
       let cls = "stage";
       if (i < phaseIdx || (s.phase === "DONE" && i === phaseIdx)) cls += " done";
       else if (i === phaseIdx) cls += bad ? " failed" : " current";
@@ -769,6 +774,25 @@ async function viewEditor({ runId }, rid) {
               set(text.value);
             },
           }, "Browse…"));
+        } else if (f.key === "TOTAL_FILES_EXPECTED") {
+          // For runs on data that is already all there.
+          const count = h("button", {
+            type: "button", title: "Set to the number of raw files now in RAW_DIR that pass WHITELIST and BLACKLIST",
+            onclick: async () => {
+              count.disabled = true;
+              const v = await attempt(() => api("POST", "/api/validate",
+                { dir: d, conf_name: nameInput.value.trim(), values: vals }), "Count files");
+              count.disabled = false;
+              if (!v) return;
+              const n = (v.info || {}).raw_files_found;
+              if (n === undefined) { toast("None of the RAW_DIR directories exist", "bad"); return; }
+              if (+n === 0) { toast("No raw files in RAW_DIR match WHITELIST/BLACKLIST", "bad"); return; }
+              text.value = String(n);
+              set(text.value);
+              toast(`${n} matching raw file(s) in RAW_DIR`, "ok");
+            },
+          }, "Count files");
+          input = h("div", { class: "inline" }, text, count);
         } else input = text;
       }
       const [first, rest] = splitHelp(f.help || "");
@@ -882,7 +906,7 @@ function validationSummary(v, fields, output) {
     v.warnings && v.warnings.length ? h("div", { class: "callout warn" }, h("b", {}, `${v.warnings.length} warning(s)`), items(v.warnings)) : null,
     v.ok && !(v.warnings || []).length ? h("div", { class: "callout ok" }, "No problems found.") : null,
     h("div", { class: "muted small" },
-      info.raw_files_found !== undefined ? h("div", {}, `Raw files found so far: ${info.raw_files_found}`) : null,
+      info.raw_files_found !== undefined ? h("div", {}, `Raw files found so far (after WHITELIST/BLACKLIST): ${info.raw_files_found}`) : null,
       info.existing_phase ? h("div", {}, `Existing analysis in OUT_DIR, at phase ${info.existing_phase}`) : null),
     output ? h("pre", { class: "log", style: "height:auto;max-height:200px;margin-top:10px" }, output) : null);
 }
