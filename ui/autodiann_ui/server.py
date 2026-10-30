@@ -278,8 +278,45 @@ def submit(app, body, query):
     res = remote.save_and_submit(d, name, text, bool(body.get("submit")))
     if res["saved"]:
         r = app.store.add_run(app.profile()["name"], path, res["out_dir"], res["job_id"])
-        res["run"] = app.refresh([r])[0]
+        if res["job_id"]:
+            res["follow_ups"] = _schedule_follow_ups(app, r, body.get("follow_ups") or {},
+                                                     body.get("values") or {})
+        res["run"] = app.refresh([app.store.run(r["id"])])[0]
     return res
+
+
+def _schedule_follow_ups(app, run, follow, values):
+    """Queue an analysis and/or the inspection index for when the run finishes
+    (autodiann on_done follow-ups). Returns {kind: "" or an error message}."""
+    out = {}
+    report = f"{run['out_dir'].rstrip('/')}/final/report.parquet"
+    name = app.run_dict(run)["name"]
+    if follow.get("analysis"):
+        try:
+            multiplexed = values.get("MULTIPLEX") == "true"
+            d = pio.defaults()
+            aname = f"{name}-{time.strftime('%Y-%m-%d')}"
+            params = {"name": aname, "report": report, "run_id": run["id"],
+                      "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
+                      "modules": dict(d["modules"], turnover=False), "values": d["values"],
+                      "samples": [], "resources": dict(pio.DEFAULT_RESOURCES),
+                      "multiplexed": multiplexed}
+            prem, spec = _pio_job(app, params)
+            prem.schedule(spec, params, run["out_dir"])
+            a = app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
+                                       report=report, run_id=run["id"], job_id="", params=params)
+            app.store.update_run(run["id"], auto_analysis=a["id"])
+            out["analysis"] = ""
+        except (ValueError, RemoteError) as e:
+            out["analysis"] = str(e)
+    if follow.get("inspect"):
+        try:
+            _inspect(app, run).schedule(run["out_dir"], report, name)
+            app.store.update_run(run["id"], inspect_report=report, auto_inspect=True)
+            out["inspect"] = ""
+        except (ValueError, RemoteError) as e:
+            out["inspect"] = str(e)
+    return out
 
 
 @route("GET", "/api/runs")
@@ -453,6 +490,18 @@ def _refresh_analysis(app, a):
         a["id"], status=s, job_id=s["job_id"] or a.get("job_id", "")))
 
 
+def _pio_job(app, params):
+    """(PioRemote, job spec) for saved analysis params; checks the env."""
+    args = pio.build_args(params, bool(params.get("multiplexed")))
+    prem = _pio(app)
+    env = prem.check()
+    if env["problems"]:
+        raise ValueError("The cluster environment is not ready: " + "; ".join(env["problems"]))
+    return prem, {"name": params["name"], "out_dir": params["out_dir"], "report": params["report"],
+                  "proteomeio_dir": env["proteomeio_dir"], "env_path": env["env_path"],
+                  "args": args, "resources": params.get("resources")}
+
+
 @route("GET", "/api/pio/modules")
 def pio_modules(app, body, query):
     return {"modules": pio.MODULES, "defaults": pio.defaults(),
@@ -511,18 +560,9 @@ def pio_submit(app, body, query):
     params = {k: body.get(k) for k in ("name", "report", "out_dir", "run_id", "modules",
                                        "values", "samples", "resources", "multiplexed")}
     params.update(name=name, report=report, out_dir=out_dir)
-    multiplexed = bool(body.get("multiplexed"))
-    turnover = multiplexed and (body.get("modules") or {}).get("turnover")
-    args = pio.build_args(params, multiplexed)
+    turnover = params["multiplexed"] and (body.get("modules") or {}).get("turnover")
     metadata = pio.metadata_csv(body.get("samples") or [], with_time=bool(turnover))
-
-    prem = _pio(app)
-    env = prem.check()
-    if env["problems"]:
-        raise ValueError("The cluster environment is not ready: " + "; ".join(env["problems"]))
-    spec = {"name": name, "out_dir": out_dir, "report": report,
-            "proteomeio_dir": env["proteomeio_dir"], "env_path": env["env_path"],
-            "args": args, "resources": body.get("resources")}
+    prem, spec = _pio_job(app, params)
     job_id = prem.submit(spec, params, metadata)
     a = app.store.put_analysis(app.profile()["name"], out_dir, name=name, report=report,
                                run_id=body.get("run_id") or "", job_id=job_id, params=params)

@@ -432,6 +432,10 @@ The job keeps a machine-readable summary of its progress in `OUT_DIR/.autodiann_
 
 The job runs under Slurm, not in your login session, so it is unaffected if your SSH connection drops. Even a submission cut off mid-way completes: `autodiann.sh` ignores the hangup and writes the job ID to `status.json` before printing anything. To pick up monitoring after reconnecting, read `status.json`, check `squeue -j <job_id>`, and follow the `log` file.
 
+## Follow-up scripts
+
+When the pipeline reaches `DONE`, the job runs every `OUT_DIR/.autodiann_state/on_done/*.sh` once, with `bash`. A script that succeeds is moved to `on_done/done/`; one that fails stays where it is and runs again if the pipeline is resumed. The job's Slurm variables are removed first, so a script can `sbatch` a job of its own. autodiann-ui uses this to queue a proteomeio analysis or the raw-data inspection index for when a run finishes. Because the scripts belong to `OUT_DIR` and not to one Slurm job, they still run if the run is resubmitted.
+
 ## Config schema
 
 `conf_schema.py` describes `autodiann.conf` for tools that edit it, generating the description from the template `autodiann.conf` next to the script. The template's comments supply the help text and its values the defaults:

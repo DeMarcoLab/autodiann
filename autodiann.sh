@@ -1068,6 +1068,28 @@ set_phase_after_params() {
     fi
 }
 
+# Follow-up scripts for a finished pipeline (e.g. analysis or inspection
+# jobs queued by autodiann-ui), run once each when the pipeline reaches DONE.
+# A script that succeeds moves to on_done/done/; one that fails stays, so it
+# runs again if the pipeline is resumed. They usually sbatch a job of their
+# own, so this job's Slurm variables (which sbatch would inherit) are removed.
+run_done_hooks() {
+    local d="$STATE_DIR/on_done" f
+    for f in "$d"/*.sh; do
+        [[ -f "$f" ]] || continue
+        log "Running follow-up $(basename "$f")"
+        if ( for _v in $(compgen -e); do
+                 case "$_v" in SLURM_*|SBATCH_*) unset "$_v" ;; esac
+             done
+             bash "$f" ) 2>&1; then
+            mkdir -p "$d/done" && mv -f "$f" "$d/done/"
+        else
+            log "WARNING: follow-up $(basename "$f") failed; it runs again if this pipeline is resumed"
+        fi
+    done
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Phase management
 # ---------------------------------------------------------------------------
@@ -1451,6 +1473,7 @@ while true; do
     # -----------------------------------------------------------------------
     DONE)
         log "Pipeline complete. Results in $OUT_DIR/final/"
+        run_done_hooks
         write_status done 0
         exit 0
         ;;

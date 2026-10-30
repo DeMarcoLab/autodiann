@@ -254,7 +254,7 @@ window.addEventListener("hashchange", render);
 const STATE_LABEL = {
   "running": "Running", "queued": "Queued", "done": "Done", "failed": "Failed",
   "terminated": "Stopped", "lost": "Lost", "stopped": "Stopped",
-  "not submitted": "Not submitted",
+  "not submitted": "Not submitted", "waiting": "Waiting for run",
 };
 
 function badge(state) {
@@ -432,6 +432,11 @@ async function viewRun(id, rid) {
     if (s.state === "done")
       callouts.push(h("div", { class: "callout ok" }, "Finished. Results are in ",
         h("code", {}, `${run.out_dir}/final`), " (download below)."));
+    if (run.auto_analysis || run.auto_inspect)
+      callouts.push(h("div", { class: "callout small" }, s.state === "done" ? "Queued when the run finished: " : "When the run finishes, autodiann queues ",
+        run.auto_analysis ? h("a", { href: `#/analysis/${run.auto_analysis}` }, "a proteomeio analysis") : null,
+        run.auto_analysis && run.auto_inspect ? " and " : null,
+        run.auto_inspect ? h("a", { href: `#/inspect/${id}` }, "the inspection index") : null, "."));
 
     const runStages = stagesOf(s);
     const phaseIdx = runStages.findIndex(([, ps]) => ps.includes(s.phase));
@@ -846,9 +851,12 @@ async function viewEditor({ runId }, rid) {
         if (!confirm(msg.join("\n"))) return;
       }
       busy(true);
-      const res = await attempt(() => api("POST", "/api/submit", payload({ submit })), submit ? "Submit" : "Save");
+      const res = await attempt(() => api("POST", "/api/submit",
+        payload({ submit, follow_ups: submit ? follow : {} })), submit ? "Submit" : "Save");
       busy(false);
       if (!res) return;
+      for (const [kind, err] of Object.entries(res.follow_ups || {}))
+        if (err) toast(`Could not set up the ${kind === "analysis" ? "analysis" : "inspection index"} for when the run finishes: ${err}`, "bad");
       showFieldIssues(res.validation);
       if (submit && !res.job_id) {
         result.replaceChildren(validationSummary(res.validation, fields, res.output));
@@ -866,6 +874,18 @@ async function viewEditor({ runId }, rid) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     };
 
+    // Jobs autodiann queues itself when the pipeline finishes.
+    const follow = { analysis: false, inspect: false };
+    const followBox = (key, label, help) => h("label", { class: "check", style: "align-items:flex-start;margin-bottom:8px" },
+      h("input", { type: "checkbox", onchange: (e) => (follow[key] = e.target.checked) }),
+      h("span", {}, label, h("div", { class: "help" }, help)));
+    const followPanel = h("div", { class: "panel section" }, h("h2", {}, "When the run finishes"),
+      h("div", { class: "desc muted small" }, "Submitted by the autodiann job itself once the pipeline is done, so this window doesn't need to stay open. Applies when you submit."),
+      followBox("analysis", "Queue a proteomeio analysis",
+        "Default settings, every processed run, no conditions (so no differential abundance). It appears under Analysis; edit it to assign conditions and run it again."),
+      followBox("inspect", "Build the raw-data inspection index",
+        "Converts the raw files and indexes the final report, as Prepare on the Inspect page does."));
+
     const buttons = [
       h("button", { onclick: doValidate }, "Validate"),
       h("button", { onclick: () => doSave(false) }, "Save"),
@@ -875,6 +895,7 @@ async function viewEditor({ runId }, rid) {
       h("div", { class: "row", style: "margin-bottom:12px" },
         h("label", { class: "check small" }, showAdv, "Show advanced settings")),
       ...sectionEls.map((s) => s.el),
+      followPanel,
       result,
       h("div", { class: "actionbar" }, h("span", { class: "muted small grow" }, `${d}/${nameInput.value.trim()}`), ...buttons));
     refreshVisibility();
@@ -1023,6 +1044,29 @@ async function viewPioEditor({ runId, analysisId }, rid) {
   reportIn.addEventListener("input", () => { st.report = reportIn.value.trim(); if (outIsAuto) outIn.value = st.out_dir = autoOut(); });
   outIn.addEventListener("input", () => { st.out_dir = outIn.value.trim(); outIsAuto = false; });
 
+  // Report from one of the runs: its final report, and the run name in the
+  // analysis name unless that was typed.
+  let nameIsAuto = !prior;
+  nameIn.addEventListener("input", () => (nameIsAuto = false));
+  const runSel = h("select", { onchange: () => {
+    const r = (S.runsCache || []).find((x) => x.id === runSel.value);
+    st.run_id = r ? r.id : "";
+    if (!r) return;
+    if (nameIsAuto) { nameIn.value = st.name = `${r.name}-${today}`; }
+    reportIn.value = `${r.out_dir}/final/report.parquet`;
+    reportIn.dispatchEvent(new Event("input"));
+    loadRuns();
+  } }, h("option", { value: "" }, "(other report)"));
+  (async () => {
+    try { S.runsCache = await api("GET", "/api/runs"); } catch (e) { return; }
+    if (!current(rid)) return;
+    runSel.append(...S.runsCache.map((r) => {
+      const done = ((r.summary || {}).final_files || []).includes("report.parquet");
+      return h("option", { value: r.id }, `${r.name}${done ? "" : " (no final report yet)"}`);
+    }));
+    runSel.value = st.run_id && S.runsCache.some((r) => r.id === st.run_id) ? st.run_id : "";
+  })();
+
   const samplesBox = h("div");
   const modulesBox = h("div");
 
@@ -1034,10 +1078,12 @@ async function viewPioEditor({ runId, analysisId }, rid) {
     h("div", { class: "panel" }, h("h2", {}, "Report and output"),
       h("div", { class: "fields" },
         h("div", { class: "field" }, h("label", { class: "name" }, "Name"), nameIn),
+        h("div", { class: "field" }, h("label", { class: "name" }, "From run"), runSel,
+          h("div", { class: "help" }, "Fills in the run's final report.")),
         h("div", { class: "field wide" }, h("label", { class: "name" }, "DIA-NN report"),
           h("div", { class: "inline" }, reportIn, h("button", { onclick: async () => {
             const p = await pickPath({ title: "Choose report.parquet", mode: "file", start: st.report.replace(/\/[^/]*$/, "") || "~" });
-            if (p) { reportIn.value = p; reportIn.dispatchEvent(new Event("input")); loadRuns(); }
+            if (p) { reportIn.value = p; runSel.value = st.run_id = ""; reportIn.dispatchEvent(new Event("input")); loadRuns(); }
           } }, "Browse…"))),
         h("div", { class: "field wide" }, h("label", { class: "name" }, "Output folder"),
           h("div", { class: "inline" }, outIn, h("button", { onclick: async () => {
@@ -1610,7 +1656,8 @@ async function viewInspect(id, rid) {
     const todo = (c.missing || 0) + (c.stale || 0) + (c.failed || 0);
     const conv = st.jobs.find((j) => j.kind === "convert"), idx = st.jobs.find((j) => j.kind === "index");
     const callouts = [];
-    if (!st.report_exists) callouts.push(h("div", { class: "callout warn" }, "No report at ", h("code", {}, st.report), " yet; the index needs the run's final report."));
+    if (!st.report_exists && st.run.auto_inspect) callouts.push(h("div", { class: "callout" }, "The index builds automatically when the run finishes."));
+    else if (!st.report_exists) callouts.push(h("div", { class: "callout warn" }, "No report at ", h("code", {}, st.report), " yet; the index needs the run's final report."));
     if (!total) callouts.push(h("div", { class: "callout warn" }, "autodiann has not processed any raw files for this run yet."));
     if (c.unsupported) callouts.push(h("div", { class: "callout warn small" }, `${c.unsupported} file(s) are not .raw or .mzML and cannot be inspected.`));
     const failed = st.sources.filter((s) => s.state === "failed");

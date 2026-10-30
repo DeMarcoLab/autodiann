@@ -342,6 +342,37 @@ class PioEndToEndTest(unittest.TestCase):
         code, lst = self.api("GET", "/api/pio")
         self.assertEqual([x["name"] for x in lst], ["a1"])
 
+    def test_scheduled_after_run(self):
+        # Queued from the run form: written now, submitted by autodiann's
+        # on_done follow-up once the run has finished.
+        from autodiann_ui.server import _schedule_follow_ups
+        run_out = self.tmp / "diann"
+        run = self.store.add_run("t", str(self.tmp / "autodiann.conf"), str(run_out))
+        res = _schedule_follow_ups(self.app, run, {"analysis": True}, {"MULTIPLEX": "false"})
+        self.assertEqual(res, {"analysis": ""})
+        aid = self.store.run(run["id"])["auto_analysis"]
+        a = self.store.analysis(aid)
+        out = Path(a["out_dir"])
+        self.assertEqual(out.parent, run_out / "proteomeio")
+        code, got = self.api("GET", f"/api/pio/{aid}")
+        self.assertEqual(got["status"]["state"], "waiting")
+        hooks = list((run_out / ".autodiann_state" / "on_done").glob("proteomeio-*.sh"))
+        self.assertEqual(len(hooks), 1)
+
+        state = run_out / ".autodiann_state"
+        (state / "final_files.txt").write_text("/raw/ctrl_1.raw\n/raw/trt_1.raw\n")
+        log = self.stubs / "sbatch.log"
+        log.write_text("")
+        r = subprocess.run(["bash", str(hooks[0])], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"{out} --parsable proteomeio_job.sh", log.read_text())
+        self.assertEqual((out / "metadata.csv").read_text(),
+                         "run,batch,condition\nctrl_1,all,unknown\ntrt_1,all,unknown\n")
+        self.assertEqual(json.loads((out / ".pio_status.json").read_text())["job_id"], "555")
+        # The job's own command line was built from the default settings.
+        self.assertIn("--contam-tag",
+                      (out / "proteomeio_job.sh").read_text())
+
     def test_env_problems_block_submit(self):
         self.store.put_profile({"name": "t", "target": "localhost", "autodiann_dir": "/x",
                                 "proteomeio_dir": str(self.pio_dir), "omics_env": "no-such-env"}, "t")

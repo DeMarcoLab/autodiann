@@ -329,5 +329,21 @@ class InspectEndToEndTest(unittest.TestCase):
         self.assertTrue(st["index_stale"])
 
 
+    def test_scheduled_after_run(self):
+        # Scheduled from the run form: scripts written now; autodiann runs the
+        # on_done follow-up, which submits as Prepare does.
+        from autodiann_ui.server import _schedule_follow_ups
+        rec = self.store.run(self.rec["id"])
+        res = _schedule_follow_ups(self.app, rec, {"inspect": True}, {})
+        self.assertEqual(res, {"inspect": ""})
+        self.assertTrue(self.store.run(rec["id"])["auto_inspect"])
+        hook = self.out / ".autodiann_state" / "on_done" / "inspect.sh"
+        log = self.stubs / "sbatch.log"
+        log.write_text("")
+        r = subprocess.run(["bash", str(hook)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("index.sh", log.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,16 +109,8 @@ done
 '''
 
 
-class InspectRemote:
-    """Cluster-side operations for the raw-data cache of one profile."""
-
-    def __init__(self, remote, env):
-        self.remote = remote
-        self.env = env
-
-    def _jobs_sh(self):
-        # Prints "kind id state" for each job in jobs.txt still in the queue.
-        return r'''
+# Shell: "kind id state" for each job in jobs.txt still in the queue.
+_JOBS = r'''
 if [ -f "$C/jobs.txt" ]; then
     q=$(squeue -h -u "${USER:-$(whoami)}" -o '%F %T' 2>/dev/null)
     while read -r kind id; do
@@ -127,6 +119,52 @@ if [ -f "$C/jobs.txt" ]; then
     done < "$C/jobs.txt"
 fi
 '''
+
+
+def submit_script(spec, out_dir, parallel):
+    """Submits conversion of every raw file whose cache is missing, stale or
+    failed (all, with argument "reconvert"), then the index job. Prints the
+    number of files to convert and jobs.txt, or "#error <reason>" (exit 1).
+    Run by the Inspect page, and by autodiann as a follow-up of a finished run."""
+    return f"""#!/bin/bash
+# Written by autodiann-ui: submits the raw-data inspection jobs for one run.
+O={quote(out_dir)}; C={quote(spec['cache'])}; R={quote(spec['report'])}
+want="stale|missing|failed"; [ "${{1:-}}" = reconvert ] && want="ok|$want"
+[ -f "$R" ] || {{ echo "#error report not found: $R"; exit 1; }}
+active=$({_JOBS})
+[ -z "$active" ] || {{ echo "#error inspection jobs are still running for this run"; exit 1; }}
+{{ {_SOURCES} }} | awk -F'\t' -v w="^($want)$" '$3 ~ w {{print $1 "\t" $2}}' > "$C/todo.tsv"
+n=$(wc -l < "$C/todo.tsv" | tr -d ' ')
+cd "$C" || exit 1
+: > jobs.txt
+dep=""
+if [ "$n" -gt 0 ]; then
+    a=$(command sbatch --parsable --array=1-$n%{parallel} convert.sh 2>&1) || {{ echo "#error $a"; exit 1; }}
+    a=${{a%%;*}}; echo "convert $a" >> jobs.txt; dep="--dependency=afterany:$a"
+fi
+i=$(command sbatch --parsable $dep index.sh 2>&1) || {{ echo "#error $i"; exit 1; }}
+i=${{i%%;*}}; echo "index $i" >> jobs.txt
+echo "$n"; cat jobs.txt
+"""
+
+
+def on_done_write(out_dir, name, script):
+    """Shell writing script as follow-up name of the autodiann run in out_dir."""
+    h = f"{out_dir.rstrip('/')}/.autodiann_state/on_done"
+    return (f'mkdir -p {quote(h)} || {{ echo "#error cannot create {h}"; exit 0; }}\n'
+            f"printf %s {quote(base64.b64encode(script.encode()).decode())} | base64 -d > "
+            f'{quote(h + "/" + name)} || {{ echo "#error cannot write {h}/{name}"; exit 0; }}')
+
+
+class InspectRemote:
+    """Cluster-side operations for the raw-data cache of one profile."""
+
+    def __init__(self, remote, env):
+        self.remote = remote
+        self.env = env
+
+    def _jobs_sh(self):
+        return _JOBS
 
     def status(self, out_dir, report):
         o = out_dir.rstrip("/")
@@ -175,53 +213,60 @@ ls -1t "$C"/logs/*.log 2>/dev/null | head -n 1
         text = self.remote.read_file(f"{cache_dir(out_dir)}/qc.json")
         return _json_or(text) if text else None
 
-    def prepare(self, out_dir, report, name, resources=None, reconvert=False):
-        """Write the job scripts and submit conversion of every raw file whose
-        cache is missing, stale or failed (all, with reconvert), then the
-        index job. Returns the submitted job ids."""
+    def _write_scripts(self, out_dir, report, name, resources, extra=""):
+        """Shell writing the job scripts (and submit.sh) into the cache dir;
+        extra runs after them, with $O, $C and $R set."""
         o = out_dir.rstrip("/")
         c = cache_dir(o)
-        env = self.env_path()
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "run"
-        spec = {"cache": c, "env_path": env, "name": safe, "report": report,
+        spec = {"cache": c, "env_path": self.env_path(), "name": safe, "report": report,
                 "resources": resources or {}}
         r = slurm_resources(resources, CONVERT_RESOURCES)
         if not re.fullmatch(r"\d+", r.get("parallel", "8")):
             raise ValueError("Parallel conversions must be a number.")
         files = {"inspect_tool.py": TOOL, "convert.sh": convert_script(spec),
-                 "index.sh": index_script(spec)}
+                 "index.sh": index_script(spec),
+                 "submit.sh": submit_script(spec, o, r["parallel"])}
         writes = "\n".join(
             f"printf %s {quote(base64.b64encode(v.encode()).decode())} | base64 -d > "
-            f"\"$C/{k}\" || exit 1" for k, v in files.items())
-        want = "ok|stale|missing|failed" if reconvert else "stale|missing|failed"
-        rc, out_b, err = self.remote._run(f'''
+            f"\"$C/{k}\" || {{ echo \"#error cannot write $C/{k}\"; exit 0; }}"
+            for k, v in files.items())
+        return f'''
 O={quote(o)}; C={quote(c)}; R={quote(report)}
-[ -f "$R" ] || {{ echo "#error report not found: $R"; exit 0; }}
 mkdir -p "$C/raw" "$C/logs" || {{ echo "#error cannot create $C"; exit 0; }}
-active=$({self._jobs_sh()})
-[ -z "$active" ] || {{ echo "#error inspection jobs are still running for this run"; exit 0; }}
 {writes}
-{{ {_SOURCES} }} | awk -F'\\t' '$3 ~ /^({want})$/ {{print $1 "\\t" $2}}' > "$C/todo.tsv"
-n=$(wc -l < "$C/todo.tsv" | tr -d ' ')
-cd "$C" || exit 1
-: > jobs.txt
-dep=""
-if [ "$n" -gt 0 ]; then
-    a=$(command sbatch --parsable --array=1-$n%{r['parallel']} convert.sh 2>&1) || {{ echo "#error $a"; exit 0; }}
-    a=${{a%%;*}}; echo "convert $a" >> jobs.txt; dep="--dependency=afterany:$a"
-fi
-i=$(command sbatch --parsable $dep index.sh 2>&1) || {{ echo "#error $i"; exit 0; }}
-i=${{i%%;*}}; echo "index $i" >> jobs.txt
-echo "$n"; cat jobs.txt
-''')
-        text = _text(out_b).strip()
-        if rc != 0 or not text:
-            raise_remote("submission failed", out_b, err)
+{extra}
+'''
+
+    def _call(self, body):
+        rc, out, err = self.remote._run(body)
+        text = _text(out).strip()
+        if not text:
+            raise_remote("submission failed", out, err)
         if text.startswith("#error"):
-            raise RemoteError(text[7:])
+            raise RemoteError(text.splitlines()[0][7:])
+        return text
+
+    def prepare(self, out_dir, report, name, resources=None, reconvert=False):
+        """Write the job scripts and submit conversion of every raw file whose
+        cache is missing, stale or failed (all, with reconvert), then the
+        index job. Returns the submitted job ids."""
+        arg = "reconvert" if reconvert else ""
+        text = self._call(self._write_scripts(out_dir, report, name, resources,
+                                              f'bash "$C/submit.sh" {arg}; exit 0'))
         lines = text.splitlines()
         jobs = dict(ln.split()[:2] for ln in lines[1:] if len(ln.split()) >= 2)
         return {"converting": int(lines[0]), "jobs": jobs}
+
+    def schedule(self, out_dir, report, name, resources=None):
+        """Write the job scripts now and have autodiann run submit.sh when the
+        run in out_dir finishes (an on_done follow-up)."""
+        c = cache_dir(out_dir)
+        self._call(self._write_scripts(out_dir, report, name, resources,
+                                       on_done_write(out_dir, "inspect.sh", f"""#!/bin/bash
+# Written by autodiann-ui: build the inspection index for the finished run.
+exec bash {quote(c)}/submit.sh
+""") + "\necho ok"))
 
     def env_path(self):
         _, out, _ = self.remote._run(resolve_env(self.env) + '''

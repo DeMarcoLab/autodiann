@@ -308,6 +308,35 @@ python -u {cmd} --rscript "$RSCRIPT"
 """
 
 
+def follow_up_script(out_dir, report, run_out_dir):
+    """autodiann on_done follow-up: once the run has finished, write
+    metadata.csv (every run it processed; batch "all", no conditions) and
+    submit the analysis job already written to out_dir."""
+    out = out_dir.rstrip("/")
+    state = f"{run_out_dir.rstrip('/')}/.autodiann_state"
+    return f"""#!/bin/bash
+# Written by autodiann-ui: queue the proteomeio analysis in {out}
+# for the finished autodiann run.
+OUT={quote(out)}; R={quote(report)}; S={quote(state)}
+[ -f "$R" ] || {{ echo "no report at $R; analysis not queued"; exit 1; }}
+l="$S/final_files.txt"; [ -s "$l" ] || l="$S/processed_files.txt"
+{{
+    echo "run,batch,condition"
+    sed -e 's#.*/##' -e 's/\\.[^.]*$//' "$l" | sort -u | awk '{{
+        r = $0
+        if (r ~ /[",]/) {{ gsub(/"/, "\\"\\"", r); r = "\\"" r "\\"" }}
+        print r ",all,unknown"
+    }}'
+}} > "$OUT/metadata.csv" || exit 1
+cd "$OUT" || exit 1
+id=$(command sbatch --parsable proteomeio_job.sh 2>&1) || {{ echo "sbatch failed: $id"; exit 1; }}
+id=${{id%%;*}}
+printf '{{"state": "queued", "job_id": "%s", "exit_code": null, "updated_at": "%s"}}\\n' \\
+    "$id" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$OUT/.pio_status.json"
+echo "queued proteomeio job $id"
+"""
+
+
 class PioRemote:
     """Cluster-side operations for proteomeio analyses (over a Remote)."""
 
@@ -430,6 +459,34 @@ echo "$id"
             raise RemoteError(text[7:])
         return text.splitlines()[-1]
 
+    def schedule(self, spec, params, run_out_dir):
+        """Write the analysis job to out_dir and have autodiann submit it when
+        the run in run_out_dir finishes (state "waiting" until then)."""
+        from .inspect import on_done_write
+        out = spec["out_dir"].rstrip("/")
+        files = {"proteomeio_job.sh": job_script(spec),
+                 "proteomeio_ui.json": json.dumps(params, indent=2) + "\n",
+                 ".pio_status.json": json.dumps({"state": "waiting", "job_id": "",
+                                                 "exit_code": None, "updated_at": ""}) + "\n"}
+        writes = "\n".join(
+            f"printf %s {quote(base64.b64encode(v.encode()).decode())} | base64 -d > "
+            f"\"$OUT/{k}\" || {{ echo \"#error cannot write $OUT/{k}\"; exit 0; }}"
+            for k, v in files.items())
+        hook = on_done_write(run_out_dir, f"proteomeio-{_safe(spec['name'])}.sh",
+                             follow_up_script(out, spec["report"], run_out_dir))
+        _, out_b, err = self.remote._run(f'''
+OUT={quote(out)}
+mkdir -p "$OUT" || {{ echo "#error cannot create $OUT"; exit 0; }}
+{writes}
+{hook}
+echo ok
+''')
+        text = _text(out_b).strip()
+        if text.startswith("#error"):
+            raise RemoteError(text.splitlines()[0][7:])
+        if not text.endswith("ok"):
+            raise_remote("could not schedule the analysis", out_b, err)
+
     def status(self, out_dir, job_id):
         """Status file, Slurm state, last progress line and output files."""
         o = quote(out_dir.rstrip("/"))
@@ -462,6 +519,8 @@ cd "$o" 2>/dev/null && find . -type f \\( -name '*.png' -o -name '*.csv' -o -nam
         sacct = p[3].strip().split("|") if p[3].strip() else []
         log_lines = p[4].strip().splitlines()
         state, note = st.get("state") or ("unknown" if job else "not submitted"), ""
+        if state == "waiting":
+            note = "Queued automatically when its autodiann run finishes"
         if q:
             state = "running" if q[0] in ("RUNNING", "COMPLETING") else "queued"
         elif state in ("queued", "running") and queue_ok:
