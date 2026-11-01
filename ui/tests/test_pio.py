@@ -135,7 +135,7 @@ def make_fake_env(root, python):
     rs.write_text("#!/bin/sh\necho fake Rscript\n")
     rs.chmod(0o755)
     (env / "lib" / "python3.11" / "site-packages" / "pyarrow").mkdir(parents=True)
-    for p in ["limpa", "clusterProfiler", "org.Hs.eg.db"]:
+    for p in ["limpa", "arrow", "clusterProfiler", "org.Hs.eg.db"]:
         (env / "lib" / "R" / "library" / p).mkdir(parents=True)
     return env
 

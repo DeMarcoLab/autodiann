@@ -340,7 +340,7 @@ echo "queued proteomeio job $id"
 class PioRemote:
     """Cluster-side operations for proteomeio analyses (over a Remote)."""
 
-    R_PACKAGES = ["limpa", "clusterProfiler"]
+    R_PACKAGES = ["limpa", "arrow", "clusterProfiler"]  # arrow: limpa::readDIANN reads parquet
     ORGDB = {"hsapiens": "org.Hs.eg.db", "mmusculus": "org.Mm.eg.db",
              "rnorvegicus": "org.Rn.eg.db", "drerio": "org.Dr.eg.db",
              "dmelanogaster": "org.Dm.eg.db", "celegans": "org.Ce.eg.db"}
