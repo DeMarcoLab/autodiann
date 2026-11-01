@@ -1126,13 +1126,6 @@ mkdir -p "$OUT_DIR"
 # them; drop any left by an interrupted step now (on_exit does so on any exit).
 clear_staged_copies
 
-# Recover params inferred during a previous run so that a restart doesn't
-# overwrite SCAN_WINDOW / MZ_ERROR / MS1_ERROR / LIB_FOR_RUNS with the blank
-# defaults from the config file. Safe no-op on the very first run.
-infer_params_from_log
-resolve_lib_for_runs
-write_env_file
-
 # ---- RERUN_FROM_SCRATCH override -------------------------------------------
 
 if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
@@ -1167,13 +1160,16 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
     > "$SIZE_SNAPSHOT"
     rm -f "$STATE_FILE"
 
-    # Re-infer or clear inferred params so config values take precedence
-    SCAN_WINDOW="${SCAN_WINDOW:-}"
-    MZ_ERROR="${MZ_ERROR:-}"
-    MS1_ERROR="${MS1_ERROR:-}"
-
     log "Scratch reset complete."
 fi
+
+# Recover params inferred during a previous run so that a restart doesn't
+# overwrite SCAN_WINDOW / MZ_ERROR / MS1_ERROR / LIB_FOR_RUNS with the blank
+# defaults from the config file. Safe no-op on the very first run, and after
+# RERUN_FROM_SCRATCH (which removes the logs first), so only config values apply.
+infer_params_from_log
+resolve_lib_for_runs
+write_env_file
 
 # ---- Revalidate PROCESSED_LIST against existing quant files ----------------
 # Quant files deleted by the startup cleanup (empty after a crash) were not
