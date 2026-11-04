@@ -85,7 +85,7 @@ def index_script(spec):
 
 C={quote(c)}
 {_env_lines(spec)}
-python "$C/inspect_tool.py" index {quote(spec['report'])} "$C"
+python "$C/inspect_tool.py" index {quote(spec['report'])} "$C" --tol {float(spec.get('tol') or 20)}
 """
 
 
@@ -213,14 +213,15 @@ ls -1t "$C"/logs/*.log 2>/dev/null | head -n 1
         text = self.remote.read_file(f"{cache_dir(out_dir)}/qc.json")
         return _json_or(text) if text else None
 
-    def _write_scripts(self, out_dir, report, name, resources, extra=""):
+    def _write_scripts(self, out_dir, report, name, resources, extra="", tol=None):
         """Shell writing the job scripts (and submit.sh) into the cache dir;
-        extra runs after them, with $O, $C and $R set."""
+        extra runs after them, with $O, $C and $R set. tol: the fragment m/z
+        tolerance (ppm) for the index's fragment coverage."""
         o = out_dir.rstrip("/")
         c = cache_dir(o)
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "run"
         spec = {"cache": c, "env_path": self.env_path(), "name": safe, "report": report,
-                "resources": resources or {}}
+                "resources": resources or {}, "tol": tol}
         r = slurm_resources(resources, CONVERT_RESOURCES)
         if not re.fullmatch(r"\d+", r.get("parallel", "8")):
             raise ValueError("Parallel conversions must be a number.")
@@ -247,18 +248,18 @@ mkdir -p "$C/raw" "$C/logs" || {{ echo "#error cannot create $C"; exit 0; }}
             raise RemoteError(text.splitlines()[0][7:])
         return text
 
-    def prepare(self, out_dir, report, name, resources=None, reconvert=False):
+    def prepare(self, out_dir, report, name, resources=None, reconvert=False, tol=None):
         """Write the job scripts and submit conversion of every raw file whose
         cache is missing, stale or failed (all, with reconvert), then the
         index job. Returns the submitted job ids."""
         arg = "reconvert" if reconvert else ""
         text = self._call(self._write_scripts(out_dir, report, name, resources,
-                                              f'bash "$C/submit.sh" {arg}; exit 0'))
+                                              f'bash "$C/submit.sh" {arg}; exit 0', tol))
         lines = text.splitlines()
         jobs = dict(ln.split()[:2] for ln in lines[1:] if len(ln.split()) >= 2)
         return {"converting": int(lines[0]), "jobs": jobs}
 
-    def schedule(self, out_dir, report, name, resources=None):
+    def schedule(self, out_dir, report, name, resources=None, tol=None):
         """Write the job scripts now and have autodiann run submit.sh when the
         run in out_dir finishes (an on_done follow-up)."""
         c = cache_dir(out_dir)
@@ -266,7 +267,7 @@ mkdir -p "$C/raw" "$C/logs" || {{ echo "#error cannot create $C"; exit 0; }}
                                        on_done_write(out_dir, "inspect.sh", f"""#!/bin/bash
 # Written by autodiann-ui: build the inspection index for the finished run.
 exec bash {quote(c)}/submit.sh
-""") + "\necho ok"))
+""") + "\necho ok", tol))
 
     def env_path(self):
         _, out, _ = self.remote._run(resolve_env(self.env) + '''

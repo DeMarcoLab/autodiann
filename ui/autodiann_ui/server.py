@@ -311,7 +311,9 @@ def _schedule_follow_ups(app, run, follow, values):
             out["analysis"] = str(e)
     if follow.get("inspect"):
         try:
-            _inspect(app, run).schedule(run["out_dir"], report, name)
+            # The run's optimised mass accuracy is not known yet: MZ_ERROR if set.
+            tol = _inspect_tol(app, dict(run, summary={"params": {"mz_error": values.get("MZ_ERROR")}}))
+            _inspect(app, run).schedule(run["out_dir"], report, name, tol=tol)
             app.store.update_run(run["id"], inspect_report=report, auto_inspect=True)
             out["inspect"] = ""
         except (ValueError, RemoteError) as e:
@@ -610,6 +612,15 @@ def _inspect_report(run):
     return run.get("inspect_report") or f"{run['out_dir'].rstrip('/')}/final/report.parquet"
 
 
+def _inspect_tol(app, run):
+    """The run's MS2 mass accuracy (ppm), for matching fragments; 20 if unset."""
+    params = (app.run_dict(run).get("summary") or {}).get("params") or {}
+    try:
+        return float(params.get("mz_error")) or 20.0
+    except (TypeError, ValueError):
+        return 20.0
+
+
 @route("GET", "/api/inspect/([0-9a-f]+)")
 def inspect_status(app, body, query, run_id):
     r = app.store.run(run_id)
@@ -631,7 +642,7 @@ def inspect_prepare(app, body, query, run_id):
         raise ValueError("The report path must be absolute.")
     resources = {k: str(v) for k, v in (body.get("resources") or {}).items()}
     res = _inspect(app, r).prepare(r["out_dir"], report, app.run_dict(r)["name"],
-                                   resources, bool(body.get("reconvert")))
+                                   resources, bool(body.get("reconvert")), _inspect_tol(app, r))
     app.store.update_run(run_id, inspect_report=report, inspect_resources=dict(
         inspect.CONVERT_RESOURCES, **{k: v for k, v in resources.items() if v}))
     return res
@@ -661,6 +672,14 @@ def inspect_query(app, body, query, run_id):
     prec = str(body.get("precursor") or "")
     if op == "search":
         args = [str(body.get("term") or "")]
+        if body.get("protein") is not None:
+            args += ["--protein", str(body["protein"])]
+    elif op == "proteins":
+        args = [str(body.get("term") or "")]
+    elif op == "protein":
+        args = [str(body.get("protein") or "")]
+    elif op == "precursor":
+        args = [prec]
     elif op == "xic":
         args = [prec, str(body.get("run") or ""), *tol]
     elif op == "spectrum":

@@ -3,13 +3,17 @@
 Cache layout (CACHE = OUT_DIR/inspect):
     raw/<run>.hdf      alpharaw HDF of one raw file, plus an "adui" group (TIC/BPC)
     raw/<run>.failed   why that file's conversion failed
-    index.h5           precursors from the DIA-NN report, and where each was seen
+    index.h5           precursors and protein groups from the DIA-NN report, where
+                       each was seen, and the fragment coverage of each identification
     qc.json            per-run QC summary and downsampled TIC/BPC
 
 Subcommands (results print as one JSON line):
     convert RAW HDF [--cpus N]   Slurm job: convert one raw file
-    index REPORT CACHE           Slurm job: build index.h5 and qc.json
-    search CACHE TERM            light: matching precursors
+    index REPORT CACHE [--tol P] Slurm job: build index.h5 and qc.json
+    search CACHE TERM [--protein PG]  light: matching precursors
+    proteins CACHE TERM          light: matching protein groups
+    protein CACHE PG             light: one protein group, per run
+    precursor CACHE PREC         light: one precursor, per run
     xic CACHE PREC RUN           light: fragment and MS1 traces in one run
     spectrum CACHE PREC RUN RT   light: the MS2 spectrum nearest RT, annotated
     compare CACHE PREC           Slurm (srun): summed fragment trace in every run
@@ -74,6 +78,12 @@ def r4(a):
 def sig(a):
     # Intensities to 4 significant figures (keeps the JSON small).
     return [float("%.4g" % v) for v in a]
+
+
+def num(v, fmt="%.4g"):
+    """One number for JSON: NaN (not valid JSON) becomes None."""
+    v = float(v)
+    return None if v != v else float(fmt % v)
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +163,36 @@ def precursor_mz(modseq, charge):
     return (sum(masses) + nterm + H2O + charge * PROTON) / charge
 
 
+def residues(modseq):
+    """Residues with their modifications, e.g. ["P", "C(UniMod:4)", "K"]; an
+    N-terminal modification goes with the first residue."""
+    res, lead = [], ""
+    for tok in re.findall(r"[A-Z]|\([^)]*\)|\[[^\]]*\]", modseq):
+        if tok[0] in "([":
+            if res:
+                res[-1] += tok
+            else:
+                lead += tok
+        else:
+            res.append(lead + tok)
+            lead = ""
+    return res
+
+
+def bond(label, ion_type, n_res):
+    """Peptide bond (1 .. n_res-1, counted from the N-terminus) a b or y ion breaks."""
+    k = int(re.match(r"[by](\d+)", label).group(1))
+    return k if ion_type == "b" else n_res - k
+
+
+def coverage(ann, n_res):
+    """Matched ions in an annotated spectrum, and the fraction of peptide bonds
+    explained by at least one matched b or y ion."""
+    labels = set(a["label"] for a in ann)
+    bonds = set(bond(a["label"], a["type"], n_res) for a in ann)
+    return len(labels), (len(bonds) / float(n_res - 1) if n_res > 1 else float("nan"))
+
+
 # ---------------------------------------------------------------------------
 # convert (Slurm job)
 # ---------------------------------------------------------------------------
@@ -219,7 +259,10 @@ def cmd_convert(raw, hdf, cpus):
 REQUIRED = ["Run", "Precursor.Id", "Modified.Sequence", "Stripped.Sequence",
             "Precursor.Charge", "RT", "Q.Value"]
 OPTIONAL = ["Precursor.Mz", "Protein.Group", "Genes", "RT.Start", "RT.Stop",
-            "Precursor.Quantity", "Predicted.RT"]
+            "Precursor.Quantity", "Predicted.RT", "Precursor.Normalised", "Global.Q.Value",
+            "Protein.Ids", "Protein.Names", "PG.MaxLFQ", "PG.Quantity", "PG.Q.Value",
+            "Global.PG.Q.Value"]
+TEXT = ("Protein.Group", "Genes", "Protein.Ids", "Protein.Names")
 
 
 def read_report(report):
@@ -275,7 +318,52 @@ def raw_summary(path):
     return s
 
 
-def cmd_index(report, cache):
+def run_coverage(raw, mz, frags, prec_i, rt, tol_ppm, chunk=4000000):
+    """Fragment coverage of each identification in one run (precursor index,
+    apex RT), from the MS2 spectrum nearest the apex in the isolation window
+    that contains the precursor. frags(i) gives (ions, n_res) of precursor i.
+    Returns matched-ion counts (-1: no spectrum) and bond coverage (NaN)."""
+    n = len(prec_i)
+    matched = np.full(n, -1, np.int16)
+    cov = np.full(n, np.nan, np.float32)
+    ms2 = np.flatnonzero(raw.level == 2)
+    if not len(ms2) or not n:
+        return matched, cov
+    wins, inv = np.unique(np.round(np.stack([raw.lo[ms2], raw.hi[ms2]], 1), 2), axis=0, return_inverse=True)
+    inv = np.asarray(inv).ravel()
+    members = [ms2[inv == w] for w in range(len(wins))]
+    centre = wins.mean(1)
+    spec = np.full(n, -1, np.int64)
+    for j in range(n):
+        m = mz[prec_i[j]]
+        inside = np.flatnonzero((wins[:, 0] <= m) & (wins[:, 1] >= m))
+        if not len(inside) or rt[j] != rt[j]:
+            continue
+        cand = members[inside[np.argmin(np.abs(centre[inside] - m))]]
+        spec[j] = cand[np.argmin(np.abs(raw.rt[cand] - rt[j]))]
+    todo = np.flatnonzero(spec >= 0)
+    todo = todo[np.argsort(spec[todo], kind="stable")]
+    k = 0
+    while k < len(todo):
+        # Spectra in index order, read as contiguous slices of ~chunk peaks.
+        a = int(raw.start[spec[todo[k]]])
+        e = k
+        while e < len(todo) and raw.stop[spec[todo[e]]] - a <= chunk:
+            e += 1
+        e = max(e, k + 1)
+        b = int(raw.stop[spec[todo[e - 1]]])
+        pmz = raw.f[PEAK + "/mz"][a:b]
+        pin = raw.f[PEAK + "/intensity"][a:b]
+        for j in todo[k:e]:
+            s = spec[j]
+            lo, hi = int(raw.start[s]) - a, int(raw.stop[s]) - a
+            ions, n_res = frags(prec_i[j])
+            matched[j], cov[j] = coverage(annotate(pmz[lo:hi], pin[lo:hi], ions, tol_ppm), n_res)
+        k = e
+    return matched, cov
+
+
+def cmd_index(report, cache, tol_ppm=20.0):
     import h5py
     t0 = time.time()
     df = read_report(report)
@@ -287,7 +375,9 @@ def cmd_index(report, cache):
         df["Precursor.Mz"] = df["Precursor.Id"].map(mz)
     for c in OPTIONAL:
         if c not in df.columns:
-            df[c] = np.nan if c not in ("Protein.Group", "Genes") else ""
+            df[c] = np.nan if c not in TEXT else ""
+    if df["PG.MaxLFQ"].isna().all():
+        df["PG.MaxLFQ"] = df["PG.Quantity"]  # DIA-NN 1.8 without --matrices
 
     runs = sorted(df["Run"].astype(str).unique())
     run_idx = {r: i for i, r in enumerate(runs)}
@@ -300,6 +390,55 @@ def cmd_index(report, cache):
     counts = grp.size().values
     stops = np.cumsum(counts)
     starts = stops - counts
+    df["prec_i"] = np.repeat(np.arange(len(prec_ids)), counts)
+
+    # Fragment coverage of every identification in the converted runs.
+    df["frag_n"] = np.int16(-1)
+    df["frag_cov"] = np.float32(np.nan)
+    cov_errors = {}
+    frag_cache = {}
+    modseqs, charges = first["Modified.Sequence"].values, first["Precursor.Charge"].values
+    mzs = first["Precursor.Mz"].values.astype(np.float64)
+
+    def frags(i):
+        if i not in frag_cache:
+            ions, _ = fragments(modseqs[i], int(charges[i]), mzs[i])
+            frag_cache[i] = (ions, len(parse_modseq(modseqs[i])[0]))
+        return frag_cache[i]
+
+    for ri, r in enumerate(runs):
+        if not os.path.exists(os.path.join(cache, "raw", r + ".hdf")):
+            continue
+        rows = np.flatnonzero(df["run_i"].values == ri)
+        try:
+            raw = RawFile(cache, r)
+            try:
+                m, c = run_coverage(raw, mzs, frags, df["prec_i"].values[rows],
+                                    df["RT"].values[rows].astype(np.float64), tol_ppm)
+            finally:
+                raw.close()
+            df.loc[rows, "frag_n"] = m
+            df.loc[rows, "frag_cov"] = c
+        except Exception as e:  # a bad file should not sink the index
+            cov_errors[r] = "%s: %s" % (type(e).__name__, e)
+
+    # Protein groups: one row each, plus a protein x run matrix of each value.
+    pg = df["Protein.Group"].fillna("").astype(str)
+    prots = np.array(sorted(pg.unique()), dtype=object)
+    df["prot_i"] = pg.map({p: i for i, p in enumerate(prots)}).values
+    pgrp = df.groupby("prot_i", sort=True)
+    pfirst = pgrp.first()
+    by_pr = df.groupby(["prot_i", "run_i"], sort=True)
+    keys = by_pr.size()
+    pi_ = keys.index.get_level_values(0).values
+    ri_ = keys.index.get_level_values(1).values
+    mats = {}
+    for name, vals in (("n", keys.values), ("q", by_pr["PG.Q.Value"].min().values),
+                       ("quant", by_pr["PG.MaxLFQ"].first().values),
+                       ("cov", by_pr["frag_cov"].mean().values)):
+        mat = np.full((len(prots), len(runs)), np.nan, np.float32)
+        mat[pi_, ri_] = vals
+        mats[name] = mat
 
     tmp = os.path.join(cache, "index.part.h5")
     with h5py.File(tmp, "w") as f:
@@ -315,13 +454,35 @@ def cmd_index(report, cache):
         p.create_dataset("best_q", data=grp["Q.Value"].min().values.astype(np.float32))
         p.create_dataset("n_runs", data=grp["Run"].nunique().values.astype(np.int16))
         p.create_dataset("max_quant", data=grp["Precursor.Quantity"].max().fillna(0).values.astype(np.float32))
+        p.create_dataset("med_quant", data=grp["Precursor.Quantity"].median().values.astype(np.float32))
+        p.create_dataset("global_q", data=grp["Global.Q.Value"].min().values.astype(np.float32))
+        p.create_dataset("frag_cov", data=df.groupby("prec_i", sort=True)["frag_cov"].mean().values.astype(np.float32))
+        p.create_dataset("prot", data=df["prot_i"].values[starts].astype(np.int32))
         p.create_dataset("obs_start", data=starts.astype(np.int64))
         p.create_dataset("obs_stop", data=stops.astype(np.int64))
         o = f.create_group("obs")
         o.create_dataset("run", data=df["run_i"].values.astype(np.int16), **kw)
         for name, col in (("rt", "RT"), ("rt_start", "RT.Start"), ("rt_stop", "RT.Stop"),
-                          ("q", "Q.Value"), ("quant", "Precursor.Quantity")):
+                          ("q", "Q.Value"), ("quant", "Precursor.Quantity"),
+                          ("norm", "Precursor.Normalised"), ("frag_cov", "frag_cov")):
             o.create_dataset(name, data=df[col].values.astype(np.float32), **kw)
+        o.create_dataset("frag_n", data=df["frag_n"].values.astype(np.int16), **kw)
+        g = f.create_group("prot")
+        g.create_dataset("id", data=np.array([str(x).encode() for x in prots]), **kw)
+        for name, col in (("ids", "Protein.Ids"), ("names", "Protein.Names"), ("genes", "Genes")):
+            g.create_dataset(name, data=_bytes(pfirst[col]), **kw)
+        g.create_dataset("n_prec", data=pgrp["Precursor.Id"].nunique().values.astype(np.int32))
+        g.create_dataset("n_pep", data=pgrp["Stripped.Sequence"].nunique().values.astype(np.int32))
+        g.create_dataset("n_runs", data=pgrp["Run"].nunique().values.astype(np.int16))
+        g.create_dataset("best_q", data=pgrp["PG.Q.Value"].min().values.astype(np.float32))
+        g.create_dataset("global_q", data=pgrp["Global.PG.Q.Value"].min().values.astype(np.float32))
+        with np.errstate(all="ignore"):
+            g.create_dataset("med_quant", data=np.nanmedian(mats["quant"], 1).astype(np.float32))
+        g.create_dataset("frag_cov", data=pgrp["frag_cov"].mean().values.astype(np.float32))
+        chunks = (max(1, min(len(prots), 256)), max(len(runs), 1))
+        for name, mat in mats.items():
+            g.create_dataset("run_" + name, data=mat, chunks=chunks, **kw)
+        f.attrs["tol_ppm"] = tol_ppm
         f.attrs["runs"] = json.dumps(runs)
         f.attrs["report"] = report
         f.attrs["report_mtime"] = os.path.getmtime(report)
@@ -339,7 +500,10 @@ def cmd_index(report, cache):
                "median_width_s": round(float(width.median()), 1) if len(width) else None,
                "median_abs_drt_min": round(float(drt.median()), 3) if len(drt) else None,
                "median_log10_quant": round(float(np.log10(d["Precursor.Quantity"][d["Precursor.Quantity"] > 0]).median()), 2)
-               if (d["Precursor.Quantity"] > 0).any() else None}
+               if (d["Precursor.Quantity"] > 0).any() else None,
+               "median_frag_cov": num(d["frag_cov"].median(), "%.3f") if d["frag_cov"].notna().any() else None}
+        if r in cov_errors:
+            row["coverage_error"] = cov_errors[r]
         hdf = os.path.join(cache, "raw", r + ".hdf")
         if os.path.exists(hdf):
             try:
@@ -348,6 +512,7 @@ def cmd_index(report, cache):
                 row["raw_error"] = "%s: %s" % (type(e).__name__, e)
         qc.append(row)
     res = {"built_at": time.time(), "report": report, "precursors": int(len(prec_ids)),
+           "protein_groups": int(len(prots)), "tol_ppm": tol_ppm,
            "rows": int(len(df)), "runs": qc, "seconds": round(time.time() - t0, 1)}
     with open(os.path.join(cache, "qc.part.json"), "w") as fh:
         json.dump(res, fh, separators=(",", ":"))
@@ -371,52 +536,125 @@ def _s(b):
     return b.decode(errors="replace") if isinstance(b, bytes) else str(b)
 
 
-def _prec(f, prec_id):
-    ids = f["prec/id"]
-    key = prec_id.encode()
+def _find(ids, key, what):
     allids = ids[:]
-    i = int(np.searchsorted(allids, key))
-    if i >= len(allids) or allids[i] != key:
-        fail("Precursor %s is not in the report." % prec_id)
+    i = int(np.searchsorted(allids, key.encode()))
+    if i >= len(allids) or allids[i] != key.encode():
+        fail("%s is not in the report." % what)
+    return i
+
+
+def _col(g, k, idx):
+    """Values of dataset k at idx, or NaN for an index built before k existed."""
+    return g[k][:][idx] if k in g else np.full(len(idx), np.nan)
+
+
+def _prec(f, prec_id):
+    i = _find(f["prec/id"], prec_id, "Precursor %s" % prec_id)
     p = f["prec"]
     a, b = int(p["obs_start"][i]), int(p["obs_stop"][i])
     runs = json.loads(f.attrs["runs"])
     o = f["obs"]
+    sl = np.arange(a, b)
+    cols = {k: _col(o, k, sl) for k in ("rt", "rt_start", "rt_stop", "q", "quant", "norm", "frag_cov", "frag_n")}
     obs = {}
     for j, ri in enumerate(o["run"][a:b]):
-        obs[runs[int(ri)]] = {k: float(o[k][a + j]) for k in ("rt", "rt_start", "rt_stop", "q", "quant")}
+        ob = {k: num(v[j], "%.6g") for k, v in cols.items()}
+        if ob["frag_n"] is not None and ob["frag_n"] < 0:
+            ob["frag_n"] = None
+        obs[runs[int(ri)]] = ob
     return {"id": prec_id, "modseq": _s(p["modseq"][i]), "stripped": _s(p["stripped"][i]),
             "charge": int(p["charge"][i]), "mz": float(p["mz"][i]),
             "protein": _s(p["protein"][i]), "genes": _s(p["genes"][i]),
-            "best_q": float(p["best_q"][i])}, obs, runs
+            "best_q": num(p["best_q"][i], "%.3g"), "global_q": num(_col(p, "global_q", [i])[0], "%.3g"),
+            "residues": residues(_s(p["modseq"][i]))}, obs, runs
 
 
-def cmd_search(cache, term, limit=200):
+def _need_proteins(f):
+    if "prot" not in f:
+        fail("This index was built before protein summaries; rebuild it on the cache panel.")
+
+
+def _match(g, keys, term):
+    n = len(g["id"])
+    t = term.strip().upper().encode()
+    if not t:
+        return np.ones(n, bool)
+    mask = np.zeros(n, bool)
+    for k in keys:
+        mask |= np.char.find(np.char.upper(g[k][:]), t) >= 0
+    return mask
+
+
+def cmd_search(cache, term, protein=None, limit=200):
+    """Precursors matching term, optionally only those of one protein group."""
     with _index(cache) as f:
         p = f["prec"]
-        n = len(p["id"])
-        t = term.strip().upper().encode()
-        if t:
-            mask = np.zeros(n, bool)
-            for k in ("id", "stripped", "genes", "protein"):
-                mask |= np.char.find(np.char.upper(p[k][:]), t) >= 0
-            idx = np.flatnonzero(mask)
-        else:
-            idx = np.arange(n)
+        mask = _match(p, ("id", "stripped", "genes", "protein"), term)
+        if protein is not None:
+            _need_proteins(f)
+            mask &= p["prot"][:] == _find(f["prot/id"], protein, "Protein group %s" % protein)
+            limit = 2000
+        idx = np.flatnonzero(mask)
         total = int(len(idx))
         nr = p["n_runs"][:][idx]
         mq = p["max_quant"][:][idx]
         order = np.lexsort((-mq, -nr))[:limit]
         idx = idx[order]
-        cols = {k: p[k][:] for k in ("id", "modseq", "genes", "protein")}
-        num = {k: p[k][:] for k in ("charge", "mz", "best_q", "n_runs", "max_quant")}
-        rows = [{"id": _s(cols["id"][i]), "modseq": _s(cols["modseq"][i]),
-                 "genes": _s(cols["genes"][i]), "protein": _s(cols["protein"][i]),
-                 "charge": int(num["charge"][i]), "mz": round(float(num["mz"][i]), 4),
-                 "best_q": float("%.3g" % num["best_q"][i]), "n_runs": int(num["n_runs"][i]),
-                 "max_quant": float("%.4g" % num["max_quant"][i])} for i in idx]
-        out({"total": total, "rows": rows,
+        cols = {k: p[k][:][idx] for k in ("id", "modseq", "genes", "protein")}
+        nums = {k: p[k][:][idx] for k in ("charge", "mz", "best_q", "n_runs", "max_quant")}
+        nums.update({k: _col(p, k, idx) for k in ("global_q", "med_quant", "frag_cov")})
+        rows = [{"id": _s(cols["id"][j]), "modseq": _s(cols["modseq"][j]),
+                 "genes": _s(cols["genes"][j]), "protein": _s(cols["protein"][j]),
+                 "charge": int(nums["charge"][j]), "mz": round(float(nums["mz"][j]), 4),
+                 "best_q": num(nums["best_q"][j], "%.3g"), "global_q": num(nums["global_q"][j], "%.3g"),
+                 "n_runs": int(nums["n_runs"][j]), "max_quant": num(nums["max_quant"][j]),
+                 "med_quant": num(nums["med_quant"][j]), "frag_cov": num(nums["frag_cov"][j], "%.3f")}
+                for j in range(len(idx))]
+        out({"total": total, "rows": rows, "protein": protein,
              "runs": json.loads(f.attrs["runs"])})
+
+
+def _prot_row(g, i, n_runs):
+    return {"id": _s(g["id"][i]), "ids": _s(g["ids"][i]), "names": _s(g["names"][i]),
+            "genes": _s(g["genes"][i]), "n_prec": int(g["n_prec"][i]), "n_pep": int(g["n_pep"][i]),
+            "n_runs": int(g["n_runs"][i]), "best_q": num(g["best_q"][i], "%.3g"),
+            "global_q": num(g["global_q"][i], "%.3g"), "med_quant": num(g["med_quant"][i]),
+            "frag_cov": num(g["frag_cov"][i], "%.3f")}
+
+
+def cmd_proteins(cache, term, limit=200):
+    """Protein groups matching term (protein ids, names or genes)."""
+    with _index(cache) as f:
+        _need_proteins(f)
+        g = f["prot"]
+        idx = np.flatnonzero(_match(g, ("id", "ids", "names", "genes"), term))
+        total = int(len(idx))
+        mq = np.nan_to_num(g["med_quant"][:][idx], nan=0.0)
+        order = np.lexsort((-mq, -g["n_runs"][:][idx]))[:limit]
+        runs = json.loads(f.attrs["runs"])
+        out({"total": total, "rows": [_prot_row(g, int(i), len(runs)) for i in idx[order]], "runs": runs})
+
+
+def cmd_protein(cache, protein):
+    """One protein group and its values in every run."""
+    with _index(cache) as f:
+        _need_proteins(f)
+        g = f["prot"]
+        i = _find(g["id"], protein, "Protein group %s" % protein)
+        runs = json.loads(f.attrs["runs"])
+        mats = {k: g["run_" + k][i, :] for k in ("n", "q", "quant", "cov")}
+        per = [{"run": r, "precursors": int(mats["n"][j]) if mats["n"][j] == mats["n"][j] else 0,
+                "q": num(mats["q"][j], "%.3g"), "quant": num(mats["quant"][j]),
+                "frag_cov": num(mats["cov"][j], "%.3f")} for j, r in enumerate(runs)]
+        out({"protein": _prot_row(g, i, len(runs)), "runs": per})
+
+
+def cmd_precursor(cache, prec_id):
+    """One precursor and its identification in every run."""
+    with _index(cache) as f:
+        prec, obs, runs = _prec(f, prec_id)
+    out({"precursor": prec, "runs": [dict(obs.get(r) or {}, run=r, detected=r in obs) for r in runs]})
 
 
 class RawFile(object):
@@ -490,7 +728,7 @@ def _rt_range(ob, all_obs, pad_min):
     if ob is not None:
         rt, a, b = ob["rt"], ob["rt_start"], ob["rt_stop"]
     else:
-        rts = [o["rt"] for o in all_obs.values()]
+        rts = [o["rt"] for o in all_obs.values() if o["rt"] is not None]
         rt = float(np.median(rts)) if rts else None
         a = b = None
     if rt is None or rt != rt:
@@ -570,14 +808,29 @@ def cmd_xic(cache, prec_id, run, tol_ppm=20.0, n_frag=6):
     raw = RawFile(cache, run)
     try:
         e = extract(raw, prec, obs.get(run), obs, tol_ppm, n_frag)
-        ions = e["ions"]
-        apex = int(e["ms2_idx"][np.argmin(np.abs(e["x2"] - e["rt"]))]) if len(e["ms2_idx"]) else None
+        ions, frag, x2 = e["ions"], e["frag"], e["x2"]
+        apex = int(e["ms2_idx"][np.argmin(np.abs(x2 - e["rt"]))]) if len(e["ms2_idx"]) else None
+        inside = (x2 >= e["rt_start"]) & (x2 <= e["rt_stop"])
+        area = frag[:, inside].sum(1) if inside.any() else np.zeros(len(ions))
+        # Peak-shape correlation with the sum of the top fragments, inside the
+        # integrated peak (the whole range when it has too few points).
+        span = inside if inside.sum() >= 3 else np.ones(len(x2), bool)
+        ref = frag[e["top"]].sum(0)[span] if e["top"] else np.zeros(int(span.sum()))
+        corr = []
+        for t in range(len(ions)):
+            y = frag[t, span]
+            ok = len(y) >= 3 and y.std() > 0 and ref.std() > 0
+            corr.append(round(float(np.corrcoef(y, ref)[0, 1]), 3) if ok else None)
+        n_res = len(prec["residues"])
+        top = set(e["top"])
         out({"precursor": prec, "run": run, "detected": run in obs, "obs": obs.get(run),
              "observed_in": sorted(obs), "rt": e["rt"], "rt_start": e["rt_start"], "rt_stop": e["rt_stop"],
              "window": e["window"], "tol_ppm": tol_ppm,
-             "fragments": {"rt": r4(e["x2"]),
+             "fragments": {"rt": r4(x2),
                            "series": [{"label": ions[t][0], "type": ions[t][1], "mz": round(ions[t][2], 4),
-                                       "y": sig(e["frag"][t])} for t in e["top"]]},
+                                       "bond": bond(ions[t][0], ions[t][1], n_res), "top": t in top,
+                                       "area": num(area[t]), "corr": corr[t], "y": sig(frag[t])}
+                                      for t in sorted(range(len(ions)), key=lambda t: (t not in top, -area[t]))]},
              "ms1": {"rt": r4(e["x1"]),
                      "series": [{"label": "M" if k == 0 else "M+%d" % k, "mz": round(m, 4),
                                  "y": sig(e["ms1"][k])} for k, m in enumerate(e["iso"])]},
@@ -608,7 +861,7 @@ def cmd_compare(cache, prec_id, tol_ppm=20.0, n_frag=6):
     with _index(cache) as f:
         prec, obs, runs = _prec(f, prec_id)
     ions, _ = fragments(prec["modseq"], prec["charge"], prec["mz"])
-    ref = max(obs, key=lambda r: obs[r]["quant"] if obs[r]["quant"] == obs[r]["quant"] else 0) if obs else None
+    ref = max(obs, key=lambda r: obs[r]["quant"] or 0) if obs else None
     chosen = None
     res = []
     order = ([ref] if ref else []) + [r for r in runs if r != ref]
@@ -651,12 +904,18 @@ def main(argv):
         cmd_convert(args[0], args[1], int(opts.get("cpus", 4)))
         return 0
     if cmd == "index":
-        cmd_index(args[0], args[1])
+        cmd_index(args[0], args[1], float(opts.get("tol", 20)))
         return 0
     tol = float(opts.get("tol", 20))
     try:
         if cmd == "search":
-            cmd_search(args[0], args[1] if len(args) > 1 else "")
+            cmd_search(args[0], args[1] if len(args) > 1 else "", opts.get("protein"))
+        elif cmd == "proteins":
+            cmd_proteins(args[0], args[1] if len(args) > 1 else "")
+        elif cmd == "protein":
+            cmd_protein(args[0], args[1])
+        elif cmd == "precursor":
+            cmd_precursor(args[0], args[1])
         elif cmd == "xic":
             cmd_xic(args[0], args[1], args[2], tol)
         elif cmd == "spectrum":

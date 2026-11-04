@@ -99,14 +99,19 @@ rows = []
 for run, apex in (("runA", 5.0), ("dirX__runB", 5.3), ("runC", 5.1)):
     rows.append({"Run": run, "Precursor.Id": PEP + str(Z), "Modified.Sequence": PEP,
                  "Stripped.Sequence": "PEPTIDECK", "Precursor.Charge": Z, "Precursor.Mz": mz,
-                 "Protein.Group": "P12345", "Genes": "GENE1", "RT": apex,
-                 "RT.Start": apex - 0.1, "RT.Stop": apex + 0.1, "Q.Value": 0.001,
-                 "Precursor.Quantity": 1e6, "Predicted.RT": apex + 0.05})
+                 "Protein.Group": "P12345", "Protein.Ids": "P12345", "Protein.Names": "PROT1_HUMAN",
+                 "Genes": "GENE1", "RT": apex,
+                 "RT.Start": apex - 0.1, "RT.Stop": apex + 0.1, "Q.Value": 0.001, "Global.Q.Value": 0.0005,
+                 "Precursor.Quantity": 1e6, "Precursor.Normalised": 1.1e6, "Predicted.RT": apex + 0.05,
+                 "PG.MaxLFQ": {"runA": 2e6, "dirX__runB": 3e6, "runC": 4e6}[run], "PG.Q.Value": 0.002,
+                 "Global.PG.Q.Value": 0.001})
     rows.append({"Run": run, "Precursor.Id": "AAAAK1", "Modified.Sequence": "AAAAK",
                  "Stripped.Sequence": "AAAAK", "Precursor.Charge": 1, "Precursor.Mz": t.precursor_mz("AAAAK", 1),
-                 "Protein.Group": "Q99999", "Genes": "OTHER", "RT": 2.0,
-                 "RT.Start": 1.9, "RT.Stop": 2.1, "Q.Value": 0.005,
-                 "Precursor.Quantity": 5e4, "Predicted.RT": 2.0})
+                 "Protein.Group": "Q99999", "Protein.Ids": "Q99999", "Protein.Names": "OTHER_HUMAN",
+                 "Genes": "OTHER", "RT": 2.0,
+                 "RT.Start": 1.9, "RT.Stop": 2.1, "Q.Value": 0.005, "Global.Q.Value": 0.004,
+                 "Precursor.Quantity": 5e4, "Precursor.Normalised": 5e4, "Predicted.RT": 2.0,
+                 "PG.MaxLFQ": 5e4, "PG.Q.Value": 0.006, "Global.PG.Q.Value": 0.005})
 pd.DataFrame(rows).to_parquet(report, index=False)
 print(json.dumps({"mz": mz, "ions": [i[0] for i in ions]}))
 '''
@@ -244,6 +249,7 @@ class InspectEndToEndTest(unittest.TestCase):
         todo = (cache / "todo.tsv").read_text().splitlines()
         self.assertEqual(sorted(ln.split("\t")[0] for ln in todo), ["dirX__runB", "runA"])
         self.assertIn("#SBATCH --partition=preempt", (cache / "convert.sh").read_text())
+        self.assertIn("--tol 20.0", (cache / "index.sh").read_text())
         self.assertEqual((cache / "inspect_tool.py").read_text(), TOOL.read_text())
         self.assertEqual(self.store.run(rid)["inspect_resources"]["partition"], "preempt")
 
@@ -278,6 +284,8 @@ class InspectEndToEndTest(unittest.TestCase):
         self.assertEqual((runs["runA"]["windows"], runs["runA"]["window_mz"]), (2, [400.0, 600.0]))
         self.assertEqual(runs["runA"]["median_abs_drt_min"], 0.025)  # median of 0.05 and 0
         self.assertIn("trace", runs["runA"])
+        self.assertEqual(qc["protein_groups"], 2)
+        self.assertIsNone(runs["runC"]["median_frag_cov"])  # not converted
         self.assertNotIn("trace", runs["runC"])  # in the report, not converted
 
         # Lookups.
@@ -285,18 +293,52 @@ class InspectEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 200, s)
         self.assertEqual([r["modseq"] for r in s["rows"]], ["PEPTIDEC(UniMod:4)K"])
         prec = s["rows"][0]["id"]
+        self.assertEqual(s["rows"][0]["frag_cov"], 1.0)  # every bond explained in runA and runB
+        self.assertEqual(s["rows"][0]["global_q"], 0.0005)
         code, s = self.query(op="search", term="")
         self.assertEqual(s["total"], 2)
         self.assertEqual(s["rows"][0]["id"], prec)  # most intense first
+        other = s["rows"][1]
+        self.assertLess(other["frag_cov"], 0.5)  # its fragments are not in the spectra
+
+        # Protein groups: search, per-run values, and precursors restricted to one.
+        code, pr = self.query(op="proteins", term="prot1")
+        self.assertEqual(code, 200, pr)
+        self.assertEqual([r["id"] for r in pr["rows"]], ["P12345"])
+        row = pr["rows"][0]
+        self.assertEqual((row["genes"], row["n_prec"], row["n_runs"], row["best_q"], row["med_quant"]),
+                         ("GENE1", 1, 3, 0.002, 3e6))
+        self.assertEqual(row["frag_cov"], 1.0)
+        code, one = self.query(op="protein", protein="P12345")
+        by = {r["run"]: r for r in one["runs"]}
+        self.assertEqual((by["runA"]["quant"], by["runA"]["precursors"], by["runA"]["frag_cov"]), (2e6, 1, 1.0))
+        self.assertIsNone(by["runC"]["frag_cov"])
+        code, s = self.query(op="search", term="", protein="Q99999")
+        self.assertEqual([r["id"] for r in s["rows"]], ["AAAAK1"])
+        code, err = self.query(op="search", term="", protein="NOPE")
+        self.assertEqual(code, 400)
+
+        code, pc = self.query(op="precursor", precursor=prec)
+        self.assertEqual(code, 200, pc)
+        by = {r["run"]: r for r in pc["runs"]}
+        self.assertEqual(by["runA"]["frag_cov"], 1.0)
+        self.assertGreaterEqual(by["runA"]["frag_n"], 8)
+        self.assertEqual(by["runA"]["norm"], 1.1e6)
+        self.assertTrue(by["runC"]["detected"])
+        self.assertIsNone(by["runC"]["frag_cov"])
+        self.assertEqual(pc["precursor"]["residues"], ["P", "E", "P", "T", "I", "D", "E", "C(UniMod:4)", "K"])
 
         code, x = self.query(op="xic", precursor=prec, run="runA", tol=10)
         self.assertEqual(code, 200, x)
         self.assertTrue(x["detected"])
         lo, hi = x["window"]
         self.assertTrue(lo <= x["precursor"]["mz"] <= hi and hi - lo == 100, x["window"])
-        self.assertEqual(len(x["fragments"]["series"]), 6)
-        for series in x["fragments"]["series"] + x["ms1"]["series"][:1]:
-            apex = x["fragments"]["rt"][series["y"].index(max(series["y"]))] if series in x["fragments"]["series"] \
+        top = [f for f in x["fragments"]["series"] if f["top"]]
+        self.assertEqual(len(top), 6)
+        self.assertGreater(len(x["fragments"]["series"]), 6)  # every ion, for the fragment table
+        self.assertTrue(all(f["corr"] > 0.9 and f["area"] > 0 for f in x["fragments"]["series"]))
+        for series in top + x["ms1"]["series"][:1]:
+            apex = x["fragments"]["rt"][series["y"].index(max(series["y"]))] if series in top \
                 else x["ms1"]["rt"][series["y"].index(max(series["y"]))]
             self.assertAlmostEqual(apex, 5.0, delta=0.03)
         spec = x["spectrum"]

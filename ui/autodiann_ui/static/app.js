@@ -1591,6 +1591,69 @@ function sparkline(x, y, color) {
 const SERIES = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => `--s${i}`);
 const seriesColor = (i) => cssVar(SERIES[i % SERIES.length]);
 
+// dataTable({cols: [{key, label, title, fmt(row), val(row)}], rows, onPick(row),
+//            isSel(row), rowClass(row), state, maxHeight})
+// Click a header to sort by it (again to reverse); blanks sort last. state
+// ({key, dir}) belongs to the caller, so a redrawn table keeps its order.
+function dataTable(o) {
+  const st = o.state || {};
+  const table = h("table", { class: "data" });
+  const blank = (v) => v === null || v === undefined || (typeof v === "number" && isNaN(v)) || v === "";
+  const draw = () => {
+    const c = o.cols.find((c) => c.key === st.key);
+    const val = c && (c.val || ((r) => r[c.key]));
+    const rows = !c ? o.rows : [...o.rows].sort((a, b) => {
+      const x = val(a), y = val(b);
+      if (blank(x) || blank(y)) return blank(x) - blank(y);
+      return (typeof x === "string" ? x.localeCompare(y) : x - y) * st.dir;
+    });
+    table.replaceChildren(
+      h("tr", {}, o.cols.map((c) => h("th", {
+        class: "sortable", title: c.title || null,
+        onclick: () => { if (st.key === c.key) st.dir = -st.dir; else { st.key = c.key; st.dir = typeof o.rows[0]?.[c.key] === "string" ? 1 : -1; } draw(); },
+      }, c.label, st.key === c.key ? (st.dir < 0 ? " ▾" : " ▴") : ""))),
+      ...rows.map((r) => h("tr", {
+        class: [o.onPick ? "clickable" : "", o.isSel && o.isSel(r) ? "sel" : "", o.rowClass ? o.rowClass(r) : ""].filter(Boolean).join(" ") || null,
+        onclick: o.onPick ? (e) => {
+          table.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));
+          e.currentTarget.classList.add("sel");
+          o.onPick(r);
+        } : null,
+      }, o.cols.map((c) => h("td", {}, c.fmt ? c.fmt(r) : blank(r[c.key]) ? "—" : r[c.key])))));
+  };
+  draw();
+  return h("div", { style: `max-height:${o.maxHeight || 320}px;overflow:auto` }, table);
+}
+
+const fmtQ = (v) => (v === null || v === undefined ? "—" : v > 0 && v < 1e-3 ? v.toExponential(1) : String(+v.toPrecision(2)));
+
+const covCell = (v) => (v === null || v === undefined ? "—"
+  : h("div", { class: "bar-cell narrow" }, h("div", { class: "bar", style: `width:${100 * v}%` }), h("span", {}, `${Math.round(100 * v)}%`)));
+
+// Fragment ladder: the peptide with a tick above each bond a matched b ion
+// breaks and below each one a matched y ion breaks.
+function ladder(residues, ann) {
+  const n = residues.length;
+  const by = { b: new Map(), y: new Map() };
+  for (const a of ann) {
+    const k = parseInt(a.label.slice(1), 10);
+    const bond = a.type === "b" ? k : n - k;
+    by[a.type].set(bond, [...(by[a.type].get(bond) || []), a.label]);
+  }
+  let explained = 0;
+  const cells = [];
+  residues.forEach((r, i) => {
+    cells.push(h("span", { class: `res${r.length > 1 ? " mod" : ""}`, title: r.length > 1 ? r : null }, r.replace(/[([].*$/, "").slice(-1)));
+    if (i === n - 1) return;
+    const b = by.b.get(i + 1), y = by.y.get(i + 1);
+    if (b || y) explained++;
+    cells.push(h("span", { class: "bond", title: [...(b || []), ...(y || [])].join(", ") || null },
+      h("i", { class: `b${b ? " on" : ""}` }), h("i", { class: `y${y ? " on" : ""}` })));
+  });
+  return h("div", { class: "row", style: "margin:4px 0" }, h("div", { class: "ladder" }, cells),
+    h("div", { class: "muted small" }, `${explained} of ${n - 1} bonds explained (b above, y below) · ${new Set(ann.map((a) => a.label)).size} ions matched`));
+}
+
 // ---------------------------------------------------------------------------
 // Raw-data inspection
 // ---------------------------------------------------------------------------
@@ -1631,12 +1694,12 @@ async function viewInspect(id, rid) {
   const tolDefault = parseFloat(((run.summary || {}).params || {}).mz_error) || 20;
 
   const head = h("div"), cachePanel = h("div", { class: "panel" }), qcPanel = h("div"),
-    precPanel = h("div", { class: "panel" }), detail = h("div");
+    protPanel = h("div", { class: "panel" }), precPanel = h("div", { class: "panel" }), detail = h("div");
   const log = logViewer((q) => {
     if (!q.get("path") && st.log) q.set("path", st.log);
     return `/api/inspect/${id}/log?${q}`;
   }, rid);
-  view.replaceChildren(head, cachePanel, qcPanel, precPanel, detail, log.el);
+  view.replaceChildren(head, cachePanel, qcPanel, protPanel, precPanel, detail, log.el);
 
   head.replaceChildren(h("div", { class: "page-head" },
     h("div", { class: "grow" },
@@ -1758,57 +1821,174 @@ async function viewInspect(id, rid) {
     drawTrace();
   }
 
+  // -- protein groups -----------------------------------------------------------
+  const COV_TIP = "Share of peptide bonds explained by a b or y ion matched in the MS2 spectrum nearest the apex";
+  let prot = null;  // the selected protein group; restricts the precursor list
+  const protTerm = h("input", { type: "search", style: "width:100%", placeholder: "Protein ID, name or gene (blank: most abundant)" });
+  const protResults = h("div"), protDetail = h("div");
+  const protSort = {}, protRunSort = {};
+  protTerm.addEventListener("keydown", (e) => { if (e.key === "Enter") searchProteins(); });
+  put(protPanel, h("h2", {}, "Protein groups"),
+    h("div", { class: "row" }, h("div", { class: "grow" }, protTerm), h("button", { onclick: searchProteins }, "Search")),
+    protResults, protDetail);
+
+  async function searchProteins() {
+    put(protResults, h("div", { class: "muted small", style: "margin-top:8px" }, h("span", { class: "spinner" }), " Searching…"));
+    let r;
+    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "proteins", term: protTerm.value }); }
+    catch (e) { put(protResults, h("div", { class: "callout bad", style: "margin-top:8px" }, e.message)); return; }
+    if (!current(rid)) return;
+    put(protResults,
+      h("div", { class: "muted small", style: "margin:8px 0" }, r.total > r.rows.length ? `Showing ${r.rows.length} of ${r.total.toLocaleString()}` : `${r.total} match${r.total === 1 ? "" : "es"}`),
+      r.rows.length ? dataTable({
+        state: protSort, rows: r.rows, onPick: selectProtein, isSel: (g) => prot && g.id === prot.id,
+        cols: [
+          { key: "id", label: "Protein group", fmt: (g) => h("span", { class: "mono ellipsis", title: g.ids, style: "max-width:200px;display:inline-block" }, g.id || "(none)") },
+          { key: "genes", label: "Genes", fmt: (g) => h("span", { class: "ellipsis", title: g.genes, style: "max-width:160px;display:inline-block" }, g.genes) },
+          { key: "names", label: "Name", fmt: (g) => h("span", { class: "ellipsis", title: g.names, style: "max-width:180px;display:inline-block" }, g.names) },
+          { key: "n_prec", label: "Precursors" },
+          { key: "n_pep", label: "Peptides" },
+          { key: "n_runs", label: "Runs", fmt: (g) => `${g.n_runs}/${r.runs.length}` },
+          { key: "best_q", label: "PG q", title: "Best PG.Q.Value over runs", fmt: (g) => fmtQ(g.best_q) },
+          { key: "global_q", label: "Global PG q", title: "Global.PG.Q.Value", fmt: (g) => fmtQ(g.global_q) },
+          { key: "med_quant", label: "Quantity", title: "Median of PG.MaxLFQ over the runs it was quantified in", fmt: (g) => fmtNum(g.med_quant) || "—" },
+          { key: "frag_cov", label: "Fragment coverage", title: `${COV_TIP}; mean over its precursors and runs`, fmt: (g) => covCell(g.frag_cov) },
+        ],
+      }) : null);
+  }
+
+  async function selectProtein(g) {
+    prot = g;
+    search();
+    put(protDetail, h("div", { class: "muted small", style: "margin-top:10px" }, h("span", { class: "spinner" }), " Loading…"));
+    let r;
+    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "protein", protein: g.id }); }
+    catch (e) { put(protDetail, h("div", { class: "callout bad", style: "margin-top:10px" }, e.message)); return; }
+    if (!current(rid) || prot !== g) return;
+    const maxQ = Math.max(...r.runs.map((x) => x.quant || 0), 1);
+    put(protDetail, h("div", { style: "margin-top:14px" },
+      h("div", { class: "row between" },
+        h("div", {}, h("h3", { style: "margin:0" }, h("span", { class: "mono" }, g.id), g.genes ? ` · ${g.genes}` : ""),
+          h("div", { class: "muted small" }, g.names, g.ids !== g.id ? ` · ${g.ids}` : "",
+            ` · ${g.n_prec} precursor${g.n_prec === 1 ? "" : "s"} of ${g.n_pep} peptide${g.n_pep === 1 ? "" : "s"}`)),
+        h("button", { class: "small", onclick: clearProtein }, "Show all precursors")),
+      h("div", { class: "muted small", style: "margin:6px 0" }, "Per run. The precursor list below shows only this protein group."),
+      dataTable({
+        state: protRunSort, rows: r.runs, maxHeight: 260,
+        rowClass: (x) => (x.precursors ? "" : "dim"),
+        cols: [
+          { key: "run", label: "Run", fmt: (x) => h("span", { class: "fname" }, x.run) },
+          { key: "q", label: "PG q", fmt: (x) => fmtQ(x.q) },
+          { key: "quant", label: "Quantity", title: "PG.MaxLFQ",
+            fmt: (x) => x.quant === null ? "—" : h("div", { class: "bar-cell" }, h("div", { class: "bar", style: `width:${(100 * x.quant) / maxQ}%` }), h("span", {}, fmtNum(x.quant))) },
+          { key: "precursors", label: "Precursors", fmt: (x) => x.precursors || "—" },
+          { key: "frag_cov", label: "Fragment coverage", title: `${COV_TIP}; mean over its precursors`, fmt: (x) => covCell(x.frag_cov) },
+        ],
+      })));
+  }
+
+  function clearProtein() {
+    prot = null;
+    protResults.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));
+    put(protDetail);
+    search();
+  }
+
   // -- precursor search ---------------------------------------------------------
   const term = h("input", { type: "search", style: "width:100%", placeholder: "Peptide sequence, gene or protein (blank: most intense)" });
-  const results = h("div");
+  const filter = h("div"), results = h("div");
+  const precSort = {};
   term.addEventListener("keydown", (e) => { if (e.key === "Enter") search(); });
-  put(precPanel, h("h2", {}, "Precursors"),
+  put(precPanel, h("div", { class: "row between" }, h("h2", {}, "Precursors"), filter),
     h("div", { class: "row" }, h("div", { class: "grow" }, term), h("button", { onclick: search }, "Search")),
     results);
   let searchRuns = [];
   async function search() {
+    const g = prot;
+    put(filter, g ? h("span", { class: "chip" }, "Protein group ", h("b", { class: "mono" }, g.id || "(none)"), g.genes ? ` (${g.genes})` : "",
+      h("button", { class: "chip-x", title: "Show all precursors", onclick: clearProtein }, "×")) : null);
     put(results, h("div", { class: "muted small", style: "margin-top:8px" }, h("span", { class: "spinner" }), " Searching…"));
     let r;
-    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "search", term: term.value }); }
+    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "search", term: term.value, protein: g ? g.id : null }); }
     catch (e) { put(results, h("div", { class: "callout bad", style: "margin-top:8px" }, e.message)); return; }
-    if (!current(rid)) return;
+    if (!current(rid) || g !== prot) return;
     searchRuns = r.runs;
     put(results,
       h("div", { class: "muted small", style: "margin:8px 0" }, r.total > r.rows.length ? `Showing ${r.rows.length} of ${r.total.toLocaleString()}` : `${r.total} match${r.total === 1 ? "" : "es"}`),
-      r.rows.length ? h("div", { style: "max-height:320px;overflow:auto" }, h("table", { class: "data" },
-        h("tr", {}, ["Precursor", "z", "m/z", "Genes", "Runs", "Best q"].map((t) => h("th", {}, t))),
-        r.rows.map((p) => h("tr", { class: "clickable", onclick: (e) => {
-          results.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));
-          e.currentTarget.classList.add("sel");
-          openPrecursor(p);
-        } },
-          h("td", { class: "mono" }, p.modseq), h("td", {}, p.charge), h("td", {}, p.mz.toFixed(4)),
-          h("td", { class: "ellipsis", title: p.protein, style: "max-width:220px" }, p.genes || p.protein),
-          h("td", {}, `${p.n_runs}/${r.runs.length}`), h("td", {}, p.best_q))))) : null);
+      r.rows.length ? dataTable({
+        state: precSort, rows: r.rows, onPick: (p) => openPrecursor(p), isSel: (p) => cur && cur.p.id === p.id,
+        cols: [
+          { key: "modseq", label: "Precursor", fmt: (p) => h("span", { class: "mono" }, p.modseq) },
+          { key: "charge", label: "z" },
+          { key: "mz", label: "m/z", fmt: (p) => p.mz.toFixed(4) },
+          g ? null : { key: "genes", label: "Genes", fmt: (p) => h("span", { class: "ellipsis", title: p.protein, style: "max-width:200px;display:inline-block" }, p.genes || p.protein) },
+          { key: "n_runs", label: "Runs", fmt: (p) => `${p.n_runs}/${r.runs.length}` },
+          { key: "best_q", label: "Best q", title: "Best Q.Value over runs", fmt: (p) => fmtQ(p.best_q) },
+          { key: "global_q", label: "Global q", title: "Global.Q.Value", fmt: (p) => fmtQ(p.global_q) },
+          { key: "med_quant", label: "Quantity", title: "Median Precursor.Quantity over the runs it was identified in", fmt: (p) => fmtNum(p.med_quant) || "—" },
+          { key: "frag_cov", label: "Fragment coverage", title: `${COV_TIP}; mean over runs`, fmt: (p) => covCell(p.frag_cov) },
+        ].filter(Boolean),
+      }) : null);
   }
 
   // -- precursor detail ----------------------------------------------------------
   let cur = null;  // {p, run, tol}
+  let precRuns = null;  // {id, rows}: the open precursor in every run
+  const precRunSort = {};
   async function openPrecursor(p, runName) {
     const runs = qcRuns.length ? qcRuns : searchRuns;
+    const fresh = !cur || cur.p.id !== p.id;
     cur = { p, run: runName || (cur && cur.run) || runs[0], tol: cur ? cur.tol : tolDefault };
     const runSel = h("select", {}, runs.map((r) => h("option", { value: r }, r)));
     runSel.value = cur.run;
     runSel.addEventListener("change", () => openPrecursor(p, runSel.value));
     const tolIn = h("input", { type: "number", value: cur.tol, min: 1, max: 100, step: 1, style: "width:5em" });
     tolIn.addEventListener("change", () => { cur.tol = parseFloat(tolIn.value) || tolDefault; openPrecursor(p, cur.run); });
+    const runsBox = h("div");
     const body = h("div", {}, h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Reading the raw data…"));
     const compareBox = h("div");
     put(detail, h("div", { class: "panel" },
       h("div", { class: "row between" },
         h("div", {}, h("h2", { style: "margin:0" }, h("span", { class: "mono" }, p.modseq), ` ${p.charge}+`),
-          h("div", { class: "muted small" }, `m/z ${p.mz.toFixed(4)} · ${p.genes || ""} ${p.protein ? `(${p.protein})` : ""}`)),
+          h("div", { class: "muted small" }, `m/z ${p.mz.toFixed(4)} · ${p.genes || ""} ${p.protein ? `(${p.protein})` : ""}`,
+            ` · best q ${fmtQ(p.best_q)}`, p.global_q !== undefined ? ` · global q ${fmtQ(p.global_q)}` : "")),
         h("div", { class: "row" },
           h("label", { class: "small" }, "Run ", runSel),
           h("label", { class: "small" }, "Tolerance ", tolIn, " ppm"),
           h("button", { class: "small", onclick: () => compare(p, compareBox) }, "Compare across runs"))),
-      body, compareBox));
-    detail.scrollIntoView({ behavior: "smooth", block: "start" });
+      runsBox, body, compareBox));
+    if (fresh) detail.scrollIntoView({ behavior: "smooth", block: "start" });
+
+    const drawRuns = () => {
+      const maxQ = Math.max(...precRuns.rows.map((x) => x.quant || 0), 1);
+      put(runsBox, h("details", { open: true, style: "margin:10px 0" },
+        h("summary", { class: "small" }, `Identified in ${precRuns.rows.filter((x) => x.detected).length} of ${precRuns.rows.length} runs (click a run to open it)`),
+        dataTable({
+          state: precRunSort, rows: precRuns.rows, maxHeight: 240, onPick: (x) => openPrecursor(p, x.run),
+          isSel: (x) => x.run === cur.run, rowClass: (x) => (x.detected ? "" : "dim"),
+          cols: [
+            { key: "run", label: "Run", fmt: (x) => h("span", { class: "fname" }, x.run) },
+            { key: "rt", label: "RT (min)", fmt: (x) => (x.rt === null || x.rt === undefined ? "—" : x.rt.toFixed(2)) },
+            { key: "width", label: "Peak (min)", val: (x) => (x.rt_stop ?? NaN) - (x.rt_start ?? NaN),
+              fmt: (x) => (x.rt_start === null || x.rt_start === undefined || x.rt_stop === null ? "—" : `${x.rt_start.toFixed(2)}–${x.rt_stop.toFixed(2)}`) },
+            { key: "q", label: "q", title: "Q.Value", fmt: (x) => fmtQ(x.q) },
+            { key: "quant", label: "Quantity", title: "Precursor.Quantity",
+              fmt: (x) => (x.quant === null || x.quant === undefined ? "—" : h("div", { class: "bar-cell" }, h("div", { class: "bar", style: `width:${(100 * x.quant) / maxQ}%` }), h("span", {}, fmtNum(x.quant)))) },
+            { key: "norm", label: "Normalised", title: "Precursor.Normalised", fmt: (x) => fmtNum(x.norm) || "—" },
+            { key: "frag_n", label: "Ions matched", title: "b/y ions matched in the MS2 spectrum nearest the apex", fmt: (x) => x.frag_n ?? "—" },
+            { key: "frag_cov", label: "Fragment coverage", title: COV_TIP, fmt: (x) => covCell(x.frag_cov) },
+          ],
+        })));
+    };
+    if (precRuns && precRuns.id === p.id) drawRuns();
+    else {
+      put(runsBox, h("div", { class: "muted small", style: "margin:10px 0" }, h("span", { class: "spinner" }), " Loading identifications…"));
+      api("POST", `/api/inspect/${id}/query`, { op: "precursor", precursor: p.id }).then((r) => {
+        if (!current(rid) || cur.p.id !== p.id) return;
+        precRuns = { id: p.id, rows: r.runs };
+        drawRuns();
+      }, (e) => put(runsBox, h("div", { class: "callout bad small" }, e.message)));
+    }
 
     let x;
     try { x = await api("POST", `/api/inspect/${id}/query`, { op: "xic", precursor: p.id, run: cur.run, tol: cur.tol }); }
@@ -1819,31 +1999,62 @@ async function viewInspect(id, rid) {
   }
 
   function drawDetail(body, x) {
-    const specBox = h("div");
+    const specBox = h("div"), fragBox = h("div"), fragChart = h("div");
     const ob = x.obs || {};
-    const frag = chart({
+    const ions = x.fragments.series;
+    const color = new Map(ions.map((s, i) => [s.label, seriesColor(i)]));
+    const shown = new Set(ions.filter((s) => s.top).map((s) => s.label));
+    const fragSort = { key: "area", dir: -1 };
+    let spec = x.spectrum;
+    const drawFragChart = () => put(fragChart, chart({
       title: "Fragment ions (MS2)", xlabel: "RT (min)", height: 240, band: [x.rt_start, x.rt_stop], mark: x.rt,
-      series: x.fragments.series.map((s, i) => ({ label: `${s.label} ${s.mz.toFixed(2)}`, color: seriesColor(i), x: x.fragments.rt, y: s.y })),
+      series: ions.filter((s) => shown.has(s.label)).map((s) => ({ label: `${s.label} ${s.mz.toFixed(2)}`, color: color.get(s.label), x: x.fragments.rt, y: s.y })),
       onPick: async (rt) => {
         put(specBox, h("div", { class: "muted small" }, h("span", { class: "spinner" }), ` Spectrum at ${rt.toFixed(2)} min…`));
         const s = await attempt(() => api("POST", `/api/inspect/${id}/query`, { op: "spectrum", precursor: x.precursor.id, run: x.run, rt, tol: cur.tol }), "Spectrum");
-        if (s && current(rid)) drawSpectrum(specBox, s);
+        if (s && current(rid)) { spec = s; drawSpectrum(specBox, s); drawFragments(); }
       },
-    });
+    }).el);
+    const drawFragments = () => {
+      const hit = new Map();
+      for (const a of (spec && spec.annotations) || []) hit.set(a.label, { intensity: spec.intensity[a.peak], ppm: a.ppm });
+      const maxA = Math.max(...ions.map((s) => s.area || 0), 1);
+      put(fragBox, h("h3", { style: "margin-top:16px" }, "Fragments"),
+        ladder(x.precursor.residues, (spec && spec.annotations) || []),
+        h("div", { class: "muted small", style: "margin:6px 0" },
+          spec ? `Matches: spectrum at ${spec.rt.toFixed(2)} min, within ${cur.tol} ppm. ` : "No spectrum in this window. ",
+          "Area: XIC summed over the integrated peak. Shape: correlation with the summed top fragments. Click an ion to show or hide its trace."),
+        dataTable({
+          state: fragSort, rows: ions, maxHeight: 360, isSel: (s) => shown.has(s.label),
+          onPick: (s) => { if (shown.has(s.label)) shown.delete(s.label); else shown.add(s.label); drawFragChart(); drawFragments(); },
+          cols: [
+            { key: "label", label: "Ion", val: (s) => `${s.type}${String(parseInt(s.label.slice(1), 10)).padStart(3, "0")}${s.label}`,
+              fmt: (s) => h("span", { class: "row tight" }, h("i", { class: "sw", style: `background:${shown.has(s.label) ? color.get(s.label) : "transparent"}` }), h("b", {}, s.label)) },
+            { key: "bond", label: "Bond", title: "Peptide bond broken, counted from the N-terminus" },
+            { key: "mz", label: "m/z", fmt: (s) => s.mz.toFixed(4) },
+            { key: "area", label: "Area", fmt: (s) => (s.area ? h("div", { class: "bar-cell narrow" }, h("div", { class: "bar", style: `width:${(100 * s.area) / maxA}%` }), h("span", {}, fmtNum(s.area))) : "—") },
+            { key: "corr", label: "Shape", fmt: (s) => (s.corr === null ? "—" : s.corr.toFixed(2)) },
+            { key: "spec_i", label: "Intensity", title: "Matched peak in the spectrum shown", val: (s) => (hit.get(s.label) || {}).intensity, fmt: (s) => (hit.has(s.label) ? fmtNum(hit.get(s.label).intensity) : "—") },
+            { key: "ppm", label: "ppm", val: (s) => (hit.get(s.label) || {}).ppm, fmt: (s) => (hit.has(s.label) ? hit.get(s.label).ppm : "—") },
+          ],
+        }));
+    };
     const ms1 = chart({
       title: "Precursor isotopes (MS1)", xlabel: "RT (min)", height: 180, band: [x.rt_start, x.rt_stop], mark: x.rt,
       series: x.ms1.series.map((s, i) => ({ label: `${s.label} ${s.mz.toFixed(3)}`, color: seriesColor(i), x: x.ms1.rt, y: s.y })),
     });
     put(body,
       !x.detected ? h("div", { class: "callout warn small" }, "Not identified in this run; showing the RT range where it was found in other runs.") : null,
-      !x.fragments.series.length ? h("div", { class: "callout warn small" }, "No fragment ions found in this RT range.") : null,
+      !shown.size ? h("div", { class: "callout warn small" }, "No fragment ions found in this RT range.") : null,
       h("div", { class: "muted small", style: "margin:6px 0" },
         `Isolation window ${x.window[0].toFixed(1)}–${x.window[1].toFixed(1)} · `,
-        x.detected ? `RT ${x.rt.toFixed(2)} min (${x.rt_start.toFixed(2)}–${x.rt_stop.toFixed(2)}) · q ${fmtNum(ob.q)} · quantity ${fmtNum(ob.quant)}` : `expected near ${x.rt.toFixed(2)} min`,
+        x.detected ? `RT ${x.rt.toFixed(2)} min (${x.rt_start.toFixed(2)}–${x.rt_stop.toFixed(2)}) · q ${fmtQ(ob.q)} · quantity ${fmtNum(ob.quant)}` : `expected near ${x.rt.toFixed(2)} min`,
         " · drag to zoom, double-click to reset, click a time for its spectrum"),
-      h("div", { class: "chart-grid" }, frag.el, ms1.el),
-      specBox);
-    if (x.spectrum) drawSpectrum(specBox, x.spectrum);
+      h("div", { class: "chart-grid" }, fragChart, ms1.el),
+      specBox, fragBox);
+    drawFragChart();
+    if (spec) drawSpectrum(specBox, spec);
+    drawFragments();
   }
 
   function drawSpectrum(box, s) {
@@ -1896,7 +2107,7 @@ async function viewInspect(id, rid) {
   drawCache();
   if (st.qc) loadQc();
   log.poll();
-  if (st.index && !st.active) search();
+  if (st.index && !st.active) { searchProteins(); search(); }
   every(8000, () => { if (st.active) refresh(); });
   every(60000, () => { if (!st.active) refresh(); });
 }

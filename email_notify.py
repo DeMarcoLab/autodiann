@@ -189,6 +189,13 @@ def main():
     msg.set_content(body)
 
     smtp_password = load_password(env)
+    if smtp_user and not smtp_password:
+        # Logging in with an empty password only gets an opaque 535 back.
+        looked = [p for p in (env.get("SMTP_PASSWORD_FILE", "").strip(),
+                              str(Path(__file__).parent / "smtp_password")) if p]
+        print("WARNING: failed to send notification: no SMTP password found "
+              f"(looked for {' and '.join(looked)}, then SMTP_PASSWORD)", file=sys.stderr)
+        sys.exit(2)
     context = ssl.create_default_context()
     try:
         with smtplib.SMTP(smtp_host, smtp_port) as smtp:
