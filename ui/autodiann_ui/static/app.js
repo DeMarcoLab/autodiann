@@ -214,9 +214,8 @@ const ROUTES = [
   [/^#\/run\/([0-9a-f]+)$/, viewRun, "runs"],
   [/^#\/run\/([0-9a-f]+)\/edit$/, (id, rid) => viewEditor({ runId: id }, rid), "runs"],
   [/^#\/analysis$/, viewAnalyses, "analysis"],
-  [/^#\/analysis\/new(?:\?run=([0-9a-f]+))?$/, (runId, rid) => viewPioEditor({ runId }, rid), "analysis"],
-  [/^#\/analysis\/([0-9a-f]+)$/, viewAnalysis, "analysis"],
-  [/^#\/analysis\/([0-9a-f]+)\/edit$/, (id, rid) => viewPioEditor({ analysisId: id }, rid), "analysis"],
+  [/^#\/analysis\/new(?:\?run=([0-9a-f]+))?$/, (runId, rid) => viewPioWorkspace({ runId }, rid), "analysis"],
+  [/^#\/analysis\/([0-9a-f]+)(?:\/edit)?$/, (id, rid) => viewPioWorkspace({ analysisId: id }, rid), "analysis"],
   [/^#\/inspect$/, viewInspectList, "inspect"],
   [/^#\/inspect\/([0-9a-f]+)$/, viewInspect, "inspect"],
   [/^#\/settings$/, viewSettings, "settings"],
@@ -941,16 +940,39 @@ function showValidation(title, v, output) {
 // ---------------------------------------------------------------------------
 // proteomeio analyses
 // ---------------------------------------------------------------------------
+// An analysis runs proteomeio's stages (load, run QC, feature cut, quant, DE,
+// plots, GO, ...) on the cluster. The page edits a draft of the analysis
+// config; saving writes it to the analysis folder, and the cluster reports
+// each stage as current (its outputs match the saved settings), stale (made
+// with other settings or from other upstream outputs), not run, running or
+// failed. Running a stage reruns it and any stale stage it reads; stages after
+// it turn stale until they are run.
 
-async function getPioSpec() {
-  if (!S.pioSpec) S.pioSpec = await api("GET", "/api/pio/modules");
+async function getPioSpec(reload) {
+  if (!S.pioSpec || reload) S.pioSpec = await api("GET", `/api/pio/spec${reload ? "?reload=1" : ""}`);
   return S.pioSpec;
 }
 
-const fileUrl = (path) => `/api/file?${new URLSearchParams({ path, token: S.token })}`;
+const fileUrl = (path, v) => `/api/file?${new URLSearchParams({ path, token: S.token, ...(v ? { v } : {}) })}`;
 
-// Last "[n/N] step" line of the job log, as shown in lists.
-const pioStep = (st) => ((st && st.progress) || []).filter((l) => !/error/i.test(l)).slice(-1)[0] || "";
+const STAGE_STATE = {
+  current: ["Current", "done"], stale: ["Stale", "terminated"], missing: ["Not run", ""],
+  running: ["Running", "running"], failed: ["Failed", "failed"], interrupted: ["Interrupted", "failed"],
+  off: ["Off", ""], "n/a": ["Not applicable", ""], edited: ["Edited, not saved", "queued"],
+};
+const stageBadge = (state) => h("span", { class: `badge ${(STAGE_STATE[state] || [])[1] || ""}` },
+  (STAGE_STATE[state] || [state])[0]);
+
+// Where an analysis is, in one line (lists).
+function pioSummary(st) {
+  const on = ((st && st.stages) || []).filter((s) => !["off", "n/a"].includes(s.state));
+  if (!on.length) return (st && st.stage_error) || "—";
+  const running = on.find((s) => s.state === "running");
+  if (running && st.active) return `Running: ${running.id}`;
+  const failed = on.find((s) => s.state === "failed");
+  if (failed) return `${failed.id} failed`;
+  return `${on.filter((s) => s.state === "current").length} / ${on.length} stages current`;
+}
 
 async function viewAnalyses(rid) {
   const view = $("#view");
@@ -958,7 +980,7 @@ async function viewAnalyses(rid) {
   view.replaceChildren(
     h("div", { class: "page-head" },
       h("div", {}, h("h1", {}, "Analysis"),
-        h("div", { class: "sub muted" }, "proteomeio on DIA-NN reports. Each analysis runs as a Slurm job.")),
+        h("div", { class: "sub muted" }, "proteomeio on DIA-NN reports, run stage by stage as Slurm jobs.")),
       h("div", { class: "row" },
         h("button", { onclick: openAnalysisFolder }, "Open analysis folder…"),
         h("button", { class: "primary", onclick: () => (location.hash = "#/analysis/new") }, "New analysis"))),
@@ -978,7 +1000,7 @@ async function viewAnalyses(rid) {
         h("div", { class: "grow" }, h("div", { class: "name ellipsis" }, a.name),
           h("div", { class: "muted small mono ellipsis", title: a.out_dir }, a.out_dir)),
         h("div", {}, badge(st.state)),
-        h("div", { class: "grow small ellipsis" }, pioStep(st) || (st.plots ? `${st.plots.length} plots, ${st.tables.length} tables` : "—")),
+        h("div", { class: "grow small ellipsis" }, pioSummary(st)),
         h("div", { class: "muted small", style: "text-align:right" },
           st.job_id ? h("div", {}, `job ${st.job_id}`) : null,
           st.updated_at ? h("div", {}, fmtAgo(st.updated_at)) : null));
@@ -995,105 +1017,183 @@ async function viewAnalyses(rid) {
 }
 
 async function openAnalysisFolder() {
-  const dir = await pickPath({ title: "Open an analysis folder (contains proteomeio_ui.json)", mode: "dir" });
+  const dir = await pickPath({ title: "Open an analysis folder (contains analysis.json)", mode: "dir" });
   if (!dir) return;
-  const saved = await attempt(() => api("POST", "/api/pio/load", { out_dir: dir }), "Open");
-  if (saved) { S.pioDraft = saved; location.hash = "#/analysis/new"; }
+  const a = await attempt(() => api("POST", "/api/pio/load", { out_dir: dir }), "Open");
+  if (a) location.hash = `#/analysis/${a.id}`;
 }
 
-async function viewPioEditor({ runId, analysisId }, rid) {
+// -- tables ------------------------------------------------------------------
+
+function parseDelimited(text, sep) {
+  const rows = [];
+  let row = [], cell = "", quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else quoted = false; } else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === sep) { row.push(cell); cell = ""; }
+    else if (c === "\n") { row.push(cell); rows.push(row); row = []; cell = ""; }
+    else if (c !== "\r") cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+const cellValue = (v) => (v === undefined || v === "" ? null
+  : /^-?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(v) ? +v : v === "True" ? true : v === "False" ? false : v);
+
+// Rows of a CSV/TSV on the cluster as objects (the first header cell, often
+// an index without a name, becomes "(index)").
+async function fetchTable(path, v) {
+  const r = await fetch(fileUrl(path, v));
+  if (!r.ok) throw new Error(`${r.status} reading ${path}`);
+  const rows = parseDelimited(await r.text(), path.endsWith(".tsv") ? "\t" : ",");
+  const head = (rows.shift() || []).map((k, i) => k || (i === 0 ? "(index)" : `col${i}`));
+  return rows.filter((x) => x.length > 1 || x[0]).map((x) => Object.fromEntries(head.map((k, i) => [k, cellValue(x[i])])));
+}
+
+const fmtCell = (v) => (typeof v === "number" ? (Number.isInteger(v) ? String(v) : String(+v.toPrecision(4))) : v === true ? "yes" : v === false ? "no" : v);
+
+function showTable(title, path, v, onDownload) {
+  const body = h("div", { class: "muted" }, h("span", { class: "spinner" }), " Loading…");
+  const m = modal(title, body, [
+    onDownload ? h("button", { onclick: () => onDownload(path) }, "Download") : null,
+    h("a", { class: "btn", href: fileUrl(path, v), target: "_blank" }, "Open raw"),
+    h("button", { onclick: () => m.close() }, "Close")]);
+  $("#modal-root").lastChild.querySelector(".modal").style.width = "min(1100px, 100%)";
+  fetchTable(path, v).then((rows) => {
+    const cap = 3000;
+    const cols = Object.keys(rows[0] || {}).map((k) => ({ key: k, label: k, fmt: (r) => fmtCell(r[k]) ?? "—" }));
+    body.replaceChildren(
+      h("div", { class: "muted small", style: "margin-bottom:6px" }, `${rows.length} rows${rows.length > cap ? ` (showing ${cap})` : ""}`),
+      rows.length ? dataTable({ cols, rows: rows.slice(0, cap), maxHeight: 560 }) : h("div", { class: "muted" }, "Empty table."));
+  }).catch((e) => body.replaceChildren(h("div", { class: "callout bad" }, e.message)));
+}
+
+// -- config helpers ------------------------------------------------------------
+
+const clone = (x) => JSON.parse(JSON.stringify(x));
+
+// cfg with every parameter the spec knows (defaults filled in) and no others.
+function normConfig(cfg, spec) {
+  const d = spec.defaults;
+  const out = { version: d.version, stages: {}, enabled: { ...d.enabled } };
+  for (const s of spec.stages) {
+    const given = ((cfg || {}).stages || {})[s.id] || {};
+    out.stages[s.id] = {};
+    for (const f of s.fields) out.stages[s.id][f.key] = f.key in given ? given[f.key] : clone(d.stages[s.id][f.key]);
+  }
+  for (const k of Object.keys(out.enabled)) if (cfg && cfg.enabled && k in cfg.enabled) out.enabled[k] = !!cfg.enabled[k];
+  return out;
+}
+
+// A text field's change event fires on mousedown elsewhere (when it loses
+// focus). Re-rendering then would replace the button being pressed and
+// swallow the click, so re-renders asked for while the mouse is down wait
+// until after it.
+const pointer = { down: false, queue: [] };
+document.addEventListener("mousedown", () => (pointer.down = true), true);
+document.addEventListener("mouseup", () => setTimeout(() => {
+  pointer.down = false;
+  pointer.queue.splice(0).forEach((fn) => fn());
+}, 0), true);
+const afterPointer = (fn) => (pointer.down ? pointer.queue.push(fn) : fn());
+
+const fieldVisible = (f, vals) => !f.when || Object.entries(f.when).every(([k, v]) =>
+  Array.isArray(v) ? v.includes(vals[k]) : vals[k] === v);
+
+// ---------------------------------------------------------------------------
+// The analysis page
+// ---------------------------------------------------------------------------
+
+async function viewPioWorkspace({ runId, analysisId }, rid) {
   const view = $("#view");
   view.replaceChildren(h("div", { class: "muted" }, h("span", { class: "spinner" }), " Loading…"));
-  let spec, run = null, prior = null;
+  let specs, run = null, a = null;
   try {
-    spec = await getPioSpec();
+    if (analysisId) a = await api("GET", `/api/pio/${analysisId}?cached=1`);
+    specs = await getPioSpec();
     if (runId) run = await api("GET", `/api/runs/${runId}?cached=1`);
-    if (analysisId) prior = (await api("GET", `/api/pio/${analysisId}?cached=1`)).params;
   } catch (e) {
-    view.replaceChildren(h("div", { class: "callout bad" }, e.message));
+    view.replaceChildren(h("div", { class: "callout bad" }, e.message,
+      e.code === "not_connected" ? " Connect to the cluster to open analyses (the stages come from its proteomeio)." : ""));
     return;
   }
   if (!current(rid)) return;
-  if (!prior && S.pioDraft) { prior = S.pioDraft; S.pioDraft = null; }
-
-  // Form state (also what is saved as proteomeio_ui.json next to the outputs).
+  const spec = specs.spec;
+  const p = a ? a.params || {} : null;
   const today = new Date().toISOString().slice(0, 10);
   const st = {
-    name: prior ? prior.name : `${run ? run.name : "analysis"}-${today}`,
-    report: prior ? prior.report : run ? `${run.out_dir}/final/report.parquet` : "",
-    out_dir: prior ? prior.out_dir : "",
-    run_id: prior ? prior.run_id || "" : runId || "",
-    modules: { ...spec.defaults.modules, ...(prior ? prior.modules : {}) },
-    values: { ...spec.defaults.values, ...(prior ? prior.values : {}) },
-    samples: prior ? prior.samples || [] : [],
-    resources: { ...spec.resources, ...(prior ? prior.resources : {}) },
-    multiplexed: prior ? !!prior.multiplexed : false,
+    id: a ? a.id : null,
+    name: p ? p.name : `${run ? run.name : "analysis"}-${today}`,
+    out_dir: p ? p.out_dir : "",
+    run_id: p ? p.run_id || "" : runId || "",
+    resources: { ...specs.resources, ...(p ? p.resources : {}) },
+    config: normConfig(p ? p.config : null, spec),
+    saved: p && p.config ? JSON.stringify(normConfig(p.config, spec)) : null,
+    status: (a && a.status) || {},
+    channels: [], runsNote: "", orgdbs: null,
+    open: new Set(), cards: {}, sigs: {}, tables: {},
   };
+  if (!p && run) st.config.stages.load.report = `${run.out_dir}/final/report.parquet`;
+  const cfgStage = (sid) => st.config.stages[sid];
+  const savedCfg = () => (st.saved ? JSON.parse(st.saved) : null);
+  const statusOf = (sid) => (st.status.stages || []).find((x) => x.id === sid) || null;
+  const report = () => cfgStage("load").report || "";
+  const isMx = () => (st.status.multiplexed ?? null) !== null ? !!st.status.multiplexed : st.channels.length >= 2;
+  const active = () => !!st.status.active;
+  const stageDir = (sid) => `${st.out_dir}/stages/${sid}`;
+  const dirty = (sid) => {
+    const sv = savedCfg();
+    if (!sv) return true;
+    const s = spec.stages.find((x) => x.id === sid);
+    return JSON.stringify(st.config.stages[sid]) !== JSON.stringify(sv.stages[sid])
+      || (s.optional && st.config.enabled[sid] !== sv.enabled[sid]);
+  };
+  const anyDirty = () => !st.saved || st.saved !== JSON.stringify(st.config);
   const autoOut = () => {
-    const base = st.report.replace(/\/[^/]*$/, "").replace(/\/final$/, "");
+    const base = report().replace(/\/[^/]*$/, "").replace(/\/final$/, "");
     return base ? `${base}/proteomeio/${st.name.replace(/[^A-Za-z0-9._-]+/g, "_")}` : "";
   };
   let outIsAuto = !st.out_dir;
   if (outIsAuto) st.out_dir = autoOut();
 
-  const envBox = h("div");
-  const nameIn = h("input", { type: "text", value: st.name });
-  const reportIn = h("input", { type: "text", class: "mono", value: st.report, placeholder: "/path/to/report.parquet" });
-  const outIn = h("input", { type: "text", class: "mono", value: st.out_dir });
-  nameIn.addEventListener("input", () => { st.name = nameIn.value.trim(); if (outIsAuto) outIn.value = st.out_dir = autoOut(); });
-  reportIn.addEventListener("input", () => { st.report = reportIn.value.trim(); if (outIsAuto) outIn.value = st.out_dir = autoOut(); });
-  outIn.addEventListener("input", () => { st.out_dir = outIn.value.trim(); outIsAuto = false; });
+  const head = h("div"), envBox = h("div"), setupBox = h("div"), stagesBox = h("div"), resBox = h("div");
+  const log = st.id ? logViewer((q) => `/api/pio/${st.id}/log?${q}`, rid) : null;
+  const dl = st.id ? downloadsPanel({ analysis_id: st.id }, rid) : null;
+  put(view, head, envBox, setupBox, h("h3", { style: "margin:20px 0 10px" }, "Stages"),
+    stagesBox, resBox, log ? log.el : null, dl ? dl.el : null);
 
-  // Report from one of the runs: its final report, and the run name in the
-  // analysis name unless that was typed.
-  let nameIsAuto = !prior;
-  nameIn.addEventListener("input", () => (nameIsAuto = false));
-  const runSel = h("select", { onchange: () => {
-    const r = (S.runsCache || []).find((x) => x.id === runSel.value);
-    st.run_id = r ? r.id : "";
-    if (!r) return;
-    if (nameIsAuto) { nameIn.value = st.name = `${r.name}-${today}`; }
-    reportIn.value = `${r.out_dir}/final/report.parquet`;
-    reportIn.dispatchEvent(new Event("input"));
-    loadRuns();
-  } }, h("option", { value: "" }, "(other report)"));
-  (async () => {
-    try { S.runsCache = await api("GET", "/api/runs"); } catch (e) { return; }
-    if (!current(rid)) return;
-    runSel.append(...S.runsCache.map((r) => {
-      const done = ((r.summary || {}).final_files || []).includes("report.parquet");
-      return h("option", { value: r.id }, `${r.name}${done ? "" : " (no final report yet)"}`);
-    }));
-    runSel.value = st.run_id && S.runsCache.some((r) => r.id === st.run_id) ? st.run_id : "";
-  })();
+  // -- header ----------------------------------------------------------------------
+  function drawHead() {
+    const s = st.status;
+    const sl = s.slurm || {};
+    const runInfo = s.run && s.run.state === "running" && s.active
+      ? Object.entries(s.run.stages || {}).filter(([, v]) => v.state === "running").map(([k]) => k)[0] : null;
+    put(head, h("div", { class: "page-head" },
+      h("div", { class: "grow" },
+        h("div", { class: "row" }, h("h1", {}, st.id ? st.name : "New analysis"), st.id ? badge(s.state) : null,
+          runInfo ? h("span", { class: "small muted" }, `running ${runInfo}`) : null),
+        h("div", { class: "sub muted small" }, st.id
+          ? [s.job_id ? `Slurm job ${s.job_id}` : "No job yet",
+            sl.state ? ` · ${sl.state.toLowerCase()} ${sl.elapsed || ""}${sl.nodes ? ` on ${sl.nodes}` : ""}` : "",
+            s.updated_at ? ` · updated ${fmtAgo(s.updated_at)}` : ""].join("")
+          : "Set the report and output folder, assign samples, then run the stages.")),
+      h("div", { class: "row" },
+        h("button", { onclick: save, disabled: !anyDirty() || null, title: "Write the settings to the analysis folder without running anything" }, "Save"),
+        h("button", { class: "primary", disabled: active() || null, onclick: (e) => submit({}, e.target),
+          title: "Run every stage that is not current" }, "Run all stale stages"),
+        s.active ? h("button", { class: "danger", onclick: cancel }, "Cancel job") : null,
+        st.id ? h("button", { onclick: () => dl.start(st.out_dir) }, "Download all") : null,
+        st.id ? h("button", { class: "link small", onclick: forget }, "Forget") : null)),
+    s.note ? h("div", { class: "callout bad" }, s.note) : null,
+    s.state === "failed" ? h("div", { class: "callout bad" }, `The last job failed (exit ${s.exit_code}). The failed stage shows the error; the log is below.`) : null,
+    s.stage_error && st.id ? h("div", { class: "callout warn small" }, `Stage status: ${s.stage_error}`) : null);
+  }
 
-  const samplesBox = h("div");
-  const modulesBox = h("div");
-
-  view.replaceChildren(
-    h("div", { class: "page-head" },
-      h("div", {}, h("h1", {}, analysisId ? "Edit analysis" : "New analysis"),
-        h("div", { class: "sub muted" }, "Runs proteomeio's standard pipeline as a Slurm job, with the modules you switch on."))),
-    envBox,
-    h("div", { class: "panel" }, h("h2", {}, "Report and output"),
-      h("div", { class: "fields" },
-        h("div", { class: "field" }, h("label", { class: "name" }, "Name"), nameIn),
-        h("div", { class: "field" }, h("label", { class: "name" }, "From run"), runSel,
-          h("div", { class: "help" }, "Fills in the run's final report.")),
-        h("div", { class: "field wide" }, h("label", { class: "name" }, "DIA-NN report"),
-          h("div", { class: "inline" }, reportIn, h("button", { onclick: async () => {
-            const p = await pickPath({ title: "Choose report.parquet", mode: "file", start: st.report.replace(/\/[^/]*$/, "") || "~" });
-            if (p) { reportIn.value = p; runSel.value = st.run_id = ""; reportIn.dispatchEvent(new Event("input")); loadRuns(); }
-          } }, "Browse…"))),
-        h("div", { class: "field wide" }, h("label", { class: "name" }, "Output folder"),
-          h("div", { class: "inline" }, outIn, h("button", { onclick: async () => {
-            const p = await pickPath({ title: "Choose the output folder", mode: "dir", start: st.out_dir.replace(/\/[^/]*$/, "") || "~" });
-            if (p) { outIn.value = p; outIn.dispatchEvent(new Event("input")); }
-          } }, "Browse…")),
-          h("div", { class: "help" }, "Plots, tables, the job log and the analysis settings are written here.")))),
-    samplesBox, modulesBox);
-
-  // -- environment check ---------------------------------------------------------
+  // -- environment check ---------------------------------------------------------------
   (async () => {
     envBox.replaceChildren(h("div", { class: "muted small", style: "margin-bottom:12px" }, h("span", { class: "spinner" }), " Checking the cluster environment…"));
     try {
@@ -1104,260 +1204,521 @@ async function viewPioEditor({ runId, analysisId }, rid) {
         ? h("div", { class: "callout bad" }, h("b", {}, "The cluster environment can't run proteomeio yet:"),
           h("ul", {}, env.problems.map((x) => h("li", {}, x))),
           h("div", { class: "small", style: "margin-top:6px" }, "Env: ", h("code", {}, env.env_path || "not found"),
-            ". You can set everything up now and submit once it's fixed."))
+            ". You can set everything up now and run once it's fixed."))
         : h("div", { class: "callout ok small" }, "Environment ready: ", h("code", {}, env.env_path), ", proteomeio at ", h("code", {}, env.proteomeio_dir), "."));
+      redrawCard("go");
     } catch (e) {
       envBox.replaceChildren(h("div", { class: "callout bad" }, e.message));
     }
   })();
 
-  // -- samples ---------------------------------------------------------------------
-  // proteomeio drops runs whose names contain an exclusion keyword before it
-  // reads the metadata, whatever the samples table says.
-  const excludedBy = (run) => (st.values.contam_keywords || "Buffer Chromacare HeLa")
-    .replace(/,/g, " ").split(/\s+/).filter(Boolean).find((k) => run.includes(k));
-  const conditions = () => [...new Set(st.samples.filter((x) => x.include && x.condition).map((x) => x.condition))].sort();
-  async function loadRuns() {
-    if (!st.report.startsWith("/")) { toast("Choose the report first", "bad"); return; }
-    samplesBox.replaceChildren(h("div", { class: "panel muted" }, h("span", { class: "spinner" }), " Reading run names from the report…"));
-    const res = await attempt(() => api("POST", "/api/pio/runs", { report: st.report, run_id: st.run_id }), "Runs");
-    if (!current(rid)) return;
-    if (res) {
-      const old = Object.fromEntries(st.samples.map((x) => [x.run, x]));
-      st.samples = res.runs.map((r) => old[r] || { run: r, include: !excludedBy(r), batch: "all", condition: "", time: "" });
-      st.multiplexed = res.channels.length >= 2;
-      st.channels = res.channels;
-      st.runsNote = res.note || "";
-    }
-    drawSamples();
-    drawModules();
+  // -- report and output ------------------------------------------------------------------
+  function drawSetup() {
+    const nameIn = h("input", { type: "text", value: st.name, disabled: st.id ? true : null });
+    const reportIn = h("input", { type: "text", class: "mono", value: report(), placeholder: "/path/to/report.parquet" });
+    const outIn = h("input", { type: "text", class: "mono", value: st.out_dir, disabled: st.id ? true : null });
+    const setReport = (v) => {
+      cfgStage("load").report = v;
+      if (outIsAuto && !st.id) outIn.value = st.out_dir = autoOut();
+      changed("load");
+    };
+    nameIn.addEventListener("input", () => { st.name = nameIn.value.trim(); if (outIsAuto) outIn.value = st.out_dir = autoOut(); });
+    reportIn.addEventListener("input", () => setReport(reportIn.value.trim()));
+    // A new analysis gets a samples table from the report; an existing one
+    // merges the report's runs into its table, if it has one.
+    reportIn.addEventListener("change", () => loadRuns(!st.id || !!cfgStage("qc").samples));
+    outIn.addEventListener("input", () => { st.out_dir = outIn.value.trim(); outIsAuto = false; });
+    const runSel = h("select", { onchange: () => {
+      const r = (S.runsCache || []).find((x) => x.id === runSel.value);
+      st.run_id = r ? r.id : "";
+      if (!r) return;
+      if (!st.id && !p) { nameIn.value = st.name = `${r.name}-${today}`; }
+      reportIn.value = `${r.out_dir}/final/report.parquet`;
+      setReport(reportIn.value);
+      loadRuns();
+    } }, h("option", { value: "" }, "(other report)"));
+    (async () => {
+      try { S.runsCache = await api("GET", "/api/runs"); } catch (e) { return; }
+      if (!current(rid)) return;
+      runSel.append(...S.runsCache.map((r) => {
+        const done = ((r.summary || {}).final_files || []).includes("report.parquet");
+        return h("option", { value: r.id }, `${r.name}${done ? "" : " (no final report yet)"}`);
+      }));
+      runSel.value = st.run_id && S.runsCache.some((r) => r.id === st.run_id) ? st.run_id : "";
+    })();
+    put(setupBox, h("div", { class: "panel" }, h("h2", {}, "Report and output"),
+      h("div", { class: "fields" },
+        h("div", { class: "field" }, h("label", { class: "name" }, "Name"), nameIn),
+        h("div", { class: "field" }, h("label", { class: "name" }, "From run"), runSel,
+          h("div", { class: "help" }, "Fills in the run's final report.")),
+        h("div", { class: "field wide" }, h("label", { class: "name" }, "DIA-NN report"),
+          h("div", { class: "inline" }, reportIn, h("button", { onclick: async () => {
+            const path = await pickPath({ title: "Choose report.parquet", mode: "file", start: report().replace(/\/[^/]*$/, "") || "~" });
+            if (path) { reportIn.value = path; runSel.value = st.run_id = ""; setReport(path); loadRuns(); }
+          } }, "Browse…")),
+          h("div", { class: "help" }, "A parameter of the Load stage: changing it makes every stage stale.")),
+        h("div", { class: "field wide" }, h("label", { class: "name" }, "Output folder"),
+          st.id ? outIn : h("div", { class: "inline" }, outIn, h("button", { onclick: async () => {
+            const path = await pickPath({ title: "Choose the output folder", mode: "dir", start: st.out_dir.replace(/\/[^/]*$/, "") || "~" });
+            if (path) { outIn.value = path; st.out_dir = path; outIsAuto = false; }
+          } }, "Browse…")),
+          h("div", { class: "help" }, st.id ? "Fixed once saved: the stage outputs live here. Open another folder for a separate analysis."
+            : "Settings, stage outputs and job logs are written here.")))));
   }
 
-  function drawSamples() {
-    if (!st.samples.length) {
-      samplesBox.replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Samples"),
-        h("p", { class: "muted" }, "Load the run names from the report to assign conditions and batches."),
-        h("button", { onclick: loadRuns }, "Load runs")));
-      return;
+  // -- samples (qc stage) -----------------------------------------------------------------
+  const excludedBy = (r) => (cfgStage("load").contam_keywords || []).find((k) => r.includes(k));
+  const conditions = () => [...new Set((cfgStage("qc").samples || []).filter((x) => x.include && x.condition && x.condition !== "unknown").map((x) => x.condition))].sort();
+
+  // Run names and channels from the report. fill: (re)build the samples
+  // table from them, keeping what is set for runs already in it.
+  async function loadRuns(fill) {
+    if (!report().startsWith("/")) return;
+    const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
+    if (!res || !current(rid)) return;
+    st.channels = res.channels;
+    st.runsNote = res.note || "";
+    if (fill) {
+      const qc = cfgStage("qc");
+      const old = Object.fromEntries((qc.samples || []).map((x) => [x.run, x]));
+      qc.samples = res.runs.map((r) => old[r] || { run: r, include: true, batch: "all", condition: "unknown", time: null });
+      changed("qc");
     }
-    const withTime = st.multiplexed && st.modules.turnover;
+    drawStages();
+  }
+
+  // Rows of a finished stage's table ([] until fetched; the qc card is
+  // redrawn when they arrive). Fetched once per stage finish.
+  function stageRows(sid, file) {
+    const ss = statusOf(sid);
+    if (!st.id || !ss || !ss.record) return [];
+    const key = `${sid}/${file}@${ss.record.finished}`;
+    if (!(key in st.tables)) {
+      st.tables[key] = [];
+      fetchTable(`${stageDir(sid)}/${file}`, ss.record.finished)
+        .then((rows) => { st.tables[key] = rows; if (current(rid)) redrawCard("qc"); })
+        .catch(() => {});
+    }
+    return st.tables[key];
+  }
+
+  function samplesEditor() {
+    const qc = cfgStage("qc");
+    const box = h("div", { style: "margin-top:12px" });
+    if (!qc.samples) {
+      box.append(h("div", { class: "callout info small" }, "No samples table: every run goes forward with one batch and no conditions (no differential abundance). ",
+        h("button", { class: "small", onclick: () => loadRuns(true), disabled: !report().startsWith("/") || null }, "Load runs from the report")));
+      return box;
+    }
+    const withTime = isMx() && st.config.enabled.turnover;
+    const ids = Object.fromEntries(stageRows("load", "runs.csv").map((r) => [String(r.Run), r]));
+    const decisions = Object.fromEntries(stageRows("qc", "runs.csv").map((r) => [String(r.Run), r]));
+    const qcStale = (statusOf("qc") || {}).state !== "current" || dirty("qc");
     const sub = h("input", { type: "text", placeholder: "run-name substring", style: "width:200px" });
     const label = h("input", { type: "text", placeholder: "label", style: "width:160px" });
     const apply = (field) => {
-      const k = sub.value.trim();
-      if (!k) return;
+      const k = sub.value.trim(), v = label.value.trim();
+      if (!k || !v) { toast("Give a run-name substring and a label", "bad"); return; }
       let n = 0;
-      for (const x of st.samples) if (x.run.includes(k)) { x[field] = label.value.trim(); n++; }
+      for (const x of qc.samples) if (x.run.includes(k)) { x[field] = v; n++; }
       toast(`${field} set on ${n} run(s)`);
-      drawSamples(); drawModules();
+      drawRows();
+      drawCounts();
+      changed("qc");
     };
-    const counts = {};
-    for (const x of st.samples) if (x.include) counts[x.condition || "(none)"] = (counts[x.condition || "(none)"] || 0) + 1;
-    const nExcl = st.samples.filter((x) => !x.include).length;
-    const cell = (x, field, w) => h("input", {
-      type: "text", value: x[field] || "", style: `width:${w}`,
-      oninput: (e) => { x[field] = e.target.value; if (field === "condition") drawCounts(); },
-      onchange: () => { if (field === "condition") drawModules(); },
-    });
     const countsEl = h("div", { class: "muted small" });
     const drawCounts = () => {
       const c = {};
-      for (const x of st.samples) if (x.include) c[x.condition || "(none)"] = (c[x.condition || "(none)"] || 0) + 1;
+      for (const x of qc.samples) if (x.include) c[x.condition || "unknown"] = (c[x.condition || "unknown"] || 0) + 1;
       const parts = Object.entries(c).map(([k, v]) => `${k}: ${v}`);
-      const nOut = st.samples.filter((x) => !x.include).length;
+      const nOut = qc.samples.filter((x) => !x.include).length;
       if (nOut) parts.push(`left out: ${nOut}`);
+      const nKept = Object.values(decisions).filter((d) => d.kept).length;
+      if (Object.keys(decisions).length) parts.push(`last run QC kept ${nKept} / ${Object.keys(decisions).length}${qcStale ? " (stale)" : ""}`);
       countsEl.textContent = parts.join(" · ");
     };
     drawCounts();
-    samplesBox.replaceChildren(h("div", { class: "panel" },
-      h("div", { class: "row between", style: "margin-bottom:8px" },
-        h("h2", { style: "margin:0" }, `Samples (${st.samples.length} runs${st.multiplexed ? `, channels ${st.channels.join(" ")}` : ""})`),
-        h("button", { class: "small", onclick: loadRuns }, "Reload runs")),
+    const cell = (x, field, w) => h("input", {
+      type: "text", value: x[field] ?? "", style: `width:${w}`,
+      oninput: (e) => { x[field] = field === "time" ? (e.target.value.trim() === "" ? null : e.target.value.trim()) : e.target.value; drawCounts(); changed("qc"); },
+    });
+    const override = (run) => qc.force_keep.includes(run) ? "keep" : qc.force_drop.includes(run) ? "drop" : "";
+    const setOverride = (run, v) => {
+      qc.force_keep = qc.force_keep.filter((r) => r !== run);
+      qc.force_drop = qc.force_drop.filter((r) => r !== run);
+      if (v === "keep") qc.force_keep.push(run);
+      if (v === "drop") qc.force_drop.push(run);
+      changed("qc");
+    };
+    const th = (t, title) => h("td", { class: "muted small", title: title || null }, t);
+    const rowsBox = h("div", { style: "max-height:460px;overflow:auto;margin-top:8px" });
+    const drawRows = () => put(rowsBox,
+        h("table", { class: "files" },
+          h("tr", {}, th("Use"), th("Run"), th("Condition"), th("Batch"), withTime ? th("Pulse time") : null,
+            th("Peptides", "Identified peptides (Load stage)"), th("Proteins", "Identified protein groups (Load stage)"),
+            th("Run QC", "Outcome of the last run QC"), th("Override", "Always keep or drop this run, whatever the filters say")),
+          qc.samples.map((x) => {
+            const id = ids[x.run] || {}, d = decisions[x.run];
+            const ex = excludedBy(x.run);
+            return h("tr", {},
+              h("td", {}, h("input", { type: "checkbox", checked: x.include, onchange: (e) => { x.include = e.target.checked; drawCounts(); changed("qc"); } })),
+              h("td", { class: "fname" }, x.run,
+                ex ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" }, `Excluded by name ("${ex}", Load and clean)`) : null,
+                id.duplicate_of ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" }, `Same content as ${id.duplicate_of}`) : null),
+              h("td", {}, cell(x, "condition", "140px")),
+              h("td", {}, cell(x, "batch", "100px")),
+              withTime ? h("td", {}, cell(x, "time", "70px")) : null,
+              h("td", { class: "small" }, id.n_peptides ?? "—"),
+              h("td", { class: "small" }, id.n_protein_groups ?? "—"),
+              h("td", { class: "small", style: d ? `color:var(${d.kept ? "--ok" : "--bad"})${qcStale ? ";opacity:.6" : ""}` : "" },
+                d ? (d.kept ? (d.reason || "kept") : d.reason || "dropped") : "—"),
+              h("td", {}, (() => {
+                const sel = h("select", { class: "small", onchange: (e) => setOverride(x.run, e.target.value) },
+                  h("option", { value: "" }, "auto"), h("option", { value: "keep" }, "keep"), h("option", { value: "drop" }, "drop"));
+                sel.value = override(x.run);
+                return sel;
+              })()));
+          })));
+    drawRows();
+    st.drawSampleRows = () => { if (rowsBox.isConnected) drawRows(); };
+    put(box,
       st.runsNote ? h("div", { class: "callout warn small" }, st.runsNote) : null,
       h("div", { class: "row small", style: "margin-bottom:10px" },
         "Runs containing", sub, "→", label,
         h("button", { class: "small", onclick: () => apply("condition") }, "Set condition"),
-        h("button", { class: "small", onclick: () => apply("batch") }, "Set batch")),
+        h("button", { class: "small", onclick: () => apply("batch") }, "Set batch"),
+        h("button", { class: "small", onclick: () => loadRuns(true), title: "Add runs from the report that are not in the table" }, "Reload runs"),
+        h("button", { class: "small link", onclick: () => { if (confirm("Drop the samples table? Every run then goes forward with one batch and no conditions.")) { qc.samples = null; changed("qc", true); } } }, "Clear table")),
       countsEl,
-      h("div", { style: "max-height:420px;overflow:auto;margin-top:8px" },
-        h("table", { class: "files" },
-          h("tr", {}, h("td", { class: "muted small" }, "Use"), h("td", { class: "muted small" }, "Run"),
-            h("td", { class: "muted small" }, "Condition"), h("td", { class: "muted small" }, "Batch"),
-            withTime ? h("td", { class: "muted small" }, "Pulse time") : null),
-          st.samples.map((x) => h("tr", {},
-            h("td", {}, h("input", { type: "checkbox", checked: x.include, onchange: (e) => { x.include = e.target.checked; drawCounts(); drawModules(); } })),
-            h("td", { class: "fname" }, x.run, excludedBy(x.run)
-              ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" },
-                `Dropped by proteomeio: name contains "${excludedBy(x.run)}" (see Load and clean)`) : null),
-            h("td", {}, cell(x, "condition", "150px")),
-            h("td", {}, cell(x, "batch", "120px")),
-            withTime ? h("td", {}, cell(x, "time", "80px")) : null)))),
+      rowsBox,
       h("div", { class: "help muted small", style: "margin-top:8px" },
-        "Unticked runs are left out. Runs with one batch label in common get no batch term; DE needs at least two conditions.")));
+        "Unticked runs are left out. A batch label shared by every run adds no batch term; differential abundance needs two conditions. ",
+        "Peptide and protein counts come from the Load stage; Run QC shows the last decision for each run."));
+    return box;
   }
 
-  // -- modules -----------------------------------------------------------------------
-  function fieldInput(f) {
-    const v = st.values[f.key];
-    const set = (x) => { st.values[f.key] = x; drawModules(); };
+  // -- parameter fields ---------------------------------------------------------------------
+  function fieldInput(sid, f) {
+    const vals = cfgStage(sid);
+    const v = vals[f.key];
+    const set = (x, redraw) => { vals[f.key] = x; changed(sid, redraw); };
     if (f.type === "bool") return h("label", { class: "check" },
-      h("input", { type: "checkbox", checked: !!v, onchange: (e) => set(e.target.checked) }), h("span", { class: "small" }, f.label));
+      h("input", { type: "checkbox", checked: !!v, onchange: (e) => set(e.target.checked, true) }), h("span", { class: "small" }, f.label));
     if (f.type === "enum" || f.type === "condition") {
-      const choices = f.type === "condition" ? ["", ...conditions()] : f.choices;
-      const sel = h("select", { onchange: (e) => set(e.target.value) },
-        choices.map((c) => h("option", { value: c }, (f.labels && f.labels[c]) || c || "(choose)")));
-      sel.value = v;
+      const choices = () => {
+        if (f.type !== "condition") return f.choices;
+        const c = ["", ...conditions()];
+        return vals[f.key] && !c.includes(vals[f.key]) ? [...c, vals[f.key]] : c;
+      };
+      const fill = (sel) => {
+        sel.replaceChildren(...choices().map((c) => h("option", { value: c }, (f.labels && f.labels[c]) || c || "(choose)")));
+        sel.value = vals[f.key] ?? "";
+      };
+      // Conditions come from the samples table, which may have changed.
+      const sel = h("select", { onchange: (e) => set(e.target.value, true),
+        onmousedown: f.type === "condition" ? (e) => fill(e.target) : null,
+        onfocus: f.type === "condition" ? (e) => fill(e.target) : null });
+      fill(sel);
       return sel;
     }
     if (f.type === "multi") {
-      const on = new Set(String(v || "").split(/\s+/).filter(Boolean));
+      const on = new Set(v || []);
       return h("div", { class: "row" }, f.choices.map((c) => h("label", { class: "check small" },
         h("input", { type: "checkbox", checked: on.has(c), onchange: (e) => {
           e.target.checked ? on.add(c) : on.delete(c);
-          st.values[f.key] = f.choices.filter((x) => on.has(x)).join(" ");
-        } }), c)));
+          set(f.choices.filter((x) => on.has(x)));
+        } }), (f.labels && f.labels[c]) || c)));
     }
-    const input = h("input", { type: "text", class: f.type === "path" || f.type === "list" ? "mono" : "", value: v ?? "",
-      placeholder: f.placeholder || "", oninput: (e) => (st.values[f.key] = e.target.value),
-      onchange: f.key === "contam_keywords" ? () => drawSamples() : null });
+    const shown = f.type === "list" ? (v || []).join(" ") : v ?? "";
+    const parse = (text) => {
+      if (f.type === "list") return text.replace(/,/g, " ").split(/\s+/).filter(Boolean);
+      if (f.type === "int" || f.type === "float") {
+        const t = text.trim();
+        if (t === "") return f.optional ? null : t;
+        return isFinite(+t) ? +t : t;  // left as text: the cluster reports it
+      }
+      return text;
+    };
+    const input = h("input", { type: "text", class: f.type === "path" || f.type === "list" ? "mono" : "", value: shown,
+      placeholder: f.placeholder || (f.optional ? "(automatic)" : ""),
+      oninput: (e) => set(parse(e.target.value)),
+      onchange: f.key === "contam_keywords" ? () => st.drawSampleRows && afterPointer(st.drawSampleRows) : null });
     if (f.type !== "path") return input;
     return h("div", { class: "inline" }, input, h("button", { onclick: async () => {
-      const p = await pickPath({ title: f.label, mode: "file", start: (input.value || "~").replace(/\/[^/]*$/, "") || "~" });
-      if (p) { input.value = p; st.values[f.key] = p; }
+      const path = await pickPath({ title: f.label, mode: "file", start: (input.value || "~").replace(/\/[^/]*$/, "") || "~" });
+      if (path) { input.value = path; set(path); }
     } }, "Browse…"));
   }
 
-  function drawModules() {
-    const visible = (f) => !f.when || Object.entries(f.when).every(([k, val]) => st.values[k] === val);
-    const cards = spec.modules.filter((m) => !m.multiplex || st.multiplexed).map((m) => {
-      const enabled = m.always || st.modules[m.id];
-      const sw = m.toggle ? h("label", { class: "check small" },
-        h("input", { type: "checkbox", checked: !!st.modules[m.id], onchange: (e) => {
-          st.modules[m.id] = e.target.checked; drawModules(); if (m.id === "turnover") drawSamples();
-        } }), st.modules[m.id] ? "On" : "Off")
-        : h("span", { class: "badge" }, "Always runs");
-      const fields = enabled ? m.fields.filter(visible) : [];
-      return h("div", { class: "panel section", style: enabled ? "" : "opacity:.7" },
-        h("div", { class: "row between" }, h("h2", { style: "margin:0" }, m.title), sw),
-        m.desc ? h("div", { class: "muted small", style: "margin-top:4px" }, m.desc) : null,
-        fields.length ? h("div", { class: "fields", style: "margin-top:12px" }, fields.map((f) =>
-          h("div", { class: `field${f.type === "path" ? " wide" : ""}` },
-            f.type === "bool" ? null : h("label", { class: "name", style: "font-family:inherit" }, f.label),
-            fieldInput(f),
-            f.help ? h("div", { class: "help" }, f.help) : null))) : null,
-        m.id === "go" && enabled && st.orgdbs && st.values.go_method === "clusterprofiler-universe" && !st.orgdbs.includes(st.values.go_organism)
-          ? h("div", { class: "callout warn small", style: "margin-top:10px" }, `The ${st.values.go_organism} annotation package (org.*.eg.db) is not installed in the env.`) : null);
+  function fieldsBlock(s) {
+    const vals = cfgStage(s.id);
+    const show = s.fields.filter((f) => !f.hidden && f.type !== "samples" && f.type !== "mapping"
+      && !(f.key === "report" && s.id === "load") && (!f.multiplex || isMx()) && fieldVisible(f, vals));
+    const field = (f) => h("div", { class: `field${f.type === "path" ? " wide" : ""}` },
+      f.type === "bool" ? null : h("label", { class: "name", style: "font-family:inherit" }, f.label),
+      fieldInput(s.id, f),
+      f.help ? h("div", { class: "help" }, f.help) : null);
+    const basic = show.filter((f) => !f.advanced), adv = show.filter((f) => f.advanced);
+    return [
+      basic.length ? h("div", { class: "fields", style: "margin-top:12px" }, basic.map(field)) : null,
+      adv.length ? h("details", { style: "margin-top:10px" }, h("summary", { class: "small muted", style: "cursor:pointer" }, `Advanced (${adv.length})`),
+        h("div", { class: "fields", style: "margin-top:10px" }, adv.map(field))) : null,
+    ];
+  }
+
+  // -- results ----------------------------------------------------------------------------
+  function summaryBlock(sid, sum) {
+    if (!sum || !Object.keys(sum).length) return null;
+    const fmt = (v) => {
+      if (v === null || v === undefined || v === "") return "—";
+      if (Array.isArray(v)) return v.length ? v.map((x) => (typeof x === "object" ? Object.entries(x).filter(([, y]) => y !== null && y !== "").map(([k, y]) => `${k} ${fmtCell(y)}`).join(", ") : x)).join("; ") : "none";
+      if (typeof v === "object") return Object.keys(v).length ? Object.entries(v).map(([k, y]) => `${k}: ${typeof y === "object" && y !== null ? fmt(y) : fmtCell(y)}`).join(" · ") : "none";
+      return fmtCell(v);
+    };
+    return h("dl", { class: "detail-grid", style: "margin-top:12px" },
+      Object.entries(sum).flatMap(([k, v]) => [h("dt", {}, k.replace(/_/g, " ")), h("dd", { class: "small" }, fmt(v))]));
+  }
+
+  function resultsBlock(s, ss) {
+    const rec = ss && ss.record;
+    if (!rec) return null;
+    const v = rec.finished;
+    const m = rec.manifest || { plots: [], tables: [] };
+    const branches = [...new Set([...m.plots, ...m.tables].map((x) => x.branch || ""))];
+    const many = branches.length > 1;
+    const stale = ss.state !== "current";
+    return h("div", { style: "margin-top:14px;border-top:1px solid var(--border);padding-top:10px" },
+      h("div", { class: "row between" }, h("b", {}, "Results"),
+        h("span", { class: "muted small" }, `${stale ? "From an earlier run with other settings · " : ""}finished ${fmtAgo(rec.finished)} in ${Math.round(rec.seconds)} s`)),
+      summaryBlock(s.id, rec.summary),
+      branches.map((b) => {
+        const plots = m.plots.filter((x) => (x.branch || "") === b), tables = m.tables.filter((x) => (x.branch || "") === b);
+        if (!plots.length && !tables.length) return null;
+        return h("div", { style: "margin-top:10px" },
+          many ? h("div", { class: "small", style: "font-weight:600;margin-bottom:6px" }, b ? `Branch: ${b}` : "All branches") : null,
+          plots.length ? h("div", { class: "gallery", style: stale ? "opacity:.7" : "" }, plots.map((x) => {
+            const url = fileUrl(`${stageDir(s.id)}/${x.file}`, v);
+            return h("figure", { title: x.caption || null }, h("a", { href: url, target: "_blank" }, h("img", { src: url, loading: "lazy", alt: x.title })),
+              h("figcaption", { class: "small" }, x.title));
+          })) : null,
+          tables.length ? h("table", { class: "files", style: "margin-top:8px" }, tables.map((x) => h("tr", {},
+            h("td", {}, x.title, x.caption ? h("div", { class: "muted small" }, x.caption) : null),
+            h("td", { class: "fname muted small" }, x.file),
+            h("td", { class: "size" }, x.rows != null ? `${x.rows} rows` : ""),
+            h("td", { class: "act" },
+              h("button", { class: "small", onclick: () => showTable(x.title, `${stageDir(s.id)}/${x.file}`, v, dl && dl.start) }, "View"), " ",
+              dl ? h("button", { class: "small", onclick: () => dl.start(`${stageDir(s.id)}/${x.file}`) }, "Download") : null)))) : null);
+      }));
+  }
+
+  // -- stage cards ----------------------------------------------------------------------------
+  const stagesShown = () => spec.stages.filter((s) => !s.multiplex || isMx());
+
+  function cardState(s) {
+    if (s.optional && !st.config.enabled[s.id]) return "off";
+    const ss = statusOf(s.id);
+    if (st.id && dirty(s.id)) return "edited";
+    if (!st.id) return "missing";
+    return ss ? ss.state : "missing";
+  }
+
+  function stateNote(s, state) {
+    const ss = statusOf(s.id) || {};
+    if (state === "edited") return "Save or run to apply";
+    if (state === "stale") {
+      const parts = [];
+      if ((ss.changed || []).length) parts.push(`settings changed: ${ss.changed.join(", ")}`);
+      if ((ss.upstream || []).length) parts.push(`upstream changed: ${ss.upstream.join(", ")}`);
+      return parts.join("; ") || "made from other inputs";
+    }
+    if (state === "running") return ss.attempt && ss.attempt.started ? `started ${fmtAgo(ss.attempt.started)}` : "";
+    if (state === "failed") return (ss.attempt && ss.attempt.error) || "";
+    if (state === "interrupted") return "The job ended while this stage ran";
+    if (state === "current" && ss.record) return `finished ${fmtAgo(ss.record.finished)}`;
+    return "";
+  }
+
+  function drawCard(s) {
+    const c = st.cards[s.id] || (st.cards[s.id] = { el: h("div", { class: "panel section" }) });
+    const state = cardState(s);
+    const open = st.open.has(s.id);
+    const ss = statusOf(s.id);
+    const canRun = !active() && state !== "off" && state !== "n/a";
+    const toggle = () => { open ? st.open.delete(s.id) : st.open.add(s.id); drawCard(s); };
+    const sw = s.optional ? h("label", { class: "check small", onclick: (e) => e.stopPropagation() },
+      h("input", { type: "checkbox", checked: !!st.config.enabled[s.id], onchange: (e) => {
+        st.config.enabled[s.id] = e.target.checked; changed(s.id, true); if (s.id === "turnover") redrawCard("qc");
+      } }), "On") : null;
+    const hd = h("div", { class: "row between", style: "cursor:pointer", onclick: toggle },
+      h("div", { class: "row grow" },
+        h("span", { class: "muted", style: "width:14px;display:inline-block" }, open ? "▾" : "▸"),
+        h("h2", { style: "margin:0" }, s.title), stageBadge(state),
+        h("span", { class: "small muted ellipsis grow", title: stateNote(s, state) }, stateNote(s, state))),
+      h("div", { class: "row", onclick: (e) => e.stopPropagation() }, sw,
+        h("button", { class: "small", disabled: !canRun || null, onclick: (e) => submit({ stages: [s.id] }, e.target),
+          title: "Run this stage (and any stale stage it reads). Stages after it become stale." }, "Run")));
+    const body = !open ? null : h("div", {},
+      s.desc ? h("div", { class: "muted small", style: "margin-top:6px" }, s.desc) : null,
+      fieldsBlock(s),
+      s.id === "qc" ? samplesEditor() : null,
+      s.id === "go" && st.orgdbs && cfgStage("go").go_method === "clusterprofiler-universe" && !st.orgdbs.includes(cfgStage("go").go_organism)
+        ? h("div", { class: "callout warn small", style: "margin-top:10px" }, `The ${cfgStage("go").go_organism} annotation package (org.*.eg.db) is not installed in the env.`) : null,
+      ss && ss.state === "failed" && ss.attempt ? h("div", { class: "callout bad small", style: "margin-top:12px" },
+        h("b", {}, "This stage failed: "), ss.attempt.error || "",
+        ss.attempt.traceback ? h("details", {}, h("summary", { style: "cursor:pointer" }, "Traceback"),
+          h("pre", { class: "log", style: "height:auto;max-height:260px" }, ss.attempt.traceback)) : null) : null,
+      resultsBlock(s, ss),
+      h("div", { class: "row", style: "margin-top:12px" },
+        h("button", { class: "small", disabled: !canRun || null, onclick: (e) => submit({ stages: [s.id] }, e.target) }, "Run this stage"),
+        h("button", { class: "small", disabled: !canRun || null, onclick: (e) => submit({ through: s.id }, e.target),
+          title: "Run every stale stage up to and including this one" }, "Run stale stages through here"),
+        h("span", { class: "muted small" }, s.deps.length ? `Reads: ${s.deps.join(", ")}` : "Reads the report")));
+    c.el.style.opacity = state === "off" || state === "n/a" ? ".75" : "";
+    put(c.el, hd, body);
+    st.sigs[s.id] = sigOf(s.id);
+  }
+
+  const sigOf = (sid) => {
+    const ss = statusOf(sid) || {};
+    return JSON.stringify([ss.state, ss.record && ss.record.finished, ss.attempt && ss.attempt.state, active()]);
+  };
+
+  // Redraw a card, but never under the user: not while the mouse is down,
+  // and not while a field in it has focus (then on focus-out).
+  function redrawCard(sid) {
+    afterPointer(() => {
+      const s = spec.stages.find((x) => x.id === sid);
+      const c = st.cards[sid];
+      if (!s || !c || !c.el.isConnected || !current(rid)) return;
+      if (c.el.contains(document.activeElement) && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+        if (!c.pending) {
+          c.pending = true;
+          c.el.addEventListener("focusout", () => setTimeout(() => {
+            c.pending = false;
+            if (!c.el.contains(document.activeElement)) redrawCard(sid);
+          }, 0), { once: true });
+        }
+        return;
+      }
+      drawCard(s);
     });
+  }
+
+  function drawStages() {
+    const shown = stagesShown();
+    for (const s of shown) drawCard(s);
+    put(stagesBox, shown.map((s) => st.cards[s.id].el),
+      isMx() ? null : h("div", { class: "muted small", style: "margin:-6px 0 16px" },
+        "Multiplexed (SILAC / plexDIA) settings and the turnover stage appear for reports with a Channel column."));
+  }
+
+  // A stage's draft changed: update the Save button and the stage's badge.
+  // redraw: rebuild the whole card (which fields show depends on the value).
+  function changed(sid, redraw) {
+    drawHead();
+    const s = spec.stages.find((x) => x.id === sid);
+    const c = st.cards[sid];
+    if (!c) return;
+    if (redraw) { redrawCard(sid); return; }
+    const badgeEl = c.el.firstChild && c.el.firstChild.querySelector(".badge");
+    if (badgeEl) badgeEl.replaceWith(stageBadge(cardState(s)));
+  }
+
+  // -- resources ----------------------------------------------------------------------------
+  function drawResources() {
     const r = st.resources;
     const res = (k, label, w) => h("div", { class: "field", style: `max-width:${w}` }, h("label", { class: "name", style: "font-family:inherit" }, label),
-      h("input", { type: "text", class: "mono", value: r[k], oninput: (e) => (r[k] = e.target.value.trim()) }));
-    modulesBox.replaceChildren(
-      h("h3", { style: "margin:20px 0 10px" }, "Pipeline modules"),
-      ...cards,
-      h("div", { class: "panel" }, h("h2", {}, "Slurm job"),
-        h("div", { class: "row", style: "gap:16px;align-items:flex-start" },
-          res("partition", "Partition", "180px"), res("cpus", "CPUs", "100px"), res("mem", "Memory", "120px"), res("time", "Time limit", "160px"))),
-      h("div", { class: "actionbar" },
-        h("span", { class: "muted small grow" }, st.multiplexed ? "Multiplexed report" : "Label-free report"),
-        h("button", { class: "primary", onclick: submit }, "Submit analysis")));
+      h("input", { type: "text", class: "mono", value: r[k] ?? "", oninput: (e) => (r[k] = e.target.value.trim()) }));
+    put(resBox, h("div", { class: "panel" }, h("h2", {}, "Slurm job"),
+      h("div", { class: "row", style: "gap:16px;align-items:flex-start" },
+        res("partition", "Partition", "180px"), res("cpus", "CPUs", "100px"), res("mem", "Memory", "120px"), res("time", "Time limit", "160px")),
+      h("div", { class: "help muted small", style: "margin-top:6px" }, "Used by every run of this analysis's stages.")));
   }
 
-  async function submit(e) {
-    if (!st.samples.length) { toast("Load the runs and assign conditions first", "bad"); return; }
-    if (conditions().length < 2 && !confirm("Fewer than two conditions are assigned, so there will be no differential abundance or GO. Submit anyway?")) return;
-    e.target.disabled = true;
-    const res = await attempt(() => api("POST", "/api/pio/submit", {
-      name: st.name, report: st.report, out_dir: st.out_dir, run_id: st.run_id,
-      modules: st.modules, values: st.values, samples: st.samples, resources: st.resources,
-      multiplexed: st.multiplexed,
-    }), "Submit");
-    e.target.disabled = false;
-    if (res) { toast(`Submitted job ${res.job_id}`, "ok"); location.hash = `#/analysis/${res.id}`; }
+  // -- actions -------------------------------------------------------------------------------
+  const body = (extra) => ({ name: st.name, out_dir: st.out_dir, run_id: st.run_id, resources: st.resources, config: st.config, ...extra });
+
+  function adopt(r) {
+    const first = !st.id;
+    st.status = r.status || {};
+    st.saved = JSON.stringify(normConfig(r.params.config, spec));
+    if (first) { location.hash = `#/analysis/${r.id}`; return; }
+    drawHead();
+    drawStages();
   }
 
-  drawSamples();
-  drawModules();
-  if (!st.samples.length && st.report) loadRuns();
-}
+  function preflight() {
+    if (!st.name) { toast("Give the analysis a name", "bad"); return false; }
+    if (!report().startsWith("/")) { toast("Choose the DIA-NN report", "bad"); return false; }
+    if (!st.out_dir.startsWith("/")) { toast("Choose the output folder", "bad"); return false; }
+    return true;
+  }
 
-async function viewAnalysis(id, rid) {
-  const view = $("#view");
-  let a = await attempt(() => api("GET", `/api/pio/${id}?cached=1`));
-  if (!a || !current(rid)) return;
-  const head = h("div"), statusPanel = h("div", { class: "panel" }), plotsPanel = h("div"), tablesPanel = h("div");
-  const log = logViewer((q) => `/api/pio/${id}/log?${q}`, rid);
-  const dl = downloadsPanel({ analysis_id: id }, rid);
-  view.replaceChildren(head, statusPanel, plotsPanel, tablesPanel, log.el, dl.el);
-  let shownFiles = "";
+  async function save(e) {
+    if (!preflight()) return;
+    const btn = e && e.target;
+    if (btn) btn.disabled = true;
+    const r = await attempt(() => api("POST", "/api/pio/save", body()), "Save");
+    if (btn) btn.disabled = false;
+    if (r && current(rid)) { toast("Saved", "ok"); adopt(r); }
+  }
 
-  const draw = () => {
-    const s = a.status || {};
-    head.replaceChildren(h("div", { class: "page-head" },
-      h("div", { class: "grow" },
-        h("div", { class: "row" }, h("h1", {}, a.name), badge(s.state)),
-        h("div", { class: "sub muted small mono" }, "Report: ", a.report),
-        h("div", { class: "muted small mono" }, "Output: ", a.out_dir)),
-      h("div", { class: "row" },
-        h("button", { onclick: () => (location.hash = `#/analysis/${id}/edit`) }, s.active ? "View settings" : "Edit and resubmit"),
-        s.active ? h("button", { class: "danger", onclick: cancel }, "Cancel job") : null,
-        h("button", { onclick: () => dl.start(a.out_dir) }, "Download all"),
-        h("button", { class: "link small", onclick: forget }, "Forget"))));
-    const sl = s.slurm || {};
-    put(statusPanel,
-      s.note ? h("div", { class: "callout bad" }, s.note) : null,
-      s.state === "failed" ? h("div", { class: "callout bad" }, `The job failed (exit ${s.exit_code}). See the log below.`) : null,
-      s.state === "done" ? h("div", { class: "callout ok" }, "Finished.") : null,
-      h("div", { class: "stack" }, ((s.progress || []).length ? s.progress : ["No progress reported yet."]).map((l) =>
-        h("div", { class: /error/i.test(l) ? "small" : "small", style: /error/i.test(l) ? "color:var(--bad)" : "" }, l))),
-      h("dl", { class: "detail-grid", style: "margin-top:12px" },
-        ...[["Slurm job", s.job_id], ["Slurm state", sl.state ? sl.state.toLowerCase() : (s.sacct_state || "").toLowerCase()],
-          ["Elapsed / limit", sl.elapsed ? `${sl.elapsed} / ${sl.limit}` : ""], ["Node", sl.nodes],
-          ["Last update", s.updated_at ? fmtAgo(s.updated_at) : ""]]
-          .filter(([, v]) => v).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
+  async function submit(runSpec, btn) {
+    if (!preflight()) return;
+    const qc = cfgStage("qc");
+    const needsDe = !runSpec.stages || runSpec.stages.some((x) => !["load", "qc", "features", "quant"].includes(x));
+    if (needsDe && conditions().length < 2 && !isMx()
+      && !confirm("Fewer than two conditions are assigned, so there will be no differential abundance or GO. Run anyway?")) return;
+    if (qc.samples && !qc.samples.some((x) => x.include) && !qc.force_keep.length) { toast("No runs are ticked in the samples table", "bad"); return; }
+    if (btn) btn.disabled = true;
+    const r = await attempt(() => api("POST", "/api/pio/submit", body({ run: runSpec })), "Run");
+    if (btn) btn.disabled = false;
+    if (r && current(rid)) {
+      toast(`Submitted job ${r.job_id}`, "ok");
+      adopt(r);
+      if (log) log.reset();
+    }
+  }
 
-    const files = JSON.stringify([s.plots, s.tables]);
-    if (files === shownFiles) return;  // don't reload images on every poll
-    shownFiles = files;
-    const plots = s.plots || [];
-    put(plotsPanel, plots.length ? h("div", { class: "panel" }, h("h2", {}, `Plots (${plots.length})`),
-      h("div", { class: "gallery" }, plots.map((p) => {
-        const url = fileUrl(`${a.out_dir}/${p}`);
-        return h("figure", {}, h("a", { href: url, target: "_blank" }, h("img", { src: url, loading: "lazy", alt: p })),
-          h("figcaption", { class: "fname" }, p.replace(/^plots\//, "")));
-      }))) : null);
-    const tables = s.tables || [];
-    put(tablesPanel, tables.length ? h("div", { class: "panel" }, h("h2", {}, `Tables (${tables.length})`),
-      h("div", { style: "max-height:360px;overflow:auto" }, h("table", { class: "files" }, tables.map((t) => h("tr", {},
-        h("td", { class: "fname" }, t),
-        h("td", { class: "act" },
-          /\.(csv|tsv)$/.test(t) ? h("a", { class: "btn small", href: fileUrl(`${a.out_dir}/${t}`), target: "_blank" }, "Open") : null, " ",
-          h("button", { class: "small", onclick: () => dl.start(`${a.out_dir}/${t}`) }, "Download"))))))) : null);
-  };
-
-  const refresh = async () => {
-    if (S.conn.status !== "connected") return;
-    const r = await attempt(() => api("GET", `/api/pio/${id}`));
-    if (r && current(rid)) { a = r; draw(); }
-  };
   async function cancel() {
-    if (!confirm(`Cancel Slurm job ${a.status.job_id}?`)) return;
-    const r = await attempt(() => api("POST", `/api/pio/${id}/cancel`), "Cancel");
-    if (r) { a = r; draw(); }
+    if (!confirm(`Cancel Slurm job ${st.status.job_id}? The stage it is running keeps its previous outputs.`)) return;
+    const r = await attempt(() => api("POST", `/api/pio/${st.id}/cancel`), "Cancel");
+    if (r && current(rid)) { st.status = r.status || {}; drawHead(); drawStages(); }
   }
+
   async function forget() {
     if (!confirm("Remove this analysis from the list? Its files on the cluster are kept.")) return;
-    await attempt(() => api("DELETE", `/api/pio/${id}`));
+    await attempt(() => api("DELETE", `/api/pio/${st.id}`));
     location.hash = "#/analysis";
   }
 
-  draw();
+  const refresh = async () => {
+    if (!st.id || S.conn.status !== "connected") return;
+    const r = await attempt(() => api("GET", `/api/pio/${st.id}`));
+    if (!r || !current(rid)) return;
+    st.status = r.status || {};
+    drawHead();
+    for (const s of stagesShown()) if (!st.cards[s.id] || st.sigs[s.id] !== sigOf(s.id)) drawCard(s);
+    if (stagesShown().some((s) => !st.cards[s.id] || !st.cards[s.id].el.isConnected)) drawStages();
+  };
+
+  // Open the first stage that needs attention (and run QC, the one most
+  // often tuned).
+  const firstOpen = stagesShown().find((s) => !["current", "off", "n/a"].includes(cardState(s)));
+  if (firstOpen) st.open.add(firstOpen.id);
+  st.open.add("qc");
+
+  drawHead();
+  drawSetup();
+  drawStages();
+  drawResources();
+  if (!st.id) { if (report().startsWith("/")) loadRuns(true); return; }
   dl.draw();
+  if (report().startsWith("/")) loadRuns(false);
   await refresh();
   if (!current(rid)) return;
   log.poll();
-  const active = () => a.status && a.status.active;
-  every(5000, () => { if (active()) log.poll(); });
-  every(10000, () => { if (active()) refresh(); });
+  every(5000, () => { if (active()) { refresh(); log.poll(); } });
   every(60000, () => { if (!active()) { refresh(); log.poll(); } });
 }
 

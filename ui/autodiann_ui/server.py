@@ -97,6 +97,7 @@ class App:
         self.connection_factory = connection_factory or default_transport()
         self._conns = {}
         self._schemas = {}
+        self._pio_specs = {}
         self._lock = threading.Lock()
         self.downloads = {}
 
@@ -293,16 +294,14 @@ def _schedule_follow_ups(app, run, follow, values):
     name = app.run_dict(run)["name"]
     if follow.get("analysis"):
         try:
-            multiplexed = values.get("MULTIPLEX") == "true"
-            d = pio.defaults()
             aname = f"{name}-{time.strftime('%Y-%m-%d')}"
-            params = {"name": aname, "report": report, "run_id": run["id"],
+            config = pio.default_config(_pio_spec(app), report)
+            config["enabled"]["turnover"] = False
+            params = {"name": aname, "run_id": run["id"],
                       "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
-                      "modules": dict(d["modules"], turnover=False), "values": d["values"],
-                      "samples": [], "resources": dict(pio.DEFAULT_RESOURCES),
-                      "multiplexed": multiplexed}
-            prem, spec = _pio_job(app, params)
-            prem.schedule(spec, params, run["out_dir"])
+                      "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
+            prem, spec = _pio_job(app, params, {})
+            prem.schedule(spec, _pio_ui(params), config, run["out_dir"])
             a = app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
                                        report=report, run_id=run["id"], job_id="", params=params)
             app.store.update_run(run["id"], auto_analysis=a["id"])
@@ -481,6 +480,18 @@ def _pio(app, name=None):
     return pio.PioRemote(app.remote(p["name"]), p["proteomeio_dir"], p.get("omics_env") or "omics")
 
 
+def _pio_spec(app, reload=False):
+    """The stage spec of the active profile's proteomeio (cached)."""
+    name = app.profile()["name"]
+    if reload or name not in app._pio_specs:
+        app._pio_specs[name] = _pio(app).spec()
+    return app._pio_specs[name]
+
+
+def _report(params):
+    return ((params.get("config") or {}).get("stages") or {}).get("load", {}).get("report", "")
+
+
 def _analysis_dict(a):
     return dict(a, params=a.get("params") or {})
 
@@ -492,21 +503,50 @@ def _refresh_analysis(app, a):
         a["id"], status=s, job_id=s["job_id"] or a.get("job_id", "")))
 
 
-def _pio_job(app, params):
+def _pio_ui(params):
+    """What the UI keeps next to the config (proteomeio_ui.json)."""
+    return {k: params.get(k) for k in ("name", "run_id", "resources")}
+
+
+def _pio_job(app, params, run):
     """(PioRemote, job spec) for saved analysis params; checks the env."""
-    args = pio.build_args(params, bool(params.get("multiplexed")))
+    args = pio.run_args(run)
     prem = _pio(app)
     env = prem.check()
     if env["problems"]:
         raise ValueError("The cluster environment is not ready: " + "; ".join(env["problems"]))
-    return prem, {"name": params["name"], "out_dir": params["out_dir"], "report": params["report"],
+    return prem, {"name": params["name"], "out_dir": params["out_dir"],
                   "proteomeio_dir": env["proteomeio_dir"], "env_path": env["env_path"],
-                  "args": args, "resources": params.get("resources")}
+                  "args": args, "resources": pio.slurm_resources(params.get("resources"))}
 
 
-@route("GET", "/api/pio/modules")
-def pio_modules(app, body, query):
-    return {"modules": pio.MODULES, "defaults": pio.defaults(),
+def _pio_params(body):
+    name = (body.get("name") or "").strip()
+    out_dir = (body.get("out_dir") or "").strip().rstrip("/")
+    config = body.get("config")
+    if not name:
+        raise ValueError("Give the analysis a name.")
+    if not out_dir.startswith("/"):
+        raise ValueError("The output folder must be an absolute path.")
+    if not isinstance(config, dict):
+        raise ValueError("No analysis settings were sent.")
+    if not _report(config and {"config": config}).startswith("/"):
+        raise ValueError("The report must be an absolute path.")
+    return {"name": name, "out_dir": out_dir, "run_id": body.get("run_id") or "",
+            "resources": body.get("resources") or {}, "config": config}
+
+
+def _put_analysis(app, params, job_id=None):
+    fields = dict(name=params["name"], report=_report(params), run_id=params["run_id"],
+                  params=params)
+    if job_id is not None:
+        fields["job_id"] = job_id
+    return app.store.put_analysis(app.profile()["name"], params["out_dir"], **fields)
+
+
+@route("GET", "/api/pio/spec")
+def pio_spec(app, body, query):
+    return {"spec": _pio_spec(app, bool(query.get("reload"))),
             "resources": pio.DEFAULT_RESOURCES}
 
 
@@ -541,39 +581,47 @@ def pio_runs(app, body, query):
 
 @route("POST", "/api/pio/load")
 def pio_load(app, body, query):
-    out_dir = (body.get("out_dir") or "").strip()
+    """Open an analysis folder: its settings, converted from the module-based
+    UI's format when that is all there is, as a saved analysis."""
+    out_dir = (body.get("out_dir") or "").strip().rstrip("/")
     if not out_dir.startswith("/"):
         raise ValueError("Give the absolute path of the analysis folder.")
     saved = _pio(app).load(out_dir)
-    if saved is None:
-        raise ValueError(f"No saved analysis (proteomeio_ui.json) in {out_dir}")
-    return saved
+    ui, config = saved["ui"] or {}, saved["config"]
+    if config is None and ui.get("values") is not None:
+        config = pio.config_from_legacy(ui, _pio_spec(app))
+    if config is None:
+        raise ValueError(f"No saved analysis ({pio.CONFIG_FILE}) in {out_dir}")
+    params = {"name": ui.get("name") or out_dir.rsplit("/", 1)[-1], "out_dir": out_dir,
+              "run_id": ui.get("run_id") or "", "resources": ui.get("resources") or {},
+              "config": config}
+    return _refresh_analysis(app, _put_analysis(app, params))
+
+
+@route("POST", "/api/pio/save")
+def pio_save(app, body, query):
+    params = _pio_params(body)
+    _pio(app).save(params["out_dir"], _pio_ui(params), params["config"])
+    return _refresh_analysis(app, _put_analysis(app, params))
 
 
 @route("POST", "/api/pio/submit")
 def pio_submit(app, body, query):
-    name = (body.get("name") or "").strip()
-    report = (body.get("report") or "").strip()
-    out_dir = (body.get("out_dir") or "").strip().rstrip("/")
-    if not name:
-        raise ValueError("Give the analysis a name.")
-    if not report.startswith("/") or not out_dir.startswith("/"):
-        raise ValueError("Report and output folder must be absolute paths.")
-    params = {k: body.get(k) for k in ("name", "report", "out_dir", "run_id", "modules",
-                                       "values", "samples", "resources", "multiplexed")}
-    params.update(name=name, report=report, out_dir=out_dir)
-    turnover = params["multiplexed"] and (body.get("modules") or {}).get("turnover")
-    metadata = pio.metadata_csv(body.get("samples") or [], with_time=bool(turnover))
-    prem, spec = _pio_job(app, params)
-    job_id = prem.submit(spec, params, metadata)
-    a = app.store.put_analysis(app.profile()["name"], out_dir, name=name, report=report,
-                               run_id=body.get("run_id") or "", job_id=job_id, params=params)
-    return _refresh_analysis(app, a)
+    """Save the settings and run stages: body.run = {stages, through, force}."""
+    params = _pio_params(body)
+    prem, spec = _pio_job(app, params, body.get("run") or {})
+    job_id = prem.submit(spec, _pio_ui(params), params["config"])
+    return _refresh_analysis(app, _put_analysis(app, params, job_id))
 
 
 @route("GET", "/api/pio/([0-9a-f]+)")
 def pio_get(app, body, query, aid):
     a = app.store.analysis(aid)
+    p = a.get("params") or {}
+    if "config" not in p and p.get("values") is not None:
+        # Saved by the module-based UI: show it in the staged form.
+        p = dict(p, config=pio.config_from_legacy(p, _pio_spec(app)))
+        a = app.store.update_analysis(aid, params=p)
     return _analysis_dict(a) if query.get("cached") else _refresh_analysis(app, a)
 
 
