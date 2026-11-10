@@ -292,3 +292,10 @@ table.data tr.dim td { opacity: .55; }
 .ladder .bond i { display: block; height: 9px; margin-left: 2px; border-left: 2px solid var(--border); }
 .ladder .bond i.b.on { border-color: var(--s1); }
 .ladder .bond i.y.on { border-color: var(--s2); }
+
+.stacked-plots { max-height: 640px; overflow: auto; margin-top: 6px; }
+.stacked-plot { padding: 2px 4px; border-left: 3px solid transparent; }
+.stacked-plot + .stacked-plot { border-top: 1px solid var(--border); }
+.stacked-plot.sel { border-left-color: var(--accent); }
+.stacked-plot .chart-title { font-weight: 500; font-size: 12px; margin: 2px 0 0; }
+.toast.warn { border-left-color: var(--warn); }

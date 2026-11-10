@@ -1184,7 +1184,10 @@ async function viewPioWorkspace({ runId, analysisId }, rid) {
       h("div", { class: "row" },
         h("button", { onclick: save, disabled: !anyDirty() || null, title: "Write the settings to the analysis folder without running anything" }, "Save"),
         h("button", { class: "primary", disabled: active() || null, onclick: (e) => submit({}, e.target),
-          title: "Run every stage that is not current" }, "Run all stale stages"),
+          title: "Run every stage that is stale or not yet run, in order; current stages are kept" }, "Run all"),
+        h("button", { disabled: active() || null, title: "Rerun every stage from Load, replacing all current outputs",
+          onclick: (e) => confirm("Rerun every stage from the start? Current stage outputs are recomputed.")
+            && submit({ force: true }, e.target) }, "Run all from start"),
         s.active ? h("button", { class: "danger", onclick: cancel }, "Cancel job") : null,
         st.id ? h("button", { onclick: () => dl.start(st.out_dir) }, "Download all") : null,
         st.id ? h("button", { class: "link small", onclick: forget }, "Forget") : null)),
@@ -1749,9 +1752,12 @@ function niceTicks(a, b, n) {
 }
 
 // chart({kind: "line"|"stick", series: [{label, color, x, y}], xlabel, height,
-//        band: [x0, x1], mark: x, peakLabels: [{x, y, text}], onPick(x), describe(i)})
+//        band: [x0, x1], mark: x, peakLabels: [{x, y, text}], onPick(x), describe(i),
+//        onRange(x0, x1), onView(view|null)})
 // Lines share one x array per series. Hover shows values at the nearest x;
 // drag zooms the x range, double-click resets, a plain click calls onPick.
+// With onRange, a right-drag (or shift-/ctrl-drag) selects an x range, shown
+// as the band. onView reports zooms, so charts can share a view (setView).
 function chart(o) {
   const height = o.height || 220;
   const canvas = h("canvas");
@@ -1769,7 +1775,7 @@ function chart(o) {
   if (o.band) full = [Math.min(full[0], o.band[0]), Math.max(full[1], o.band[1])];
   if (!all.length || !(full[1] > full[0])) full = [full[0] - 1 || 0, (full[1] || 0) + 1];
   let view = full.slice();
-  let drag = null, hover = null;
+  let drag = null, hover = null, band = o.band || null;
   let W = 0, H = height;
 
   const sx = (x) => M.l + ((x - view[0]) / (view[1] - view[0])) * (W - M.l - M.r);
@@ -1793,9 +1799,9 @@ function chart(o) {
     for (const s of o.series) s.x.forEach((x, i) => { if (x >= view[0] && x <= view[1] && s.y[i] > ymax) ymax = s.y[i]; });
     ymax = (ymax || 1) * (o.kind === "stick" ? 1.15 : 1.06);
 
-    if (o.band) {
-      g.fillStyle = cssVar("--idle-bg");
-      const a = Math.max(M.l, sx(o.band[0])), b = Math.min(W - M.r, sx(o.band[1]));
+    if (band) {
+      g.fillStyle = cssVar(o.onRange ? "--warn-bg" : "--idle-bg");
+      const a = Math.max(M.l, sx(band[0])), b = Math.min(W - M.r, sx(band[1]));
       if (b > a) g.fillRect(a, M.t, b - a, H - M.t - M.b);
     }
     // Recessive grid and axes.
@@ -1857,7 +1863,7 @@ function chart(o) {
     g.restore();
 
     if (drag && Math.abs(drag.x1 - drag.x0) > 4) {
-      g.fillStyle = cssVar("--info-bg"); g.globalAlpha = 0.6;
+      g.fillStyle = cssVar(drag.range ? "--warn" : "--info-bg"); g.globalAlpha = drag.range ? 0.25 : 0.6;
       g.fillRect(Math.min(drag.x0, drag.x1), M.t, Math.abs(drag.x1 - drag.x0), H - M.t - M.b);
       g.globalAlpha = 1;
     }
@@ -1894,7 +1900,7 @@ function chart(o) {
     if (!n) { tip.hidden = true; return; }
     let rows;
     if (o.kind === "stick") rows = o.describe ? o.describe(n) : [`${fmtNum(n.x)}: ${fmtNum(n.y)}`];
-    else rows = [`${o.xlabel || "x"} ${n.x.toFixed(2)}`, ...o.series.map((s) => ({ s, v: s.y[n.i] }))];
+    else rows = [`${o.xlabel || o.xname || "x"} ${n.x.toFixed(2)}`, ...o.series.map((s) => ({ s, v: s.y[n.i] }))];
     put(tip, rows.map((r) => typeof r === "string" ? h("div", { class: "muted" }, r)
       : h("div", { class: "row tight" }, h("i", { class: "sw", style: `background:${r.s.color}` }), h("span", { class: "grow" }, r.s.label), h("b", {}, fmtNum(r.v)))));
     tip.hidden = false;
@@ -1905,7 +1911,13 @@ function chart(o) {
   }
 
   const px = (e) => e.clientX - canvas.getBoundingClientRect().left;
-  canvas.addEventListener("mousedown", (e) => { drag = { x0: px(e), x1: px(e) }; });
+  canvas.addEventListener("mousedown", (e) => {
+    const range = !!o.onRange && (e.button === 2 || (e.button === 0 && (e.shiftKey || e.ctrlKey)));
+    if (e.button !== 0 && !range) return;
+    if (range) e.preventDefault();
+    drag = { x0: px(e), x1: px(e), range };
+  });
+  if (o.onRange) canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("mousemove", (e) => {
     if (drag) { drag.x1 = px(e); hover = null; tip.hidden = true; draw(); return; }
     const n = nearest(px(e));
@@ -1919,15 +1931,20 @@ function chart(o) {
     const d = drag; drag = null;
     if (Math.abs(d.x1 - d.x0) > 4) {
       const a = ix(Math.min(d.x0, d.x1)), b = ix(Math.max(d.x0, d.x1));
-      if (b > a) view = [a, b];
-    } else if (o.onPick && e.target === canvas) {
+      if (b > a && d.range) { band = [a, b]; o.onRange(a, b); }
+      else if (b > a) { view = [a, b]; if (o.onView) o.onView(view.slice()); }
+    } else if (o.onPick && !d.range && e.target === canvas) {
       o.onPick(ix(d.x0));
     }
     draw();
   });
-  canvas.addEventListener("dblclick", () => { view = full.slice(); draw(); });
+  canvas.addEventListener("dblclick", () => { view = full.slice(); if (o.onView) o.onView(null); draw(); });
   new ResizeObserver(() => draw()).observe(wrap);
-  return { el, draw };
+  return {
+    el, draw,
+    setBand(b) { band = b; draw(); },
+    setView(v) { view = v ? v.slice() : full.slice(); draw(); },
+  };
 }
 
 // Small single-series trend in a table cell (no axes).
@@ -2144,22 +2161,57 @@ async function viewInspect(id, rid) {
 
   // -- run QC -----------------------------------------------------------------
   let qcRuns = [];
+  let traceMode = "single";  // TIC/BPC of the selected run, or of every run stacked
+  const sumBox = h("div");
   async function loadQc() {
     const qc = await attempt(() => api("GET", `/api/inspect/${id}/qc`));
     if (!qc || !current(rid) || !qc.runs) return;
     qcRuns = qc.runs.map((r) => r.run);
     const maxPrec = Math.max(...qc.runs.map((r) => r.precursors), 1);
     const traceBox = h("div");
-    let metric = "tic", sel = qc.runs.find((r) => r.trace) || null;
+    const traced = qc.runs.filter((r) => r.trace);
+    let metric = "tic", sel = traced[0] || null;
+    let stackCharts = [];  // [{run, c}] in stacked mode
+    const seg = (opts, cur, set) => h("div", { class: "seg" }, opts.map(([k, l]) =>
+      h("button", { class: `small${k === cur ? " on" : ""}`, onclick: () => { set(k); drawTrace(); } }, l)));
+    const traceChart = (r, extra) => chart(Object.assign({
+      series: [{ label: metric.toUpperCase(), color: seriesColor(0), x: r.trace.rt, y: r.trace[metric] }],
+      band: sum.st && sum.st.run === r.run ? [sum.st.a, sum.st.b] : null,
+      onRange: (a, b) => {
+        stackCharts.forEach((x) => { if (x.run !== r.run) x.c.setBand(null); });
+        sum.load(r.run, a, b);
+      },
+    }, extra));
     const drawTrace = () => {
-      if (!sel || !sel.trace) { put(traceBox, h("div", { class: "muted small" }, "Convert the raw files to see chromatograms.")); return; }
-      const c = chart({ series: [{ label: metric.toUpperCase(), color: seriesColor(0), x: sel.trace.rt, y: sel.trace[metric] }],
-        xlabel: "RT (min)", height: 200 });
-      put(traceBox, h("div", { class: "row between" },
-        h("div", { class: "small" }, h("b", {}, sel.run), " · ", metric === "tic" ? "total ion current (MS1)" : "base peak (MS1)"),
-        h("div", { class: "seg" }, ["tic", "bpc"].map((m) => h("button", { class: `small${m === metric ? " on" : ""}`, onclick: () => { metric = m; drawTrace(); } }, m.toUpperCase())))),
-      c.el);
+      if (!traced.length) { put(traceBox, h("div", { class: "muted small" }, "Convert the raw files to see chromatograms.")); return; }
+      const what = metric === "tic" ? "total ion current (MS1)" : "base peak (MS1)";
+      const head = (title) => h("div", { class: "row between" }, h("div", { class: "small" }, ...title),
+        h("div", { class: "row" },
+          seg([["single", "Single"], ["stacked", "Stacked"]], traceMode, (m) => { traceMode = m; }),
+          seg([["tic", "TIC"], ["bpc", "BPC"]], metric, (m) => { metric = m; })));
+      const hint = h("div", { class: "muted small" },
+        "Drag to zoom, double-click to reset. Right-drag (or shift-drag) to sum the MS1 and MS2 spectra over an RT range.");
+      if (traceMode === "stacked") {
+        stackCharts = [];
+        const plots = traced.map((r) => {
+          const c = traceChart(r, {
+            height: 96, title: r.run, xname: "RT (min)",
+            onView: (v) => stackCharts.forEach((x) => { if (x.c !== c) x.c.setView(v); }),
+          });
+          stackCharts.push({ run: r.run, c });
+          return h("div", { class: `stacked-plot${r === sel ? " sel" : ""}`, "data-run": r.run }, c.el);
+        });
+        put(traceBox, head([`${traced.length} runs · `, what, " · zoom is shared"]),
+          h("div", { class: "stacked-plots" }, plots), h("div", { class: "muted small" }, "RT (min)"), hint);
+        return;
+      }
+      stackCharts = [];
+      if (!sel || !sel.trace) sel = traced[0];
+      const c = traceChart(sel, { xlabel: "RT (min)", height: 200 });
+      stackCharts.push({ run: sel.run, c });
+      put(traceBox, head([h("b", {}, sel.run), " · ", what]), c.el, hint);
     };
+    const sum = summedSpectra(sumBox, () => drawTrace());
     const col = seriesColor(0);
     put(qcPanel, h("div", { class: "panel" },
       h("div", { class: "row between" }, h("h2", { style: "margin:0" }, "Run QC"),
@@ -2168,7 +2220,11 @@ async function viewInspect(id, rid) {
         h("tr", {}, ["Run", "Precursors (1% FDR)", "Protein groups", "Peak width (s)", "Median |ΔRT| (min)", "Windows", "Cycle (s)", "TIC"].map((t) => h("th", {}, t))),
         qc.runs.map((r) => h("tr", { class: `clickable${r === sel ? " sel" : ""}`, onclick: (e) => {
           sel = r; e.currentTarget.parentNode.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));
-          e.currentTarget.classList.add("sel"); drawTrace();
+          e.currentTarget.classList.add("sel");
+          if (traceMode !== "stacked") { drawTrace(); return; }
+          traceBox.querySelectorAll(".stacked-plot").forEach((x) => x.classList.toggle("sel", x.dataset.run === r.run));
+          const el = [...traceBox.querySelectorAll(".stacked-plot")].find((x) => x.dataset.run === r.run);
+          if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
         } },
           h("td", { class: "fname" }, r.run),
           h("td", {}, h("div", { class: "bar-cell" }, h("div", { class: "bar", style: `width:${(100 * r.precursors) / maxPrec}%` }), h("span", {}, r.precursors.toLocaleString()))),
@@ -2178,8 +2234,88 @@ async function viewInspect(id, rid) {
           h("td", {}, r.windows ? `${r.windows} (${r.window_mz[0]}–${r.window_mz[1]})` : r.raw_error ? h("span", { title: r.raw_error }, "error") : "—"),
           h("td", {}, r.cycle_s ?? "—"),
           h("td", {}, r.trace ? sparkline(r.trace.rt, r.trace.tic, col) : "—"))))),
-      traceBox));
+      traceBox, sumBox));
     drawTrace();
+  }
+
+  // -- spectra summed over an RT range (right-drag on a TIC/BPC) ---------------
+  function summedSpectra(box, onClose) {
+    const self = { st: null };
+    let seq = 0;
+    box.replaceChildren();
+    const sticks = (sp, title, extra) => chart(Object.assign({
+      kind: "stick", xlabel: "m/z", height: 240, title,
+      series: [{ label: "Summed", color: seriesColor(0), x: sp.mz, y: sp.intensity, width: 1 }],
+      peakLabels: sp.mz.map((m, i) => ({ x: m, y: sp.intensity[i], text: m.toFixed(2) }))
+        .sort((a, b) => b.y - a.y).slice(0, 40),
+      describe: (n) => [`m/z ${n.x.toFixed(4)}`, `summed intensity ${fmtNum(n.y)}`],
+    }, extra));
+    const note = (sp, what) => sp.spectra
+      ? `${sp.spectra} ${what} spectra summed in ${self.st.tol} ppm bins` + (sp.bins > sp.mz.length ? `; the ${sp.mz.length.toLocaleString()} most intense of ${sp.bins.toLocaleString()} peaks shown` : "")
+      : `No ${what} spectra in this range.`;
+    const wait = (text) => h("div", { class: "muted small", style: "margin-top:10px" }, h("span", { class: "spinner" }), " ", text);
+
+    function draw() {
+      const st = self.st;
+      if (!st) { box.replaceChildren(); return; }
+      const fmtRt = `${st.a.toFixed(2)}–${st.b.toFixed(2)} min`;
+      const head = h("div", { class: "row between", style: "margin-top:14px" },
+        h("h3", { style: "margin:0" }, "Summed spectra · ", h("span", { class: "fname" }, st.run), ` · ${fmtRt}`),
+        h("button", { class: "link small", onclick: () => { self.st = null; seq++; draw(); onClose(); } }, "Close"));
+      if (st.error && !st.ms1) { put(box, head, h("div", { class: "callout bad", style: "margin-top:8px" }, st.error)); return; }
+      if (!st.ms1) { put(box, head, wait("Summing spectra…")); return; }
+      const win = st.ms2 && st.ms2.window;
+      const ms1 = st.ms1.spectra ? sticks(st.ms1, "MS1", {
+        band: win || null,
+        onPick: (mz) => {
+          const w = st.windows.find(([lo, hi]) => mz >= lo && mz <= hi);
+          if (!w) { toast(`m/z ${mz.toFixed(2)} is outside every MS2 isolation window`, "warn"); return; }
+          loadMs2(mz);
+        },
+      }) : null;
+      const pick = h("select", { onchange: (e) => loadMs2(parseFloat(e.target.value)) },
+        st.windows.map(([lo, hi]) => h("option", {
+          value: (lo + hi) / 2, selected: win && Math.abs((lo + hi) / 2 - (win[0] + win[1]) / 2) < 0.01 || null,
+        }, `${lo.toFixed(1)}–${hi.toFixed(1)}`)));
+      let ms2;
+      if (st.ms2Loading) ms2 = wait("Summing MS2 spectra…");
+      else if (st.ms2Error) ms2 = h("div", { class: "callout bad" }, st.ms2Error);
+      else if (!st.windows.length) ms2 = h("div", { class: "muted small" }, "This run has no MS2 spectra.");
+      else if (st.ms2 && st.ms2.spectra) ms2 = h("div", {}, sticks(st.ms2, `MS2 · isolation window ${win[0].toFixed(1)}–${win[1].toFixed(1)}`).el,
+        h("div", { class: "muted small" }, note(st.ms2, "MS2")));
+      else ms2 = h("div", { class: "muted small" }, "No MS2 spectra for this window in this range.");
+      put(box, head,
+        ms1 ? ms1.el : null, h("div", { class: "muted small" }, note(st.ms1, "MS1"),
+          st.windows.length ? ". Click a peak to show the MS2 window that isolates it (shaded)." : ""),
+        st.windows.length ? h("div", { class: "row", style: "margin:12px 0 4px" }, h("span", { class: "small" }, "MS2 isolation window"), pick) : null,
+        ms2);
+    }
+
+    async function query(body) {
+      return api("POST", `/api/inspect/${id}/query`, Object.assign({ op: "rtsum", run: self.st.run, rt0: self.st.a, rt1: self.st.b, tol: self.st.tol }, body));
+    }
+    self.load = async (run, a, b) => {
+      const n = ++seq;
+      self.st = { run, a, b, tol: tolDefault, windows: [] };
+      draw();
+      box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      let r;
+      try { r = await query({ levels: "12" }); } catch (e) { if (n === seq) { self.st.error = e.message; draw(); } return; }
+      if (n !== seq || !current(rid)) return;
+      Object.assign(self.st, { ms1: r.ms1, ms2: r.ms2 || null, windows: r.windows || [] });
+      draw();
+    };
+    async function loadMs2(mz) {
+      const n = ++seq, st = self.st;
+      Object.assign(st, { ms2Loading: true, ms2Error: null });
+      draw();
+      let r;
+      try { r = await query({ levels: "2", mz }); } catch (e) { if (n === seq) { Object.assign(st, { ms2Loading: false, ms2Error: e.message }); draw(); } return; }
+      if (n !== seq || !current(rid)) return;
+      Object.assign(st, { ms2: r.ms2 || null, ms2Loading: false });
+      draw();
+    }
+    return self;
   }
 
   // -- protein groups -----------------------------------------------------------

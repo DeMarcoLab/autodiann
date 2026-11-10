@@ -17,6 +17,10 @@ Subcommands (results print as one JSON line):
     xic CACHE PREC RUN           light: fragment and MS1 traces in one run
     spectrum CACHE PREC RUN RT   light: the MS2 spectrum nearest RT, annotated
     compare CACHE PREC           Slurm (srun): summed fragment trace in every run
+    rtsum CACHE RUN RT0 RT1 [--mz M] [--levels 12]
+                                 light: MS1 and MS2 spectra summed over an RT range
+                                 (MS2: the isolation window containing m/z M, else
+                                 the one containing the summed MS1 base peak)
 
 The light subcommands read only small slices of the HDF files (numpy and h5py
 only); convert needs alpharaw and index needs pyarrow (or pandas for .tsv).
@@ -888,6 +892,102 @@ def cmd_compare(cache, prec_id, tol_ppm=20.0, n_frag=6):
          "runs": res})
 
 
+# ---------------------------------------------------------------------------
+# rtsum: spectra summed over an RT range
+# ---------------------------------------------------------------------------
+
+SUM_MAX_SPECTRA = 6000
+SUM_MAX_PEAKS = 40000000
+SUM_PEAKS = 3000
+GAP_PEAKS = 200000  # read spectra closer than this (in peaks) as one slice
+
+
+def _gather(raw, idx):
+    """mz and intensity of every peak of spectra idx (sorted), read in a few
+    contiguous slices that skip long stretches of other spectra."""
+    mzs, ins = [], []
+    k = 0
+    while k < len(idx):
+        j = k
+        while j + 1 < len(idx) and raw.start[idx[j + 1]] - raw.stop[idx[j]] <= GAP_PEAKS:
+            j += 1
+        a, b = int(raw.start[idx[k]]), int(raw.stop[idx[j]])
+        mz = raw.f[PEAK + "/mz"][a:b]
+        inten = raw.f[PEAK + "/intensity"][a:b]
+        if j > k:  # drop the peaks of spectra in between
+            keep = np.zeros(b - a, bool)
+            for s in idx[k:j + 1]:
+                keep[raw.start[s] - a:raw.stop[s] - a] = True
+            mz, inten = mz[keep], inten[keep]
+        mzs.append(mz)
+        ins.append(inten)
+        k = j + 1
+    return np.concatenate(mzs).astype(np.float64), np.concatenate(ins).astype(np.float64)
+
+
+def sum_spectra(raw, idx, tol_ppm, n_peaks=SUM_PEAKS):
+    """Peaks of spectra idx summed into m/z bins tol_ppm wide (neighbouring
+    bins paired up, so a peak jittering across a bin edge stays one peak).
+    Returns the n_peaks most intense, by m/z."""
+    res = {"spectra": int(len(idx)), "mz": [], "intensity": []}
+    if not len(idx):
+        return res
+    if len(idx) > SUM_MAX_SPECTRA:
+        fail("%d spectra in this range (at most %d can be summed); select a narrower range."
+             % (len(idx), SUM_MAX_SPECTRA))
+    n = int((raw.stop[idx] - raw.start[idx]).sum())
+    if n > SUM_MAX_PEAKS:
+        fail("%d peaks in this range (at most %d can be summed); select a narrower range."
+             % (n, SUM_MAX_PEAKS))
+    mz, inten = _gather(raw, idx)
+    ok = (mz > 0) & (inten > 0)
+    mz, inten = mz[ok], inten[ok]
+    if not len(mz):
+        return res
+    b = np.floor(np.log(mz) / np.log1p(max(tol_ppm, 0.5) * 1e-6)).astype(np.int64)
+    u, inv = np.unique(b, return_inverse=True)
+    # Runs of adjacent occupied bins; pair them up within each run.
+    new_run = np.concatenate([[True], np.diff(u) != 1])
+    run_start = np.maximum.accumulate(np.where(new_run, np.arange(len(u)), 0))
+    cl = run_start + (np.arange(len(u)) - run_start) // 2
+    _, cl = np.unique(cl, return_inverse=True)
+    grp = cl[inv]
+    tot = np.bincount(grp, weights=inten)
+    cen = np.bincount(grp, weights=inten * mz) / tot
+    top = np.sort(np.argsort(-tot)[:n_peaks])
+    res.update(mz=r4(cen[top]), intensity=sig(tot[top]), bins=int(len(tot)),
+               tic=num(inten.sum()))
+    return res
+
+
+def cmd_rtsum(cache, run, rt0, rt1, tol_ppm=20.0, mz=None, levels="12"):
+    raw = RawFile(cache, run)
+    try:
+        a, b = sorted((rt0, rt1))
+        inr = (raw.rt >= a) & (raw.rt <= b)
+        ms2 = raw.level == 2
+        wins = (np.unique(np.round(np.stack([raw.lo[ms2], raw.hi[ms2]], 1), 2), axis=0)
+                if ms2.any() else np.zeros((0, 2)))
+        res = {"run": run, "rt": [round(a, 4), round(b, 4)], "tol_ppm": tol_ppm,
+               "windows": [[float(lo), float(hi)] for lo, hi in wins]}
+        if "1" in levels:
+            res["ms1"] = sum_spectra(raw, np.flatnonzero(inr & (raw.level == 1)), tol_ppm)
+            m1 = res["ms1"]
+            if mz is None and m1["mz"]:
+                mz = m1["mz"][int(np.argmax(m1["intensity"]))]
+        if "2" in levels and len(wins):
+            win = raw.window(mz) if mz is not None else None
+            if win is None:  # fall back to the middle window
+                lo, hi = wins[len(wins) // 2]
+                win = raw.window((lo + hi) / 2)
+            s = sum_spectra(raw, np.flatnonzero(inr & raw.in_window(win)), tol_ppm)
+            s["window"] = [float(win[0]), float(win[1])]
+            res["ms2"] = s
+        out(res)
+    finally:
+        raw.close()
+
+
 def main(argv):
     if not argv:
         print(__doc__)
@@ -922,6 +1022,9 @@ def main(argv):
             cmd_spectrum(args[0], args[1], args[2], float(args[3]), tol)
         elif cmd == "compare":
             cmd_compare(args[0], args[1], tol)
+        elif cmd == "rtsum":
+            cmd_rtsum(args[0], args[1], float(args[2]), float(args[3]), tol,
+                      float(opts["mz"]) if opts.get("mz") else None, opts.get("levels", "12"))
         else:
             fail("unknown command %s" % cmd)
     except Fail as e:

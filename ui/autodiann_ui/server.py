@@ -734,6 +734,11 @@ def inspect_query(app, body, query, run_id):
         args = [prec, str(body.get("run") or ""), str(float(body.get("rt"))), *tol]
     elif op == "compare":
         args = [prec, *tol]
+    elif op == "rtsum":
+        args = [str(body.get("run") or ""), str(float(body.get("rt0"))), str(float(body.get("rt1"))),
+                *tol, "--levels", str(body.get("levels") or "12")]
+        if body.get("mz") is not None:
+            args += ["--mz", str(float(body["mz"]))]
     else:
         raise ValueError(f"unknown lookup {op!r}")
     slurm = None
