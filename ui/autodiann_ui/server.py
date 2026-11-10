@@ -722,6 +722,7 @@ def inspect_query(app, body, query, run_id):
     if body.get("at"):
         a = body["at"]
         at = ["--at", json.dumps({"run": str(a["run"]), **{k: float(a[k]) for k in ("mz0", "mz1", "rt0", "rt1")},
+                                  **{k: float(a[k]) for k in ("fmz0", "fmz1") if a.get(k) is not None},
                                   "iso": int(a.get("iso") or 0)})]
     if op == "search":
         args = [str(body.get("term") or ""), *at]

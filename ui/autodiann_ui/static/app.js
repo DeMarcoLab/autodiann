@@ -1776,7 +1776,7 @@ function chart(o) {
   if (o.band) full = [Math.min(full[0], o.band[0]), Math.max(full[1], o.band[1])];
   if (!all.length || !(full[1] > full[0])) full = [full[0] - 1 || 0, (full[1] || 0) + 1];
   let view = full.slice();
-  let drag = null, hover = null, band = o.band || null;
+  let drag = null, hover = null, band = o.band || null, hl = null;
   let W = 0, H = height;
 
   const sx = (x) => M.l + ((x - view[0]) / (view[1] - view[0])) * (W - M.l - M.r);
@@ -1865,6 +1865,12 @@ function chart(o) {
     }
     g.restore();
 
+    if (hl) {  // the peak or range last right-clicked (onContext)
+      g.fillStyle = cssVar("--warn"); g.globalAlpha = 0.3;
+      const a = sx(hl[0]), b = sx(hl[1]), w = Math.max(4, b - a);
+      g.fillRect((a + b - w) / 2, M.t, w, H - M.t - M.b);
+      g.globalAlpha = 1;
+    }
     if (drag && Math.abs(drag.x1 - drag.x0) > 4) {
       g.fillStyle = cssVar(drag.range ? "--warn" : "--info-bg"); g.globalAlpha = drag.range ? 0.25 : 0.6;
       g.fillRect(Math.min(drag.x0, drag.x1), M.t, Math.abs(drag.x1 - drag.x0), H - M.t - M.b);
@@ -1925,15 +1931,24 @@ function chart(o) {
 
   const px = (e) => e.clientX - canvas.getBoundingClientRect().left;
   canvas.addEventListener("mousedown", (e) => {
-    const range = !!o.onRange && (e.button === 2 || (e.button === 0 && (e.shiftKey || e.ctrlKey)));
+    const range = !!(o.onRange || o.onContext) && (e.button === 2 || (e.button === 0 && (e.shiftKey || e.ctrlKey)));
     if (e.button !== 0 && !range) return;
     if (range) e.preventDefault();
     drag = { x0: px(e), x1: px(e), range };
   });
-  if (o.onRange || o.onContext) canvas.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    if (o.onContext && !o.onRange) o.onContext(ix(px(e)), nearest(px(e)), e);
-  });
+  if (o.onRange || o.onContext) canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  // The stick under the cursor, else the nearest one in view.
+  function snap(p) {
+    const n = nearest(p);
+    if (n) return n;
+    let best = null;
+    for (const s of o.series) s.x.forEach((v, i) => {
+      if (v < view[0] || v > view[1]) return;
+      const d = Math.abs(sx(v) - p);
+      if (!best || d < best.d) best = { s, i, x: v, y: s.y[i], d };
+    });
+    return best;
+  }
   canvas.addEventListener("mousemove", (e) => {
     if (drag) { drag.x1 = px(e); hover = null; tip.hidden = true; draw(); return; }
     const n = nearest(px(e));
@@ -1947,8 +1962,12 @@ function chart(o) {
     const d = drag; drag = null;
     if (Math.abs(d.x1 - d.x0) > 4) {
       const a = ix(Math.min(d.x0, d.x1)), b = ix(Math.max(d.x0, d.x1));
-      if (b > a && d.range) { band = [a, b]; o.onRange(a, b); }
+      if (b > a && d.range && o.onRange) { band = [a, b]; o.onRange(a, b); }
+      else if (b > a && d.range) o.onContext({ range: [a, b] });
       else if (b > a) { view = [a, b]; if (o.onView) o.onView(view.slice()); }
+    } else if (d.range && o.onContext && !o.onRange && e.target === canvas) {
+      const n = snap(d.x0);
+      if (n) o.onContext({ peak: n });
     } else if (o.onPick && !d.range && e.target === canvas) {
       o.onPick(ix(d.x0));
     }
@@ -1960,6 +1979,7 @@ function chart(o) {
     el, draw,
     setBand(b) { band = b; draw(); },
     setView(v) { view = v ? v.slice() : full.slice(); draw(); },
+    setHl(r) { hl = r; draw(); },
     getView() { return view[0] === full[0] && view[1] === full[1] ? null : view.slice(); },
   };
 }
@@ -2271,18 +2291,27 @@ async function viewInspect(id, rid) {
       if (st.error && !st.ms1) { put(box, head, h("div", { class: "callout bad", style: "margin-top:8px" }, st.error)); return; }
       if (!st.ms1) { put(box, head, wait("Summing spectra…")); return; }
       const win = st.ms2 && st.ms2.window;
-      const inWin = (w) => showAt({ run: st.run, mz0: w[0], mz1: w[1], rt0: st.a, rt1: st.b, iso: 0,
-        label: `isolation window ${w[0].toFixed(1)}–${w[1].toFixed(1)}` });
+      const winLabel = (w) => `isolation window ${w[0].toFixed(1)}–${w[1].toFixed(1)}`;
+      const inWin = (w) => showAt({ run: st.run, mz0: w[0], mz1: w[1], rt0: st.a, rt1: st.b, iso: 0, label: winLabel(w) });
+      // Right-click snaps to the nearest peak; right-drag selects an m/z range.
+      const picked = (c) => {
+        if (c.range) return { lo: c.range[0], hi: c.range[1], text: `${c.range[0].toFixed(2)}–${c.range[1].toFixed(2)}` };
+        const d = c.peak.x * st.tol * 1e-6;
+        return { lo: c.peak.x - d, hi: c.peak.x + d, text: `${c.peak.x.toFixed(4)} ± ${st.tol} ppm` };
+      };
+      const mark = (key, r) => {
+        st.hl = { [key]: [r.lo, r.hi] };
+        if (key === "ms1") { if (ms1) ms1.setHl(st.hl.ms1); if (ms2c) ms2c.setHl(null); }
+        else { if (ms1) ms1.setHl(null); if (ms2c) ms2c.setHl(st.hl.ms2); }
+      };
+      const unmark = () => { st.hl = null; if (ms1) ms1.setHl(null); if (ms2c) ms2c.setHl(null); };
+      let ms2c = null;
       const ms1 = st.ms1.spectra ? sticks(st.ms1, "MS1", {
         band: win || null,
-        onContext: (mz, n) => {
-          if (n) {
-            const d = n.x * st.tol * 1e-6;
-            showAt({ run: st.run, mz0: n.x - d, mz1: n.x + d, rt0: st.a, rt1: st.b, iso: 2, label: `m/z ${n.x.toFixed(4)} ± ${st.tol} ppm` });
-            return;
-          }
-          const w = win && mz >= win[0] && mz <= win[1] ? win : st.windows.find(([lo, hi]) => mz >= lo && mz <= hi);
-          if (w) inWin(w); else toast("Right-click a peak, or inside an MS2 isolation window", "warn");
+        onContext: (c) => {
+          const r = picked(c);
+          showAt({ run: st.run, mz0: r.lo, mz1: r.hi, rt0: st.a, rt1: st.b, iso: 2, label: `precursor m/z ${r.text}` }, unmark);
+          mark("ms1", r);
         },
         onPick: (mz) => {
           const w = st.windows.find(([lo, hi]) => mz >= lo && mz <= hi);
@@ -2298,13 +2327,23 @@ async function viewInspect(id, rid) {
       if (st.ms2Loading) ms2 = wait("Summing MS2 spectra…");
       else if (st.ms2Error) ms2 = h("div", { class: "callout bad" }, st.ms2Error);
       else if (!st.windows.length) ms2 = h("div", { class: "muted small" }, "This run has no MS2 spectra.");
-      else if (st.ms2 && st.ms2.spectra) ms2 = h("div", {}, sticks(st.ms2, `MS2 · isolation window ${win[0].toFixed(1)}–${win[1].toFixed(1)}`, { onContext: () => inWin(win) }).el,
+      else if (st.ms2 && st.ms2.spectra) ms2 = h("div", {}, (ms2c = sticks(st.ms2, `MS2 · ${winLabel(win)}`, {
+        onContext: (c) => {
+          const r = picked(c);
+          showAt({ run: st.run, mz0: win[0], mz1: win[1], fmz0: r.lo, fmz1: r.hi, rt0: st.a, rt1: st.b, iso: 0,
+            label: `fragment m/z ${r.text} · ${winLabel(win)}` }, unmark);
+          mark("ms2", r);
+        },
+      })).el,
         h("div", { class: "muted small" }, note(st.ms2, "MS2")));
       else ms2 = h("div", { class: "muted small" }, "No MS2 spectra for this window in this range.");
+      if (st.hl && st.hl.ms1 && ms1) ms1.setHl(st.hl.ms1);
+      if (st.hl && st.hl.ms2 && ms2c) ms2c.setHl(st.hl.ms2);
       put(box, head,
         ms1 ? ms1.el : null, h("div", { class: "muted small" }, note(st.ms1, "MS1"),
           st.windows.length ? ". Click a peak to show the MS2 window that isolates it (shaded)." : ".",
-          " Right-click a peak (or the MS2 plot / shaded window) to list the precursors and protein groups that could explain it below."),
+          " Right-click a peak (or right-drag over an m/z range) in either plot to list the precursors and protein groups below that could explain it:",
+          " in MS1 by precursor m/z (or one of its first two 13C isotopes), in MS2 by a b/y fragment of a precursor isolated by that window."),
         st.windows.length ? h("div", { class: "row", style: "margin:12px 0 4px" }, h("span", { class: "small" }, "MS2 isolation window"), pick,
           win ? h("button", { class: "small", onclick: () => inWin(win) }, "Precursors in this window") : null) : null,
         ms2);
@@ -2327,6 +2366,7 @@ async function viewInspect(id, rid) {
     async function loadMs2(mz) {
       const n = ++seq, st = self.st;
       Object.assign(st, { ms2Loading: true, ms2Error: null });
+      if (st.hl && st.hl.ms2) st.hl = null;
       draw();
       let r;
       try { r = await query({ levels: "2", mz }); } catch (e) { if (n === seq) { Object.assign(st, { ms2Loading: false, ms2Error: e.message }); draw(); } return; }
@@ -2341,17 +2381,19 @@ async function viewInspect(id, rid) {
   // {run, mz0, mz1, rt0, rt1, iso, label}: restricts the protein and precursor
   // lists to what could explain that signal.
   let at = null;
-  const atBody = () => (at ? { run: at.run, mz0: at.mz0, mz1: at.mz1, rt0: at.rt0, rt1: at.rt1, iso: at.iso } : null);
+  const atBody = () => (at ? { run: at.run, mz0: at.mz0, mz1: at.mz1, fmz0: at.fmz0, fmz1: at.fmz1, rt0: at.rt0, rt1: at.rt1, iso: at.iso } : null);
   const atChip = () => (at ? h("span", { class: "chip", title: at.iso ? `Also matches a precursor whose 13C isotope (up to M+${at.iso}) falls here` : null },
     h("b", {}, at.label), ` · ${at.run} · ${at.rt0.toFixed(2)}–${at.rt1.toFixed(2)} min`,
     h("button", { class: "chip-x", title: "Clear this filter", onclick: clearAt }, "×")) : null);
-  function showAt(a) {
-    at = a;
+  function showAt(a, onClear) {
+    if (at && at.onClear) at.onClear();
+    at = Object.assign(a, { onClear });
     searchProteins();
     search();
     protPanel.scrollIntoView({ block: "start", behavior: "smooth" });
   }
   function clearAt() {
+    if (at && at.onClear) at.onClear();
     at = null;
     searchProteins();
     search();
@@ -2461,7 +2503,9 @@ async function viewInspect(id, rid) {
           { key: "modseq", label: "Precursor", fmt: (p) => h("span", { class: "mono" }, p.modseq) },
           { key: "charge", label: "z" },
           { key: "mz", label: "m/z", fmt: (p) => p.mz.toFixed(4) },
-          a ? { key: "iso", label: "Isotope", title: "Which of its isotopes falls at the selected m/z", fmt: (p) => (p.iso ? `M+${p.iso}` : "M") } : null,
+          a && a.fmz0 !== undefined ? { key: "frags", label: "Fragments", title: "Its b/y ions at the selected MS2 m/z",
+            val: (p) => (p.frags || []).length, fmt: (p) => h("span", { class: "mono" }, (p.frags || []).map(([l, m]) => `${l} ${m.toFixed(3)}`).join(", ")) } : null,
+          a && a.fmz0 === undefined ? { key: "iso", label: "Isotope", title: "Which of its isotopes falls at the selected m/z", fmt: (p) => (p.iso ? `M+${p.iso}` : "M") } : null,
           a ? { key: "rt", label: `RT in ${a.run}`, title: "Apex RT (min) in the run the spectra were summed from", fmt: (p) => (p.rt ?? "—") } : null,
           g ? null : { key: "genes", label: "Genes", fmt: (p) => h("span", { class: "ellipsis", title: p.protein, style: "max-width:200px;display:inline-block" }, p.genes || p.protein) },
           { key: "n_runs", label: "Runs", fmt: (p) => `${p.n_runs}/${r.runs.length}` },

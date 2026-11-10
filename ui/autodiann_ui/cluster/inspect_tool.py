@@ -12,9 +12,10 @@ Subcommands (results print as one JSON line):
     index REPORT CACHE [--tol P] Slurm job: build index.h5 and qc.json
     search CACHE TERM [--protein PG] [--at JSON]  light: matching precursors
     proteins CACHE TERM [--at JSON]   light: matching protein groups
-        --at {"run","mz0","mz1","rt0","rt1","iso"}: only precursors (and their
-        protein groups) whose m/z, or that of one of their first iso 13C
-        isotopes, is in [mz0, mz1] and that eluted in run within [rt0, rt1]
+        --at {"run","mz0","mz1","rt0","rt1","iso"[,"fmz0","fmz1"]}: only
+        precursors (and their protein groups) whose m/z, or that of one of
+        their first iso 13C isotopes, is in [mz0, mz1], that eluted in run
+        within [rt0, rt1] and (with fmz0/fmz1) have a b/y ion in [fmz0, fmz1]
     protein CACHE PG             light: one protein group, per run
     precursor CACHE PREC         light: one precursor, per run
     xic CACHE PREC RUN           light: fragment and MS1 traces in one run
@@ -599,10 +600,12 @@ ISO = 1.0033548  # 13C - 12C
 def _at(f, at):
     """Precursors that could explain a signal in one run.
 
-    at = {run, mz0, mz1, rt0, rt1, iso}: the precursor (or, up to iso, one of
-    its 13C isotopes) has m/z in [mz0, mz1] and was identified in run with an
-    elution (RT.Start..RT.Stop, else its apex) overlapping [rt0, rt1].
-    Returns (mask over precursors, {precursor index: (apex RT, isotope)}).
+    at = {run, mz0, mz1, rt0, rt1, iso[, fmz0, fmz1]}: the precursor (or, up
+    to iso, one of its 13C isotopes) has m/z in [mz0, mz1] and was identified
+    in run with an elution (RT.Start..RT.Stop, else its apex) overlapping
+    [rt0, rt1]. With fmz0/fmz1 (an MS2 peak or range), one of its b/y ions
+    must also fall in [fmz0, fmz1].
+    Returns (mask over precursors, {precursor index: {rt, iso[, frags]}}).
     """
     runs = json.loads(f.attrs["runs"])
     if at["run"] not in runs:
@@ -633,7 +636,17 @@ def _at(f, at):
             s0 = s1 = apex
         if s1 >= at["rt0"] and s0 <= at["rt1"]:
             mask[i] = True
-            info[int(i)] = (float(apex), int(iso_of[i]))
+            info[int(i)] = {"rt": round(float(apex), 3), "iso": int(iso_of[i])}
+    if at.get("fmz0") is not None:
+        lo, hi = at["fmz0"], at["fmz1"]
+        for i in np.flatnonzero(mask):
+            ions, _ = fragments(_s(p["modseq"][i]), int(p["charge"][i]), float(mz[i]))
+            hit = [(lab, round(m, 4)) for lab, _, m in ions if lo <= m <= hi]
+            if hit:
+                info[int(i)]["frags"] = hit
+            else:
+                mask[i] = False
+                del info[int(i)]
     return mask, info
 
 
@@ -669,8 +682,7 @@ def cmd_search(cache, term, protein=None, limit=200, at=None):
                  "med_quant": num(nums["med_quant"][j]), "frag_cov": num(nums["frag_cov"][j], "%.3f")}
                 for j in range(len(idx))]
         for j, r in enumerate(rows):
-            if int(idx[j]) in info:
-                r["rt"], r["iso"] = round(info[int(idx[j])][0], 3), info[int(idx[j])][1]
+            r.update(info.get(int(idx[j]), {}))
         out({"total": total, "rows": rows, "protein": protein, "at": at,
              "runs": json.loads(f.attrs["runs"])})
 
@@ -1074,7 +1086,9 @@ def main(argv):
     if opts.get("at"):
         at = json.loads(opts["at"])
         at = {"run": str(at["run"]), "mz0": float(at["mz0"]), "mz1": float(at["mz1"]),
-              "rt0": float(at["rt0"]), "rt1": float(at["rt1"]), "iso": int(at.get("iso") or 0)}
+              "rt0": float(at["rt0"]), "rt1": float(at["rt1"]), "iso": int(at.get("iso") or 0),
+              "fmz0": float(at["fmz0"]) if at.get("fmz0") is not None else None,
+              "fmz1": float(at["fmz1"]) if at.get("fmz1") is not None else None}
     try:
         if cmd == "search":
             cmd_search(args[0], args[1] if len(args) > 1 else "", opts.get("protein"), at=at)
