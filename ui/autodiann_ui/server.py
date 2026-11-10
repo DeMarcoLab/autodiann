@@ -718,12 +718,17 @@ def inspect_query(app, body, query, run_id):
     op = body.get("op")
     tol = ["--tol", str(float(body.get("tol") or 20))]
     prec = str(body.get("precursor") or "")
+    at = []
+    if body.get("at"):
+        a = body["at"]
+        at = ["--at", json.dumps({"run": str(a["run"]), **{k: float(a[k]) for k in ("mz0", "mz1", "rt0", "rt1")},
+                                  "iso": int(a.get("iso") or 0)})]
     if op == "search":
-        args = [str(body.get("term") or "")]
+        args = [str(body.get("term") or ""), *at]
         if body.get("protein") is not None:
             args += ["--protein", str(body["protein"])]
     elif op == "proteins":
-        args = [str(body.get("term") or "")]
+        args = [str(body.get("term") or ""), *at]
     elif op == "protein":
         args = [str(body.get("protein") or "")]
     elif op == "precursor":

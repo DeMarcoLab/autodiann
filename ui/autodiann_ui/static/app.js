@@ -1765,7 +1765,8 @@ function chart(o) {
   const wrap = h("div", { class: "chart", style: `height:${height}px` }, canvas, tip);
   const legend = o.series.length > 1 && o.legend !== false
     ? h("div", { class: "legend" }, o.series.map((s) =>
-      h("span", { class: "key" }, h("i", { style: `background:${s.color}` }), s.label)))
+      h("span", { class: `key${o.onLegend ? " clickable" : ""}${s.bold ? " on" : ""}`, onclick: o.onLegend ? () => o.onLegend(s) : null },
+        h("i", { style: s.dash ? `border-top:2px dashed ${s.color};background:none;height:0` : `background:${s.color}` }), s.label)))
     : null;
   const el = h("div", { class: "chart-box" },
     o.title ? h("div", { class: "chart-title" }, o.title) : null, legend, wrap);
@@ -1848,9 +1849,10 @@ function chart(o) {
         if (placed.length >= 14) break;
       }
     } else {
-      g.lineWidth = 2; g.lineJoin = "round";
-      for (const s of o.series) {
-        g.strokeStyle = s.color;
+      g.lineJoin = "round";
+      // The emphasised series is drawn last, on top of the others.
+      for (const s of [...o.series.filter((s) => !s.bold), ...o.series.filter((s) => s.bold)]) {
+        g.strokeStyle = s.color; g.lineWidth = s.width || 2; g.setLineDash(s.dash ? [5, 3] : []);
         g.beginPath();
         let started = false;
         s.x.forEach((x, i) => {
@@ -1859,6 +1861,7 @@ function chart(o) {
         });
         g.stroke();
       }
+      g.setLineDash([]);
     }
     g.restore();
 
@@ -1871,12 +1874,12 @@ function chart(o) {
       g.strokeStyle = muted; g.lineWidth = 1;
       const x = Math.round(sx(hover.x)) + 0.5;
       g.beginPath(); g.moveTo(x, M.t); g.lineTo(x, H - M.b); g.stroke();
-      for (const s of o.series) {
-        const y = s.y[hover.i];
-        if (y === undefined) continue;
-        g.fillStyle = cssVar("--panel"); g.beginPath(); g.arc(sx(hover.x), sy(y), 5, 0, 7); g.fill();
-        g.fillStyle = s.color; g.beginPath(); g.arc(sx(hover.x), sy(y), 3.5, 0, 7); g.fill();
-      }
+      o.series.forEach((s, k) => {
+        const i = hover.idx[k], y = s.y[i];
+        if (y === undefined || Math.abs(s.x[i] - hover.x) > tolX()) return;
+        g.fillStyle = cssVar("--panel"); g.beginPath(); g.arc(sx(s.x[i]), sy(y), 5, 0, 7); g.fill();
+        g.fillStyle = s.color; g.beginPath(); g.arc(sx(s.x[i]), sy(y), 3.5, 0, 7); g.fill();
+      });
     }
   }
 
@@ -1890,19 +1893,29 @@ function chart(o) {
       });
       return best;
     }
-    const xs = o.series[0] ? o.series[0].x : [];
-    let bi = -1, bd = Infinity;
-    xs.forEach((v, i) => { const d = Math.abs(v - x); if (d < bd) { bd = d; bi = i; } });
-    return bi < 0 ? null : { i: bi, x: xs[bi] };
+    // Each series has its own x grid, so find the nearest point in each.
+    const idx = o.series.map((s) => {
+      let bi = -1, bd = Infinity;
+      s.x.forEach((v, i) => { const d = Math.abs(v - x); if (d < bd) { bd = d; bi = i; } });
+      return bi;
+    });
+    if (!o.series.length || idx[0] < 0) return null;
+    return { i: idx[0], idx, x };
   }
+  const tolX = () => (8 * (view[1] - view[0])) / Math.max(1, W - M.l - M.r);
 
   function showTip(e, n) {
     if (!n) { tip.hidden = true; return; }
     let rows;
     if (o.kind === "stick") rows = o.describe ? o.describe(n) : [`${fmtNum(n.x)}: ${fmtNum(n.y)}`];
-    else rows = [`${o.xlabel || o.xname || "x"} ${n.x.toFixed(2)}`, ...o.series.map((s) => ({ s, v: s.y[n.i] }))];
+    else {
+      const vals = o.series.map((s, k) => ({ s, v: s.y[n.idx[k]], ok: Math.abs(s.x[n.idx[k]] - n.x) <= tolX() })).filter((r) => r.ok && r.v !== undefined);
+      if (vals.length > 12) vals.sort((a, b) => (b.s.bold - a.s.bold) || (b.v - a.v));
+      rows = [`${o.xlabel || o.xname || "x"} ${n.x.toFixed(2)}`, ...vals.slice(0, 12)];
+      if (vals.length > 12) rows.push(`+ ${vals.length - 12} more`);
+    }
     put(tip, rows.map((r) => typeof r === "string" ? h("div", { class: "muted" }, r)
-      : h("div", { class: "row tight" }, h("i", { class: "sw", style: `background:${r.s.color}` }), h("span", { class: "grow" }, r.s.label), h("b", {}, fmtNum(r.v)))));
+      : h("div", { class: "row tight" }, h("i", { class: "sw", style: `background:${r.s.color}` }), h("span", { class: `grow${r.s.bold ? " strong" : ""}` }, r.s.label), h("b", {}, fmtNum(r.v)))));
     tip.hidden = false;
     const r = wrap.getBoundingClientRect();
     const left = e.clientX - r.left + 14;
@@ -1917,7 +1930,10 @@ function chart(o) {
     if (range) e.preventDefault();
     drag = { x0: px(e), x1: px(e), range };
   });
-  if (o.onRange) canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  if (o.onRange || o.onContext) canvas.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (o.onContext && !o.onRange) o.onContext(ix(px(e)), nearest(px(e)), e);
+  });
   canvas.addEventListener("mousemove", (e) => {
     if (drag) { drag.x1 = px(e); hover = null; tip.hidden = true; draw(); return; }
     const n = nearest(px(e));
@@ -1944,6 +1960,7 @@ function chart(o) {
     el, draw,
     setBand(b) { band = b; draw(); },
     setView(v) { view = v ? v.slice() : full.slice(); draw(); },
+    getView() { return view[0] === full[0] && view[1] === full[1] ? null : view.slice(); },
   };
 }
 
@@ -2161,7 +2178,7 @@ async function viewInspect(id, rid) {
 
   // -- run QC -----------------------------------------------------------------
   let qcRuns = [];
-  let traceMode = "single";  // TIC/BPC of the selected run, or of every run stacked
+  let traceMode = "single";  // TIC/BPC of the selected run, or every run overlaid
   const sumBox = h("div");
   async function loadQc() {
     const qc = await attempt(() => api("GET", `/api/inspect/${id}/qc`));
@@ -2171,45 +2188,41 @@ async function viewInspect(id, rid) {
     const traceBox = h("div");
     const traced = qc.runs.filter((r) => r.trace);
     let metric = "tic", sel = traced[0] || null;
-    let stackCharts = [];  // [{run, c}] in stacked mode
+    let tc = null, traceView = null;  // the drawn chart and its zoom, kept across redraws
     const seg = (opts, cur, set) => h("div", { class: "seg" }, opts.map(([k, l]) =>
       h("button", { class: `small${k === cur ? " on" : ""}`, onclick: () => { set(k); drawTrace(); } }, l)));
-    const traceChart = (r, extra) => chart(Object.assign({
-      series: [{ label: metric.toUpperCase(), color: seriesColor(0), x: r.trace.rt, y: r.trace[metric] }],
-      band: sum.st && sum.st.run === r.run ? [sum.st.a, sum.st.b] : null,
-      onRange: (a, b) => {
-        stackCharts.forEach((x) => { if (x.run !== r.run) x.c.setBand(null); });
-        sum.load(r.run, a, b);
-      },
-    }, extra));
+    const pickRun = (r) => {
+      sel = r;
+      qcPanel.querySelectorAll("tr[data-run]").forEach((x) => x.classList.toggle("sel", x.dataset.run === r.run));
+      drawTrace();
+    };
     const drawTrace = () => {
       if (!traced.length) { put(traceBox, h("div", { class: "muted small" }, "Convert the raw files to see chromatograms.")); return; }
-      const what = metric === "tic" ? "total ion current (MS1)" : "base peak (MS1)";
-      const head = (title) => h("div", { class: "row between" }, h("div", { class: "small" }, ...title),
-        h("div", { class: "row" },
-          seg([["single", "Single"], ["stacked", "Stacked"]], traceMode, (m) => { traceMode = m; }),
-          seg([["tic", "TIC"], ["bpc", "BPC"]], metric, (m) => { metric = m; })));
-      const hint = h("div", { class: "muted small" },
-        "Drag to zoom, double-click to reset. Right-drag (or shift-drag) to sum the MS1 and MS2 spectra over an RT range.");
-      if (traceMode === "stacked") {
-        stackCharts = [];
-        const plots = traced.map((r) => {
-          const c = traceChart(r, {
-            height: 96, title: r.run, xname: "RT (min)",
-            onView: (v) => stackCharts.forEach((x) => { if (x.c !== c) x.c.setView(v); }),
-          });
-          stackCharts.push({ run: r.run, c });
-          return h("div", { class: `stacked-plot${r === sel ? " sel" : ""}`, "data-run": r.run }, c.el);
-        });
-        put(traceBox, head([`${traced.length} runs · `, what, " · zoom is shared"]),
-          h("div", { class: "stacked-plots" }, plots), h("div", { class: "muted small" }, "RT (min)"), hint);
-        return;
-      }
-      stackCharts = [];
       if (!sel || !sel.trace) sel = traced[0];
-      const c = traceChart(sel, { xlabel: "RT (min)", height: 200 });
-      stackCharts.push({ run: sel.run, c });
-      put(traceBox, head([h("b", {}, sel.run), " · ", what]), c.el, hint);
+      const what = metric === "tic" ? "total ion current (MS1)" : "base peak (MS1)";
+      const overlay = traceMode === "overlay";
+      const series = (overlay ? traced : [sel]).map((r, i) => ({
+        label: overlay ? r.run : metric.toUpperCase(), run: r,
+        color: seriesColor(i), dash: i >= SERIES.length, x: r.trace.rt, y: r.trace[metric],
+        bold: overlay && r === sel, width: overlay ? (r === sel ? 2.5 : 1.25) : 2,
+      }));
+      tc = chart({
+        series, xlabel: "RT (min)", height: overlay ? 280 : 200,
+        band: sum.st && sum.st.run === sel.run ? [sum.st.a, sum.st.b] : null,
+        onRange: (a, b) => sum.load(sel.run, a, b),
+        onView: (v) => { traceView = v; },
+        onLegend: overlay ? (s) => pickRun(s.run) : null,
+      });
+      if (traceView) tc.setView(traceView);
+      put(traceBox,
+        h("div", { class: "row between" },
+          h("div", { class: "small" }, ...(overlay ? [`${traced.length} runs · `, what, " · selected: ", h("b", {}, sel.run)] : [h("b", {}, sel.run), " · ", what])),
+          h("div", { class: "row" },
+            seg([["single", "Single"], ["overlay", "Overlay"]], traceMode, (m) => { traceMode = m; }),
+            seg([["tic", "TIC"], ["bpc", "BPC"]], metric, (m) => { metric = m; }))),
+        tc.el,
+        h("div", { class: "muted small" }, "Drag to zoom, double-click to reset. Right-drag (or shift-drag) to sum the MS1 and MS2 spectra over an RT range",
+          overlay ? " of the selected run (bold; click a run in the legend or the table to select it)." : "."));
     };
     const sum = summedSpectra(sumBox, () => drawTrace());
     const col = seriesColor(0);
@@ -2218,14 +2231,7 @@ async function viewInspect(id, rid) {
         h("div", { class: "muted small" }, `${qc.precursors.toLocaleString()} precursors indexed · built ${fmtAgo(qc.built_at)}`)),
       h("div", { style: "overflow:auto;margin:8px 0 14px" }, h("table", { class: "data" },
         h("tr", {}, ["Run", "Precursors (1% FDR)", "Protein groups", "Peak width (s)", "Median |ΔRT| (min)", "Windows", "Cycle (s)", "TIC"].map((t) => h("th", {}, t))),
-        qc.runs.map((r) => h("tr", { class: `clickable${r === sel ? " sel" : ""}`, onclick: (e) => {
-          sel = r; e.currentTarget.parentNode.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));
-          e.currentTarget.classList.add("sel");
-          if (traceMode !== "stacked") { drawTrace(); return; }
-          traceBox.querySelectorAll(".stacked-plot").forEach((x) => x.classList.toggle("sel", x.dataset.run === r.run));
-          const el = [...traceBox.querySelectorAll(".stacked-plot")].find((x) => x.dataset.run === r.run);
-          if (el) el.scrollIntoView({ block: "nearest", behavior: "smooth" });
-        } },
+        qc.runs.map((r) => h("tr", { class: `clickable${r === sel ? " sel" : ""}`, "data-run": r.run, onclick: () => pickRun(r) },
           h("td", { class: "fname" }, r.run),
           h("td", {}, h("div", { class: "bar-cell" }, h("div", { class: "bar", style: `width:${(100 * r.precursors) / maxPrec}%` }), h("span", {}, r.precursors.toLocaleString()))),
           h("td", {}, r.protein_groups.toLocaleString()),
@@ -2265,8 +2271,19 @@ async function viewInspect(id, rid) {
       if (st.error && !st.ms1) { put(box, head, h("div", { class: "callout bad", style: "margin-top:8px" }, st.error)); return; }
       if (!st.ms1) { put(box, head, wait("Summing spectra…")); return; }
       const win = st.ms2 && st.ms2.window;
+      const inWin = (w) => showAt({ run: st.run, mz0: w[0], mz1: w[1], rt0: st.a, rt1: st.b, iso: 0,
+        label: `isolation window ${w[0].toFixed(1)}–${w[1].toFixed(1)}` });
       const ms1 = st.ms1.spectra ? sticks(st.ms1, "MS1", {
         band: win || null,
+        onContext: (mz, n) => {
+          if (n) {
+            const d = n.x * st.tol * 1e-6;
+            showAt({ run: st.run, mz0: n.x - d, mz1: n.x + d, rt0: st.a, rt1: st.b, iso: 2, label: `m/z ${n.x.toFixed(4)} ± ${st.tol} ppm` });
+            return;
+          }
+          const w = win && mz >= win[0] && mz <= win[1] ? win : st.windows.find(([lo, hi]) => mz >= lo && mz <= hi);
+          if (w) inWin(w); else toast("Right-click a peak, or inside an MS2 isolation window", "warn");
+        },
         onPick: (mz) => {
           const w = st.windows.find(([lo, hi]) => mz >= lo && mz <= hi);
           if (!w) { toast(`m/z ${mz.toFixed(2)} is outside every MS2 isolation window`, "warn"); return; }
@@ -2281,13 +2298,15 @@ async function viewInspect(id, rid) {
       if (st.ms2Loading) ms2 = wait("Summing MS2 spectra…");
       else if (st.ms2Error) ms2 = h("div", { class: "callout bad" }, st.ms2Error);
       else if (!st.windows.length) ms2 = h("div", { class: "muted small" }, "This run has no MS2 spectra.");
-      else if (st.ms2 && st.ms2.spectra) ms2 = h("div", {}, sticks(st.ms2, `MS2 · isolation window ${win[0].toFixed(1)}–${win[1].toFixed(1)}`).el,
+      else if (st.ms2 && st.ms2.spectra) ms2 = h("div", {}, sticks(st.ms2, `MS2 · isolation window ${win[0].toFixed(1)}–${win[1].toFixed(1)}`, { onContext: () => inWin(win) }).el,
         h("div", { class: "muted small" }, note(st.ms2, "MS2")));
       else ms2 = h("div", { class: "muted small" }, "No MS2 spectra for this window in this range.");
       put(box, head,
         ms1 ? ms1.el : null, h("div", { class: "muted small" }, note(st.ms1, "MS1"),
-          st.windows.length ? ". Click a peak to show the MS2 window that isolates it (shaded)." : ""),
-        st.windows.length ? h("div", { class: "row", style: "margin:12px 0 4px" }, h("span", { class: "small" }, "MS2 isolation window"), pick) : null,
+          st.windows.length ? ". Click a peak to show the MS2 window that isolates it (shaded)." : ".",
+          " Right-click a peak (or the MS2 plot / shaded window) to list the precursors and protein groups that could explain it below."),
+        st.windows.length ? h("div", { class: "row", style: "margin:12px 0 4px" }, h("span", { class: "small" }, "MS2 isolation window"), pick,
+          win ? h("button", { class: "small", onclick: () => inWin(win) }, "Precursors in this window") : null) : null,
         ms2);
     }
 
@@ -2318,23 +2337,46 @@ async function viewInspect(id, rid) {
     return self;
   }
 
+  // -- m/z + RT filter (right-click in the summed spectra) -------------------------
+  // {run, mz0, mz1, rt0, rt1, iso, label}: restricts the protein and precursor
+  // lists to what could explain that signal.
+  let at = null;
+  const atBody = () => (at ? { run: at.run, mz0: at.mz0, mz1: at.mz1, rt0: at.rt0, rt1: at.rt1, iso: at.iso } : null);
+  const atChip = () => (at ? h("span", { class: "chip", title: at.iso ? `Also matches a precursor whose 13C isotope (up to M+${at.iso}) falls here` : null },
+    h("b", {}, at.label), ` · ${at.run} · ${at.rt0.toFixed(2)}–${at.rt1.toFixed(2)} min`,
+    h("button", { class: "chip-x", title: "Clear this filter", onclick: clearAt }, "×")) : null);
+  function showAt(a) {
+    at = a;
+    searchProteins();
+    search();
+    protPanel.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  function clearAt() {
+    at = null;
+    searchProteins();
+    search();
+  }
+
   // -- protein groups -----------------------------------------------------------
   const COV_TIP = "Share of peptide bonds explained by a b or y ion matched in the MS2 spectrum nearest the apex";
   let prot = null;  // the selected protein group; restricts the precursor list
   const protTerm = h("input", { type: "search", style: "width:100%", placeholder: "Protein ID, name or gene (blank: most abundant)" });
-  const protResults = h("div"), protDetail = h("div");
+  const protResults = h("div"), protDetail = h("div"), protFilter = h("div");
   const protSort = {}, protRunSort = {};
   protTerm.addEventListener("keydown", (e) => { if (e.key === "Enter") searchProteins(); });
-  put(protPanel, h("h2", {}, "Protein groups"),
+  put(protPanel, h("div", { class: "row between" }, h("h2", {}, "Protein groups"), protFilter),
     h("div", { class: "row" }, h("div", { class: "grow" }, protTerm), h("button", { onclick: searchProteins }, "Search")),
     protResults, protDetail);
 
+  let protSeq = 0;
   async function searchProteins() {
+    const n = ++protSeq;
+    put(protFilter, atChip());
     put(protResults, h("div", { class: "muted small", style: "margin-top:8px" }, h("span", { class: "spinner" }), " Searching…"));
     let r;
-    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "proteins", term: protTerm.value }); }
-    catch (e) { put(protResults, h("div", { class: "callout bad", style: "margin-top:8px" }, e.message)); return; }
-    if (!current(rid)) return;
+    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "proteins", term: protTerm.value, at: atBody() }); }
+    catch (e) { if (n === protSeq) put(protResults, h("div", { class: "callout bad", style: "margin-top:8px" }, e.message)); return; }
+    if (!current(rid) || n !== protSeq) return;
     put(protResults,
       h("div", { class: "muted small", style: "margin:8px 0" }, r.total > r.rows.length ? `Showing ${r.rows.length} of ${r.total.toLocaleString()}` : `${r.total} match${r.total === 1 ? "" : "es"}`),
       r.rows.length ? dataTable({
@@ -2400,24 +2442,27 @@ async function viewInspect(id, rid) {
     h("div", { class: "row" }, h("div", { class: "grow" }, term), h("button", { onclick: search }, "Search")),
     results);
   let searchRuns = [];
+  let searchSeq = 0;
   async function search() {
-    const g = prot;
-    put(filter, g ? h("span", { class: "chip" }, "Protein group ", h("b", { class: "mono" }, g.id || "(none)"), g.genes ? ` (${g.genes})` : "",
-      h("button", { class: "chip-x", title: "Show all precursors", onclick: clearProtein }, "×")) : null);
+    const g = prot, n = ++searchSeq, a = at;
+    put(filter, h("div", { class: "row" }, atChip(), g ? h("span", { class: "chip" }, "Protein group ", h("b", { class: "mono" }, g.id || "(none)"), g.genes ? ` (${g.genes})` : "",
+      h("button", { class: "chip-x", title: "Show all precursors", onclick: clearProtein }, "×")) : null));
     put(results, h("div", { class: "muted small", style: "margin-top:8px" }, h("span", { class: "spinner" }), " Searching…"));
     let r;
-    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "search", term: term.value, protein: g ? g.id : null }); }
-    catch (e) { put(results, h("div", { class: "callout bad", style: "margin-top:8px" }, e.message)); return; }
-    if (!current(rid) || g !== prot) return;
+    try { r = await api("POST", `/api/inspect/${id}/query`, { op: "search", term: term.value, protein: g ? g.id : null, at: atBody() }); }
+    catch (e) { if (n === searchSeq) put(results, h("div", { class: "callout bad", style: "margin-top:8px" }, e.message)); return; }
+    if (!current(rid) || n !== searchSeq) return;
     searchRuns = r.runs;
     put(results,
       h("div", { class: "muted small", style: "margin:8px 0" }, r.total > r.rows.length ? `Showing ${r.rows.length} of ${r.total.toLocaleString()}` : `${r.total} match${r.total === 1 ? "" : "es"}`),
       r.rows.length ? dataTable({
-        state: precSort, rows: r.rows, onPick: (p) => openPrecursor(p), isSel: (p) => cur && cur.p.id === p.id,
+        state: precSort, rows: r.rows, onPick: (p) => openPrecursor(p, a ? a.run : undefined), isSel: (p) => cur && cur.p.id === p.id,
         cols: [
           { key: "modseq", label: "Precursor", fmt: (p) => h("span", { class: "mono" }, p.modseq) },
           { key: "charge", label: "z" },
           { key: "mz", label: "m/z", fmt: (p) => p.mz.toFixed(4) },
+          a ? { key: "iso", label: "Isotope", title: "Which of its isotopes falls at the selected m/z", fmt: (p) => (p.iso ? `M+${p.iso}` : "M") } : null,
+          a ? { key: "rt", label: `RT in ${a.run}`, title: "Apex RT (min) in the run the spectra were summed from", fmt: (p) => (p.rt ?? "—") } : null,
           g ? null : { key: "genes", label: "Genes", fmt: (p) => h("span", { class: "ellipsis", title: p.protein, style: "max-width:200px;display:inline-block" }, p.genes || p.protein) },
           { key: "n_runs", label: "Runs", fmt: (p) => `${p.n_runs}/${r.runs.length}` },
           { key: "best_q", label: "Best q", title: "Best Q.Value over runs", fmt: (p) => fmtQ(p.best_q) },

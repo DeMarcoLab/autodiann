@@ -10,8 +10,11 @@ Cache layout (CACHE = OUT_DIR/inspect):
 Subcommands (results print as one JSON line):
     convert RAW HDF [--cpus N]   Slurm job: convert one raw file
     index REPORT CACHE [--tol P] Slurm job: build index.h5 and qc.json
-    search CACHE TERM [--protein PG]  light: matching precursors
-    proteins CACHE TERM          light: matching protein groups
+    search CACHE TERM [--protein PG] [--at JSON]  light: matching precursors
+    proteins CACHE TERM [--at JSON]   light: matching protein groups
+        --at {"run","mz0","mz1","rt0","rt1","iso"}: only precursors (and their
+        protein groups) whose m/z, or that of one of their first iso 13C
+        isotopes, is in [mz0, mz1] and that eluted in run within [rt0, rt1]
     protein CACHE PG             light: one protein group, per run
     precursor CACHE PREC         light: one precursor, per run
     xic CACHE PREC RUN           light: fragment and MS1 traces in one run
@@ -590,11 +593,61 @@ def _match(g, keys, term):
     return mask
 
 
-def cmd_search(cache, term, protein=None, limit=200):
-    """Precursors matching term, optionally only those of one protein group."""
+ISO = 1.0033548  # 13C - 12C
+
+
+def _at(f, at):
+    """Precursors that could explain a signal in one run.
+
+    at = {run, mz0, mz1, rt0, rt1, iso}: the precursor (or, up to iso, one of
+    its 13C isotopes) has m/z in [mz0, mz1] and was identified in run with an
+    elution (RT.Start..RT.Stop, else its apex) overlapping [rt0, rt1].
+    Returns (mask over precursors, {precursor index: (apex RT, isotope)}).
+    """
+    runs = json.loads(f.attrs["runs"])
+    if at["run"] not in runs:
+        fail("Run %s is not in the report." % at["run"])
+    ri = runs.index(at["run"])
+    p, o = f["prec"], f["obs"]
+    mz, z = p["mz"][:], p["charge"][:].astype(np.float64)
+    iso_of = np.full(len(mz), -1, np.int8)
+    for k in range(int(at.get("iso") or 0), -1, -1):  # prefer the lowest isotope
+        m = mz + k * ISO / np.maximum(z, 1)
+        iso_of[(m >= at["mz0"]) & (m <= at["mz1"])] = k
+    cand = np.flatnonzero(iso_of >= 0)
+    mask = np.zeros(len(mz), bool)
+    info = {}
+    if not len(cand):
+        return mask, info
+    starts, stops = p["obs_start"][:][cand], p["obs_stop"][:][cand]
+    lo, hi = int(starts.min()), int(stops.max())
+    orun = o["run"][lo:hi]
+    ort, ors, ore = o["rt"][lo:hi], o["rt_start"][lo:hi], o["rt_stop"][lo:hi]
+    for i, a, b in zip(cand, starts - lo, stops - lo):
+        j = np.flatnonzero(orun[a:b] == ri)
+        if not len(j):
+            continue
+        j = a + j[0]
+        s0, s1, apex = ors[j], ore[j], ort[j]
+        if not (s0 == s0 and s1 == s1):
+            s0 = s1 = apex
+        if s1 >= at["rt0"] and s0 <= at["rt1"]:
+            mask[i] = True
+            info[int(i)] = (float(apex), int(iso_of[i]))
+    return mask, info
+
+
+def cmd_search(cache, term, protein=None, limit=200, at=None):
+    """Precursors matching term, optionally only those of one protein group
+    and/or those that could explain a signal in one run (see _at)."""
     with _index(cache) as f:
         p = f["prec"]
         mask = _match(p, ("id", "stripped", "genes", "protein"), term)
+        info = {}
+        if at is not None:
+            m, info = _at(f, at)
+            mask &= m
+            limit = 2000
         if protein is not None:
             _need_proteins(f)
             mask &= p["prot"][:] == _find(f["prot/id"], protein, "Protein group %s" % protein)
@@ -615,7 +668,10 @@ def cmd_search(cache, term, protein=None, limit=200):
                  "n_runs": int(nums["n_runs"][j]), "max_quant": num(nums["max_quant"][j]),
                  "med_quant": num(nums["med_quant"][j]), "frag_cov": num(nums["frag_cov"][j], "%.3f")}
                 for j in range(len(idx))]
-        out({"total": total, "rows": rows, "protein": protein,
+        for j, r in enumerate(rows):
+            if int(idx[j]) in info:
+                r["rt"], r["iso"] = round(info[int(idx[j])][0], 3), info[int(idx[j])][1]
+        out({"total": total, "rows": rows, "protein": protein, "at": at,
              "runs": json.loads(f.attrs["runs"])})
 
 
@@ -627,12 +683,19 @@ def _prot_row(g, i, n_runs):
             "frag_cov": num(g["frag_cov"][i], "%.3f")}
 
 
-def cmd_proteins(cache, term, limit=200):
-    """Protein groups matching term (protein ids, names or genes)."""
+def cmd_proteins(cache, term, limit=200, at=None):
+    """Protein groups matching term (protein ids, names or genes), optionally
+    only those with a precursor that could explain a signal (see _at)."""
     with _index(cache) as f:
         _need_proteins(f)
         g = f["prot"]
-        idx = np.flatnonzero(_match(g, ("id", "ids", "names", "genes"), term))
+        mask = _match(g, ("id", "ids", "names", "genes"), term)
+        if at is not None:
+            m, _ = _at(f, at)
+            keep = np.zeros(len(mask), bool)
+            keep[f["prec/prot"][:][m]] = True
+            mask &= keep
+        idx = np.flatnonzero(mask)
         total = int(len(idx))
         mq = np.nan_to_num(g["med_quant"][:][idx], nan=0.0)
         order = np.lexsort((-mq, -g["n_runs"][:][idx]))[:limit]
@@ -1007,11 +1070,16 @@ def main(argv):
         cmd_index(args[0], args[1], float(opts.get("tol", 20)))
         return 0
     tol = float(opts.get("tol", 20))
+    at = None
+    if opts.get("at"):
+        at = json.loads(opts["at"])
+        at = {"run": str(at["run"]), "mz0": float(at["mz0"]), "mz1": float(at["mz1"]),
+              "rt0": float(at["rt0"]), "rt1": float(at["rt1"]), "iso": int(at.get("iso") or 0)}
     try:
         if cmd == "search":
-            cmd_search(args[0], args[1] if len(args) > 1 else "", opts.get("protein"))
+            cmd_search(args[0], args[1] if len(args) > 1 else "", opts.get("protein"), at=at)
         elif cmd == "proteins":
-            cmd_proteins(args[0], args[1] if len(args) > 1 else "")
+            cmd_proteins(args[0], args[1] if len(args) > 1 else "", at=at)
         elif cmd == "protein":
             cmd_protein(args[0], args[1])
         elif cmd == "precursor":

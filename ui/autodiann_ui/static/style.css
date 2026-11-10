@@ -293,9 +293,9 @@ table.data tr.dim td { opacity: .55; }
 .ladder .bond i.b.on { border-color: var(--s1); }
 .ladder .bond i.y.on { border-color: var(--s2); }
 
-.stacked-plots { max-height: 640px; overflow: auto; margin-top: 6px; }
-.stacked-plot { padding: 2px 4px; border-left: 3px solid transparent; }
-.stacked-plot + .stacked-plot { border-top: 1px solid var(--border); }
-.stacked-plot.sel { border-left-color: var(--accent); }
-.stacked-plot .chart-title { font-weight: 500; font-size: 12px; margin: 2px 0 0; }
+.legend .key.clickable { cursor: pointer; }
+.legend .key.clickable:hover { color: var(--text); }
+.legend .key.on { color: var(--text); font-weight: 600; }
+.chart-tip .strong { font-weight: 600; }
+.legend { max-height: 84px; overflow: auto; }
 .toast.warn { border-left-color: var(--warn); }
