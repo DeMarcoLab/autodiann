@@ -697,27 +697,55 @@ async function viewEditor({ runId }, rid) {
         h("div", { class: "grow" }, dirInput),
         h("button", { onclick: async () => {
           const p = await pickPath({ title: "Choose the analysis directory", mode: "dir", start: dirInput.value || "~" });
-          if (p) { dirInput.value = p; loadConf(); }
+          if (p) { dirInput.value = p; loadConf(base); }
         } }, "Browse…"),
         nameInput,
-        h("button", { onclick: () => loadConf() }, "Load")),
+        h("button", { onclick: () => loadConf(), title: "Load the config in this directory (or the template if there is none)" }, "Load"),
+        h("button", { onclick: copyConf, title: "Start from the config of another analysis directory" }, "Copy from…")),
       loadInfo),
     formHost);
   dirInput.addEventListener("keydown", (e) => { if (e.key === "Enter") loadConf(); });
 
   let vals = null;
-  async function loadConf() {
-    const d = dirInput.value.trim().replace(/\/+$/, "");
+  let base = null;  // another analysis's config this one is copied from
+  const currentDir = () => dirInput.value.trim().replace(/\/+$/, "");
+
+  async function copyConf() {
+    const d = currentDir();
+    if (!d.startsWith("/")) { toast("Choose the analysis directory first", "bad"); return; }
+    const p = await pickPath({ title: "Choose a config to copy (e.g. another analysis's autodiann.conf)", mode: "file",
+      start: d.replace(/\/[^/]+$/, "") || "~" });
+    if (p) loadConf(p);
+  }
+
+  async function loadConf(source) {
+    const d = currentDir();
     if (!d.startsWith("/")) { toast("Enter an absolute path for the analysis directory", "bad"); return; }
     dirInput.value = d;
     loadInfo.replaceChildren(h("span", { class: "spinner" }), " Reading config…");
-    const res = await attempt(() => api("POST", "/api/conf/load", { dir: d, conf_name: nameInput.value.trim() }), "Load");
+    const res = await attempt(() => api("POST", "/api/conf/load",
+      { dir: d, conf_name: nameInput.value.trim(), source: source || "" }), "Load");
     if (!res) { loadInfo.replaceChildren(); return; }
+    base = res.source || null;
     vals = { ...defaults, ...res.values };
-    if (!res.exists && vals.OUT_DIR === defaults.OUT_DIR) vals.OUT_DIR = `${d}/diann-result`;
-    loadInfo.replaceChildren(...(res.exists
-      ? ["Editing ", h("code", {}, res.conf), ". Comments and settings not shown here are kept."]
-      : ["No config there yet; starting from the template defaults. It will be saved as ", h("code", {}, res.conf), "."]));
+    const notes = [];
+    if (base) {
+      // Results of the copied analysis must not be overwritten: move an
+      // output directory inside the source analysis to the same place here.
+      const srcDir = base.slice(0, base.lastIndexOf("/")) || "/";
+      const out = vals.OUT_DIR || "";
+      if (srcDir !== d && (out === srcDir || out.startsWith(`${srcDir}/`))) vals.OUT_DIR = d + out.slice(srcDir.length);
+      else if (out.startsWith("/") && srcDir !== d) notes.push(h("div", { class: "callout warn", style: "margin-top:8px" },
+        "OUT_DIR is still ", h("code", {}, out), " from the copied config; change it unless you mean to reuse that output directory."));
+      loadInfo.replaceChildren(h("div", {}, "Copied from ", h("code", {}, base), ". It will be saved as ", h("code", {}, res.conf),
+        res.exists ? " (replacing the config there; the old one is kept as .bak)." : ".",
+        " Comments and settings not shown here are kept."), ...notes);
+    } else {
+      if (!res.exists && vals.OUT_DIR === defaults.OUT_DIR) vals.OUT_DIR = `${d}/diann-result`;
+      loadInfo.replaceChildren(...(res.exists
+        ? ["Editing ", h("code", {}, res.conf), ". Comments and settings not shown here are kept."]
+        : ["No config there yet; starting from the template defaults. It will be saved as ", h("code", {}, res.conf), "."]));
+    }
     drawForm(d);
   }
 
@@ -826,7 +854,7 @@ async function viewEditor({ runId }, rid) {
     };
 
     const busy = (on) => buttons.forEach((b) => (b.disabled = on));
-    const payload = (extra) => ({ dir: d, conf_name: nameInput.value.trim(), values: vals, ...extra });
+    const payload = (extra) => ({ dir: d, conf_name: nameInput.value.trim(), values: vals, base: base || "", ...extra });
 
     async function doValidate() {
       busy(true);
@@ -2876,6 +2904,14 @@ function pickPath({ title, mode, start }) {
       status.textContent = selected || "";
       draw();
     };
+    async function newFolder() {
+      if (!cwd) return;
+      const name = (prompt(`New folder in ${cwd}:`) || "").trim().replace(/^\/+|\/+$/g, "");
+      if (!name) return;
+      if (name === "." || name === ".." || name.split("/").includes("..")) { toast("Not a valid folder name", "bad"); return; }
+      const res = await attempt(() => api("POST", "/api/mkdir", { path: `${cwd === "/" ? "" : cwd}/${name}` }), "New folder");
+      if (res) await go(res.path);
+    }
     pathInput.addEventListener("keydown", (e) => { if (e.key === "Enter") go(pathInput.value.trim() || "~"); });
     hidden.addEventListener("change", draw);
 
@@ -2883,6 +2919,7 @@ function pickPath({ title, mode, start }) {
       h("div", { class: "row" },
         h("button", { class: "small", onclick: () => go(cwd.replace(/\/[^/]+\/?$/, "") || "/") }, "↑ Up"),
         h("button", { class: "small", onclick: () => go("~") }, "Home"),
+        h("button", { class: "small", onclick: newFolder, title: "Create a folder here" }, "New folder"),
         h("div", { class: "grow" }, pathInput),
         h("label", { class: "check small" }, hidden, "hidden")),
       listEl, status);

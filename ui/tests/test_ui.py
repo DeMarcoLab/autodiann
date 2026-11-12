@@ -346,6 +346,34 @@ class EndToEndTest(unittest.TestCase):
         code, runs = self.api("GET", "/api/runs")
         self.assertEqual(len(runs), 1)  # same config -> same run
 
+    def test_05b_mkdir_and_copy_conf(self):
+        new = self.tmp / "new-analysis" / "sub"
+        code, res = self.api("POST", "/api/mkdir", {"path": str(new)})
+        self.assertEqual(code, 200, res)
+        self.assertTrue(new.is_dir())
+        code, res = self.api("POST", "/api/mkdir", {"path": str(new)})
+        self.assertEqual(code, 400)  # already exists
+
+        src = self.tmp / "analysis" / "autodiann.conf"
+        code, res = self.api("POST", "/api/conf/load",
+                             {"dir": str(new), "source": str(src)})
+        self.assertEqual(code, 200, res)
+        self.assertFalse(res["exists"])
+        self.assertEqual(res["source"], str(src))
+        self.assertEqual(res["values"]["TOTAL_FILES_EXPECTED"], "10")
+        values = dict(res["values"], OUT_DIR=f"{new}/out")
+        code, res = self.api("POST", "/api/submit", {"dir": str(new), "values": values,
+                                                     "base": str(src), "submit": False})
+        self.assertTrue(res["saved"], res)
+        text = (new / "autodiann.conf").read_text()
+        self.assertIn("# my note", text)  # comments of the copied config kept
+        self.assertIn(f"OUT_DIR={new}/out", text)
+        self.assertNotIn(f"OUT_DIR={self.tmp}/analysis/out", text)
+        self.assertIn(f"OUT_DIR={self.tmp}/analysis/out", src.read_text())  # source untouched
+        code, res = self.api("POST", "/api/conf/load",
+                             {"dir": str(new), "source": f"{self.tmp}/nope.conf"})
+        self.assertEqual(code, 400)
+
     def test_06_discover(self):
         (self.stubs / "discover.txt").write_text(f"888|RUNNING|{self.tmp}/analysis\n")
         code, found = self.api("POST", "/api/runs/discover")

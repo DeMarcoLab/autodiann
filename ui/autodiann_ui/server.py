@@ -148,8 +148,17 @@ class App:
                 r["id"], summary=s, job_id=s["job_id"] or r.get("job_id", ""))))
         return out
 
-    def conf_text(self, remote, conf_path, values):
-        base = remote.read_file(conf_path)
+    def conf_text(self, remote, conf_path, values, base_path=None):
+        """Config text to write at conf_path: values rendered over base_path
+        (a config copied from elsewhere) if given, else the existing file,
+        else the template."""
+        base = None
+        if base_path:
+            base = remote.read_file(base_path)
+            if base is None:
+                raise ValueError(f"{base_path} no longer exists.")
+        if base is None:
+            base = remote.read_file(conf_path)
         if base is None:
             base = remote.template_text()
         return conffile.render(self.migrate(base), values)
@@ -256,11 +265,35 @@ def ls(app, body, query):
     return app.remote().listdir(query.get("path", ["~"])[0])
 
 
+@route("POST", "/api/mkdir")
+def mkdir(app, body, query):
+    path = (body.get("path") or "").strip()
+    if not path.startswith(("/", "~")):
+        raise ValueError("The new folder must be an absolute path.")
+    return app.remote().mkdir(path)
+
+
+def _base_path(body):
+    src = (body.get("base") or "").strip()
+    if src and not src.startswith("/"):
+        raise ValueError("The config to copy must be an absolute path.")
+    return src or None
+
+
 @route("POST", "/api/conf/load")
 def conf_load(app, body, query):
+    """Values of the config in the analysis directory, or (with "source") of
+    another config to copy from."""
     _, _, path = _conf_path(body)
-    text = app.remote().read_file(path)
-    return {"conf": path, "exists": text is not None,
+    remote = app.remote()
+    src = _base_path({"base": body.get("source")})
+    text = remote.read_file(path)
+    exists = text is not None
+    if src:
+        text = remote.read_file(src)
+        if text is None:
+            raise ValueError(f"{src} does not exist.")
+    return {"conf": path, "source": src, "exists": exists,
             "values": conffile.parse(app.migrate(text)) if text is not None else {}}
 
 
@@ -268,14 +301,14 @@ def conf_load(app, body, query):
 def validate(app, body, query):
     d, _, path = _conf_path(body)
     remote = app.remote()
-    return remote.validate(d, app.conf_text(remote, path, body.get("values") or {}))
+    return remote.validate(d, app.conf_text(remote, path, body.get("values") or {}, _base_path(body)))
 
 
 @route("POST", "/api/submit")
 def submit(app, body, query):
     d, name, path = _conf_path(body)
     remote = app.remote()
-    text = app.conf_text(remote, path, body.get("values") or {})
+    text = app.conf_text(remote, path, body.get("values") or {}, _base_path(body))
     res = remote.save_and_submit(d, name, text, bool(body.get("submit")))
     if res["saved"]:
         r = app.store.add_run(app.profile()["name"], path, res["out_dir"], res["job_id"])

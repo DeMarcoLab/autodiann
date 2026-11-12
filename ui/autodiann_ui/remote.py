@@ -181,6 +181,26 @@ PYEOF
             raise_remote(f"could not list {path}", out, err)
         return data
 
+    def mkdir(self, path):
+        """Create a remote directory (and parents); returns its absolute path."""
+        rc, out, err = self._run(f'''
+python3 - {quote(path)} <<'PYEOF'
+import json, os, sys
+p = os.path.abspath(os.path.expanduser(sys.argv[1]))
+try:
+    os.makedirs(p)
+    print(json.dumps({{"path": p}}))
+except OSError as ex:
+    print(json.dumps({{"path": p, "error": ex.strerror or str(ex)}}))
+PYEOF
+''')
+        data = _json_or(_text(out))
+        if data is None:
+            raise_remote(f"could not create {path}", out, err)
+        if data.get("error"):
+            raise ValueError(f"Could not create {data['path']}: {data['error']}")
+        return data
+
     # -- configure and submit ------------------------------------------------
 
     def validate(self, analysis_dir, text):
