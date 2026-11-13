@@ -51,6 +51,10 @@ def load_options():
     return m
 
 
+def nodes_of(cfg, step):
+    return [k for k, n in cfg["nodes"].items() if n["step"] == step]
+
+
 @unittest.skipUnless(OPTIONS.exists(), "proteomeio (with options.py) not next to autodiann")
 class ConfigTest(unittest.TestCase):
     def setUp(self):
@@ -59,20 +63,26 @@ class ConfigTest(unittest.TestCase):
 
     def test_run_args(self):
         self.assertEqual(pio.run_args({}), [])
-        self.assertEqual(pio.run_args({"stages": ["qc", "dea"]}), ["--stages", "qc,dea"])
-        self.assertEqual(pio.run_args({"through": "features", "force": True}),
-                         ["--through", "features", "--force"])
+        self.assertEqual(pio.run_args({"nodes": ["n5", "p2"]}), ["--nodes", "n5,p2"])
+        self.assertEqual(pio.run_args({"through": "n7", "force": True}),
+                         ["--through", "n7", "--force"])
+        self.assertEqual(pio.run_args({"stages": ["run_cut"], "adapt": True}),
+                         ["--stages", "run_cut", "--adapt"])
         with self.assertRaises(ValueError):
-            pio.run_args({"stages": ["qc; rm -rf /"]})
+            pio.run_args({"nodes": ["n1; rm -rf /"]})
 
     def test_default_config_resolves(self):
         cfg = pio.default_config(self.spec, "/r/report.parquet",
                                  [{"run": "a", "include": True, "batch": "all",
                                    "condition": "ctrl", "time": None}])
-        res = self.opt.resolve(cfg)
-        self.assertEqual(res["stages"]["qc"]["samples"][0]["condition"], "ctrl")
+        tree = self.opt.resolve(cfg)
+        smp = tree["nodes"][nodes_of(cfg, "samples")[0]]
+        self.assertEqual(smp["params"]["samples"][0]["condition"], "ctrl")
+        self.assertEqual(pio.report_of(cfg), "/r/report.parquet")
         with self.assertRaises(ValueError):
             self.opt.resolve(pio.default_config(self.spec, ""))  # no report
+        mx = pio.default_config(self.spec, "/r/report.parquet", multiplexed=True)
+        self.assertTrue(nodes_of(mx, "channel_split"))
 
     def test_legacy_config(self):
         old = {"report": "/r/report.parquet",
@@ -83,37 +93,39 @@ class ConfigTest(unittest.TestCase):
                           "run_cut": "gmm", "recompute": True},
                "samples": [{"run": "a", "include": True, "batch": "all", "condition": "ctrl"},
                            {"run": "b", "include": True, "batch": "all", "condition": "trt"}]}
-        cfg = pio.config_from_legacy(old, self.spec)
-        res = self.opt.resolve(cfg)["stages"]
-        self.assertEqual(res["load"]["contam_keywords"], self.opt.DEFAULT_CONTAM_KEYWORDS)
-        self.assertFalse(res["load"]["remove_contaminants"])
-        self.assertEqual(res["features"]["feature_cut_mode"], "none")
-        self.assertEqual(res["qc"]["min_proteins_per_run"], 500)
-        self.assertEqual(res["qc"]["run_cut"], "gmm")
-        self.assertEqual(res["dea"]["reference_condition"], "ctrl")
-        self.assertEqual(res["dea"]["channel_contrasts"], ["within", "between"])
-        self.assertEqual((res["go"]["pval_thresh"], res["turnover"]["pval_thresh"]), (0.05, 0.05))
-        self.assertFalse(cfg["enabled"]["go"])
-        self.assertEqual([s["run"] for s in res["qc"]["samples"]], ["a", "b"])
+        v1 = pio.config_from_legacy(old)
+        self.assertTrue(pio.is_v1(v1))
+        cfg = self.opt.migrate_v1(v1, multiplexed=False)
+        tree = self.opt.resolve(cfg)["nodes"]
+        n = lambda step: tree[nodes_of(cfg, step)[0]]  # noqa: E731
+        self.assertEqual(n("read")["params"]["contam_keywords"], self.opt.DEFAULT_CONTAM_KEYWORDS)
+        self.assertTrue(n("contaminants")["skip"])
+        self.assertTrue(n("feature_cut")["skip"])
+        self.assertEqual(n("run_filter")["params"]["min_proteins_per_run"], 500)
+        self.assertEqual(n("run_cut")["params"]["run_cut"], "gmm")
+        self.assertFalse(n("run_cut")["skip"])
+        self.assertEqual(n("de_fit")["params"]["reference_condition"], "ctrl")
+        self.assertEqual(n("de_fit")["params"]["channel_contrasts"], ["within", "between"])
+        self.assertEqual(n("enrich")["params"]["pval_thresh"], 0.05)
+        self.assertTrue(n("enrich")["skip"])
+        self.assertEqual([s["run"] for s in n("samples")["params"]["samples"]], ["a", "b"])
 
     def test_keys_and_staleness(self):
         opt = self.opt
         cfg = pio.default_config(self.spec, "/r/report.parquet")
         k1 = opt.keys(opt.resolve(cfg))
-        cfg["stages"]["qc"]["run_cut"] = "smooth-min"
+        rc = nodes_of(cfg, "run_cut")[0]
+        cfg["nodes"][rc].update(skip=False, params={"run_cut": "gmm"})
         k2 = opt.keys(opt.resolve(cfg))
-        same = [s for s in opt.STAGE_IDS if k1[s] == k2[s]]
-        # load and the stages that do not read qc keep their keys.
-        self.assertEqual(same, ["load"])
-        cfg["stages"]["explore"]["mds_top"] = 200
-        k3 = opt.keys(opt.resolve(cfg))
-        self.assertEqual([s for s in opt.STAGE_IDS if k2[s] != k3[s]], ["explore"])
-        self.assertEqual(opt.upstream_closure(["go"]), ["load", "qc", "features", "quant", "dea", "go"])
+        changed = {x for x in k1 if k1[x] != k2[x]}
+        self.assertTrue(changed <= set(opt.subtree(cfg, rc)))
+        self.assertIn(nodes_of(cfg, "quant")[0], changed)
+        self.assertNotIn(nodes_of(cfg, "samples")[0], changed)
 
 
 # A stand-in for proteomeio's process.py: "run" follows the real runner's
-# plan (options.upstream_closure, stage keys) and writes stage records and a
-# plot per stage.
+# plan (options.upstream_closure on the resolved tree, node keys) and writes
+# node records and a plot per node.
 FAKE_PROCESS = r'''
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -121,35 +133,49 @@ import options as opt
 args = sys.argv[1:]
 assert args[0] == "run", args
 out = args[1]
-stages = args[args.index("--stages") + 1].split(",") if "--stages" in args else None
-through = args[args.index("--through") + 1] if "--through" in args else None
+arg = lambda name: args[args.index(name) + 1].split(",") if name in args else None
+nodes, through = arg("--nodes"), (arg("--through") or [None])[0]
 json.dump(args, open(os.path.join(out, "argv.json"), "w"))
 if os.environ.get("FAKE_FAIL"):
     print("Traceback: something broke", file=sys.stderr)
     sys.exit(1)
-res = opt.resolve(opt.read_json(os.path.join(out, "analysis.json")))
-keys = opt.keys(res)
-targets = stages or (opt.STAGE_IDS[:opt.STAGE_IDS.index(through) + 1] if through else opt.STAGE_IDS)
-for sid in opt.upstream_closure(targets):
-    if not opt.applicable(sid, res["enabled"], False)[0]:
+cfg = opt.read_json(os.path.join(out, "analysis.json"))
+tree, keys, _ = opt.resolved_tree(out, cfg)
+tn = tree["nodes"]
+plots = lambda nid: [c for c in tn[nid]["children"] if tn[c]["kind"] == "plot"]
+if nodes:
+    targets = [x for n in nodes for x in [n] + plots(n)]
+elif through:
+    targets = [through] + plots(through)
+else:
+    targets = list(tree["order"])
+idx_path = os.path.join(out, "nodes", "index.json")
+os.makedirs(os.path.dirname(idx_path), exist_ok=True)
+index = opt.read_json(idx_path) or {}
+for nid in opt.upstream_closure(tree, targets):
+    n = tn[nid]
+    if not n["active"] or not keys[nid]:
         continue
-    rec = opt.record(out, sid)
-    if rec and rec["key"] == keys[sid] and sid not in (stages or []):
-        print(f"[stage {sid}] current")
+    d = opt.node_dir(out, n["step"], keys[nid])
+    if os.path.exists(os.path.join(d, "stage.json")) and nid not in (nodes or []):
+        print(f"[node {nid} {n['step']}] current")
+        index[nid] = {"step": n["step"], "key": keys[nid]}
         continue
-    d = opt.stage_dir(out, sid)
+    print(f"[node {nid} {n['step']}] running")
+    print(f"  working on {nid}")
     os.makedirs(d, exist_ok=True)
-    open(os.path.join(d, sid + ".png"), "wb").write(b"PNGDATA")
+    open(os.path.join(d, "plot.png"), "wb").write(b"PNGDATA")
     open(os.path.join(d, "runs.csv"), "w").write("Run,kept\nctrl_1,True\n")
     opt.write_json(os.path.join(d, "stage.json"), {
-        "stage": sid, "key": keys[sid], "params": res["stages"][sid],
-        "deps": {x: keys[x] for x in opt.stage(sid)["deps"]},
+        "node": nid, "step": n["step"], "key": keys[nid], "params": n["params"],
+        "reads": {a: (keys[p] if p else None) for a, p in n["providers"].items()},
         "finished": "2026-01-01T00:00:00+0000", "seconds": 1,
-        "summary": {"multiplexed": False, "branches": ["main"]} if sid == "load" else {},
-        "manifest": {"plots": [{"file": sid + ".png", "title": sid, "caption": "", "branch": ""}],
-                     "tables": [{"file": "runs.csv", "title": "runs", "caption": "",
-                                 "branch": "", "rows": 1}]}})
-    print(f"[stage {sid}] done in 1 s")
+        "summary": {"multiplexed": False} if n["step"] == "read" else {},
+        "manifest": {"plots": [{"file": "plot.png", "title": n["step"], "caption": ""}],
+                     "tables": [{"file": "runs.csv", "title": "runs", "caption": "", "rows": 1}]}})
+    index[nid] = {"step": n["step"], "key": keys[nid]}
+    opt.write_json(idx_path, index)
+    print(f"[node {nid} {n['step']}] done in 1 s")
 print("Done.")
 '''
 
@@ -187,15 +213,17 @@ class JobScriptTest(unittest.TestCase):
         report = self.tmp / "report.parquet"
         report.write_text("x")
         spec = json.loads(json.dumps(load_options().describe()))
-        (self.out / "analysis.json").write_text(json.dumps(pio.default_config(spec, str(report))))
+        self.cfg = pio.default_config(spec, str(report))
+        (self.out / "analysis.json").write_text(json.dumps(self.cfg))
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def run_job(self, extra_env=None, run=None):
+        qc = nodes_of(self.cfg, "qc_matrix")[0]
         spec = {"name": "My analysis!", "out_dir": str(self.out),
                 "proteomeio_dir": str(self.pio_dir), "env_path": str(self.env),
-                "args": pio.run_args(run or {"through": "qc"}), "resources": {"cpus": "4"}}
+                "args": pio.run_args(run or {"through": qc}), "resources": {"cpus": "4"}}
         script = pio.job_script(spec)
         self.assertIn("#SBATCH --job-name=pio-My_analysis", script)
         self.assertIn("#SBATCH --cpus-per-task=4", script)
@@ -213,11 +241,12 @@ class JobScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((status["state"], status["job_id"], status["exit_code"]), ("done", "4321", 0))
         argv = json.loads((self.out / "argv.json").read_text())
-        self.assertEqual(argv[:4], ["run", str(self.out), "--through", "qc"])
+        qc = nodes_of(self.cfg, "qc_matrix")[0]
+        self.assertEqual(argv[:4], ["run", str(self.out), "--through", qc])
         self.assertEqual(argv[argv.index("--rscript") + 1], str(self.env / "bin" / "Rscript"))
-        self.assertIn("[stage qc] done", r.stdout)
-        self.assertTrue((self.out / "stages" / "qc" / "stage.json").exists())
-        self.assertFalse((self.out / "stages" / "features").exists())
+        self.assertIn(f"[node {qc} qc_matrix] done", r.stdout)
+        self.assertTrue(list((self.out / "nodes" / "qc_matrix").glob("*/stage.json")))
+        self.assertFalse((self.out / "nodes" / "feature_cut").exists())
 
     def test_failure_and_missing_r(self):
         r, status = self.run_job({"FAKE_FAIL": "1"})
@@ -303,13 +332,17 @@ class PioEndToEndTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def states(self, a):
-        return {s["id"]: s["state"] for s in a["status"]["stages"]}
+        return {s["id"]: s["state"] for s in a["status"]["nodes"]}
+
+    def node(self, a, nid):
+        return next(s for s in a["status"]["nodes"] if s["id"] == nid)
 
     def test_flow(self):
         code, specs = self.api("GET", "/api/pio/spec")
         self.assertEqual(code, 200, specs)
         spec = specs["spec"]
-        self.assertEqual([s["id"] for s in spec["stages"]][:3], ["load", "qc", "features"])
+        self.assertEqual([s["id"] for s in spec["steps"]][:2], ["read", "channel_norm"])
+        self.assertIn("labelfree", spec["templates"])
 
         code, env = self.api("POST", "/api/pio/check")
         self.assertEqual((code, env["problems"]), (200, []), env)
@@ -323,31 +356,36 @@ class PioEndToEndTest(unittest.TestCase):
         samples = [{"run": r, "include": not r.startswith("Buffer"), "batch": "all",
                     "condition": r.split("_")[0], "time": None} for r in runs["runs"]]
         config = pio.default_config(spec, str(self.report), samples)
-        config["enabled"]["go"] = False
+        enr = nodes_of(config, "enrich")[0]
+        config["nodes"][enr]["skip"] = True
         body = {"name": "a1", "out_dir": str(out), "config": config, "resources": {"cpus": "2"}}
+        smp = nodes_of(config, "samples")[0]
+        rf = nodes_of(config, "run_filter")[0]
+        qc = nodes_of(config, "qc_matrix")[0]
+        quant = nodes_of(config, "quant")[0]
 
         # An invalid config is refused before anything is written.
         bad = json.loads(json.dumps(body))
-        bad["config"]["stages"]["qc"]["min_proteins_per_run"] = "lots"
+        bad["config"]["nodes"][rf]["params"] = {"min_proteins_per_run": "lots"}
         code, err = self.api("POST", "/api/pio/save", bad)
         self.assertEqual(code, 400)
         self.assertIn("min_proteins_per_run", err["error"])
         self.assertFalse((out / "analysis.json").exists())
 
-        # Saving writes the settings; every stage is "missing" (go is off).
+        # Saving writes the settings; every node is "missing" (enrich skipped).
         code, a = self.api("POST", "/api/pio/save", body)
         self.assertEqual(code, 200, a)
-        self.assertEqual(json.loads((out / "analysis.json").read_text())["stages"]["qc"]["samples"],
-                         samples)
+        saved = json.loads((out / "analysis.json").read_text())
+        self.assertEqual(saved["nodes"][smp]["params"]["samples"], samples)
         self.assertEqual(json.loads((out / pio.UI_FILE).read_text())["name"], "a1")
         st = self.states(a)
-        self.assertEqual((st["load"], st["dea"], st["go"]), ("missing", "missing", "off"))
+        self.assertEqual((st["n1"], st[quant], st[enr]), ("missing", "missing", "skipped"))
 
-        # Run QC only: load runs first (it is stale), the rest stays missing.
-        code, a = self.api("POST", "/api/pio/submit", dict(body, run={"stages": ["qc"]}))
+        # Run the QC matrix only: what it reads runs first, the rest stays missing.
+        code, a = self.api("POST", "/api/pio/submit", dict(body, run={"nodes": [qc]}))
         self.assertEqual(code, 200, a)
         self.assertEqual(a["job_id"], "555")
-        self.assertIn("--stages qc", (out / "proteomeio_job.sh").read_text().replace("'", ""))
+        self.assertIn(f"--nodes {qc}", (out / "proteomeio_job.sh").read_text().replace("'", ""))
         self.assertIn(str(out), (self.stubs / "sbatch.log").read_text())
 
         # A second run while the job is queued is refused.
@@ -357,48 +395,100 @@ class PioEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 502)
         self.assertIn("still running", err["error"])
         self.assertEqual((out / "proteomeio_job.sh").read_text(), job)  # left as submitted
+        # ... and so is deleting outputs.
+        code, err = self.api("POST", f"/api/pio/{a['id']}/gc", {})
+        self.assertEqual(code, 502)
+        self.assertIn("running", err["error"])
 
         self.run_job(out)
         code, a = self.api("GET", f"/api/pio/{a['id']}")
         self.assertEqual(a["status"]["state"], "done", a["status"])
         st = self.states(a)
-        self.assertEqual((st["load"], st["qc"], st["features"]), ("current", "current", "missing"))
-        qc = next(s for s in a["status"]["stages"] if s["id"] == "qc")
-        self.assertEqual(qc["record"]["manifest"]["plots"][0]["file"], "qc.png")
-        self.assertNotIn("params", qc["record"])  # not kept in the UI's state file
-        self.assertIn("[stage qc] done", "\n".join(a["status"]["progress"]))
+        self.assertEqual((st["n1"], st[qc], st[quant]), ("current", "current", "missing"))
+        rec = self.node(a, qc)["record"]
+        self.assertEqual(rec["manifest"]["plots"][0]["file"], "plot.png")
+        self.assertNotIn("params", rec)  # not kept in the UI's state file
+        self.assertTrue(self.node(a, qc)["dir"].startswith("nodes/qc_matrix/"))
+        self.assertIn(f"[node {qc} qc_matrix] done", (out / "proteomeio_555.log").read_text())
+        self.assertIn("Done.", "\n".join(a["status"]["progress"]))
 
-        # Changing a run-QC setting makes qc stale (and says why); load stays current.
-        body["config"]["stages"]["qc"]["run_cut"] = "gmm"
+        # The log of one node.
+        code, lg = self.api("GET", f"/api/pio/{a['id']}/nodelog?node={rf}")
+        self.assertEqual(code, 200, lg)
+        self.assertIn(f"working on {rf}", lg["text"])
+        self.assertNotIn(f"working on {qc}", lg["text"])
+
+        # Changing the run filter makes it stale (and says why); upstream stays current.
+        body["config"]["nodes"][rf]["params"] = {"min_proteins_per_run": 900}
         code, a = self.api("POST", "/api/pio/save", body)
-        qc = next(s for s in a["status"]["stages"] if s["id"] == "qc")
-        self.assertEqual((qc["state"], qc["changed"]), ("stale", ["run_cut"]))
-        self.assertEqual(self.states(a)["load"], "current")
+        self.assertEqual((self.node(a, rf)["state"], self.node(a, rf)["changed"]),
+                         ("stale", ["min_proteins_per_run"]))
+        self.assertEqual(self.states(a)[smp], "current")
 
-        # Everything stale runs; qc is redone, load is not.
+        # A fork: a second run filter beside the first, with its own chain.
+        cfg = body["config"]
+        opt = load_options()
+        new = opt.fork(cfg, rf, params={"min_proteins_per_run": 50})
         code, a = self.api("POST", "/api/pio/submit", dict(body, run={}))
+        self.assertEqual(code, 200, a)
         self.run_job(out)
         log = (out / "proteomeio_555.log").read_text()
-        self.assertIn("[stage load] current", log)
-        self.assertIn("[stage qc] done", log)
+        self.assertIn(f"[node {smp} samples] current", log)
+        self.assertIn(f"[node {new} run_filter] done", log)
         code, a = self.api("GET", f"/api/pio/{a['id']}")
         st = self.states(a)
-        self.assertTrue(all(v in ("current", "off", "n/a") for v in st.values()), st)
+        self.assertTrue(all(v in ("current", "skipped", "n/a") for v in st.values()), st)
+        branch_dir = self.node(a, new)["dir"]
 
-        # Stage plots are served with the token in the URL (img tags send no headers).
-        path = f"/api/file?path={out}/stages/qc/qc.png"
+        # Delete the branch: saved without it, then gc removes its outputs only.
+        opt.remove(cfg, new)
+        code, a = self.api("POST", "/api/pio/save", body)
+        code, a = self.api("POST", f"/api/pio/{a['id']}/gc", {})
+        self.assertEqual(code, 200, a)
+        self.assertIn(branch_dir, a["removed"])
+        self.assertFalse((out / branch_dir).exists())
+        self.assertTrue((out / self.node(a, rf)["dir"]).exists())
+
+        # Node plots are served with the token in the URL (img tags send no headers).
+        path = f"/api/file?path={out}/{self.node(a, qc)['dir']}/plot.png"
         self.assertEqual(self.api("GET", path, raw=True, token=False)[0], 401)
         code, data = self.api("GET", f"{path}&token={self.store.data['token']}", raw=True, token=False)
         self.assertEqual((code, data), (200, b"PNGDATA"))
         self.assertEqual(self.api("GET", "/api/file?path=/etc/passwd")[0], 400)
 
         code, lg = self.api("GET", f"/api/pio/{a['id']}/log?offset=-1")
-        self.assertIn("[stage qc]", lg["text"])
+        self.assertIn("[node ", lg["text"])
 
         # Opening the folder gives back the same analysis and settings.
         code, b = self.api("POST", "/api/pio/load", {"out_dir": str(out)})
         self.assertEqual((code, b["id"], b["params"]["name"]), (200, a["id"], "a1"))
-        self.assertEqual(b["params"]["config"]["stages"]["qc"]["run_cut"], "gmm")
+        self.assertEqual(b["params"]["config"]["nodes"][rf]["params"]["min_proteins_per_run"], 900)
+
+    def test_open_version1_folder(self):
+        out = self.tmp / "v1"
+        (out / "stages" / "load").mkdir(parents=True)
+        (out / "stages" / "load" / "stage.json").write_text(json.dumps(
+            {"summary": {"multiplexed": False}}))
+        (out / "analysis.json").write_text(json.dumps({
+            "version": 1, "stages": {"load": {"report": str(self.report)},
+                                     "qc": {"run_cut": "gmm"}},
+            "enabled": {"go": False}}))
+        (out / pio.UI_FILE).write_text(json.dumps({"name": "v1"}))
+        code, a = self.api("POST", "/api/pio/load", {"out_dir": str(out)})
+        self.assertEqual(code, 200, a)
+        cfg = a["params"]["config"]
+        rc = nodes_of(cfg, "run_cut")[0]
+        self.assertEqual(cfg["nodes"][rc]["params"]["run_cut"], "gmm")
+        # The folder still holds the version-1 config until saved; its old
+        # stage outputs are listed.
+        self.assertEqual(a["status"]["version"], 1)
+        code, a = self.api("POST", "/api/pio/save", {"name": "v1", "out_dir": str(out),
+                                                     "config": cfg})
+        self.assertEqual(code, 200, a)
+        self.assertEqual(a["status"]["legacy"], ["load"])
+        code, a = self.api("POST", f"/api/pio/{a['id']}/gc", {"legacy": True})
+        self.assertEqual(code, 200, a)
+        self.assertFalse((out / "stages").exists())
 
     def test_open_legacy_folder(self):
         out = self.tmp / "legacy"
@@ -409,9 +499,10 @@ class PioEndToEndTest(unittest.TestCase):
         code, a = self.api("POST", "/api/pio/load", {"out_dir": str(out)})
         self.assertEqual(code, 200, a)
         cfg = a["params"]["config"]
-        self.assertEqual(cfg["stages"]["qc"]["min_proteins_per_run"], "100")
-        self.assertFalse(cfg["enabled"]["go"])
-        # Nothing is written until it is saved, so there is no stage status yet.
+        rf = nodes_of(cfg, "run_filter")[0]
+        self.assertEqual(cfg["nodes"][rf]["params"]["min_proteins_per_run"], "100")
+        self.assertTrue(cfg["nodes"][nodes_of(cfg, "enrich")[0]]["skip"])
+        # Nothing is written until it is saved, so there is no node status yet.
         self.assertEqual(self.states(a), {})
         self.assertIn("no analysis.json", a["status"]["stage_error"])
         self.assertFalse((out / "analysis.json").exists())
@@ -430,8 +521,9 @@ class PioEndToEndTest(unittest.TestCase):
         code, got = self.api("GET", f"/api/pio/{aid}")
         self.assertEqual(got["status"]["state"], "waiting")
         cfg = json.loads((out / "analysis.json").read_text())
-        self.assertEqual(cfg["stages"]["load"]["report"], str(run_out / "final" / "report.parquet"))
-        self.assertIsNone(cfg["stages"]["qc"]["samples"])
+        self.assertEqual(pio.report_of(cfg), str(run_out / "final" / "report.parquet"))
+        self.assertNotIn("samples", cfg["nodes"][nodes_of(cfg, "samples")[0]]["params"])
+        self.assertIn("--adapt", (out / "proteomeio_job.sh").read_text())
         hooks = list((run_out / ".autodiann_state" / "on_done").glob("proteomeio-*.sh"))
         self.assertEqual(len(hooks), 1)
 
@@ -451,7 +543,7 @@ class PioEndToEndTest(unittest.TestCase):
             self.assertIn("conda env 'no-such-env' not found", env["problems"])
             code, err = self.api("POST", "/api/pio/submit", {
                 "name": "x", "out_dir": str(self.tmp / "x"),
-                "config": {"stages": {"load": {"report": str(self.report)}}}})
+                "config": pio.default_config(load_options().describe(), str(self.report))})
             self.assertEqual(code, 400)
             self.assertIn("not ready", err["error"])
         finally:
@@ -479,7 +571,7 @@ class ProteomeioCliTest(unittest.TestCase):
             r = subprocess.run([py, str(proc), "check", str(tmp)], capture_output=True, text=True)
             self.assertEqual(r.stdout.strip(), "ok", r.stderr)
             r = subprocess.run([py, str(proc), "status", str(tmp)], capture_output=True, text=True)
-            self.assertEqual({s["state"] for s in json.loads(r.stdout)["stages"]},
-                             {"missing", "off"})
+            self.assertEqual({s["state"] for s in json.loads(r.stdout)["nodes"]},
+                             {"missing", "skipped"})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

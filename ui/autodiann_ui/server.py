@@ -329,11 +329,12 @@ def _schedule_follow_ups(app, run, follow, values):
         try:
             aname = f"{name}-{time.strftime('%Y-%m-%d')}"
             config = pio.default_config(_pio_spec(app), report)
-            config["enabled"]["turnover"] = False
             params = {"name": aname, "run_id": run["id"],
                       "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
                       "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
-            prem, spec = _pio_job(app, params, {})
+            # The report does not exist yet: switch to the multiplexed workflow
+            # if it turns out to be multiplexed.
+            prem, spec = _pio_job(app, params, {"adapt": True})
             prem.schedule(spec, _pio_ui(params), config, run["out_dir"])
             a = app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
                                        report=report, run_id=run["id"], job_id="", params=params)
@@ -522,7 +523,7 @@ def _pio_spec(app, reload=False):
 
 
 def _report(params):
-    return ((params.get("config") or {}).get("stages") or {}).get("load", {}).get("report", "")
+    return pio.report_of(params.get("config"))
 
 
 def _analysis_dict(a):
@@ -563,7 +564,9 @@ def _pio_params(body):
         raise ValueError("The output folder must be an absolute path.")
     if not isinstance(config, dict):
         raise ValueError("No analysis settings were sent.")
-    if not _report(config and {"config": config}).startswith("/"):
+    if pio.is_v1(config) or not isinstance(config.get("nodes"), dict):
+        raise ValueError("The analysis settings are in an old format; reopen the analysis.")
+    if not pio.report_of(config).startswith("/"):
         raise ValueError("The report must be an absolute path.")
     return {"name": name, "out_dir": out_dir, "run_id": body.get("run_id") or "",
             "resources": body.get("resources") or {}, "config": config}
@@ -619,12 +622,15 @@ def pio_load(app, body, query):
     out_dir = (body.get("out_dir") or "").strip().rstrip("/")
     if not out_dir.startswith("/"):
         raise ValueError("Give the absolute path of the analysis folder.")
-    saved = _pio(app).load(out_dir)
+    prem = _pio(app)
+    saved = prem.load(out_dir)
     ui, config = saved["ui"] or {}, saved["config"]
     if config is None and ui.get("values") is not None:
-        config = pio.config_from_legacy(ui, _pio_spec(app))
+        config = pio.config_from_legacy(ui)
     if config is None:
         raise ValueError(f"No saved analysis ({pio.CONFIG_FILE}) in {out_dir}")
+    if pio.is_v1(config):
+        config = prem.migrate(out_dir, config)
     params = {"name": ui.get("name") or out_dir.rsplit("/", 1)[-1], "out_dir": out_dir,
               "run_id": ui.get("run_id") or "", "resources": ui.get("resources") or {},
               "config": config}
@@ -651,9 +657,13 @@ def pio_submit(app, body, query):
 def pio_get(app, body, query, aid):
     a = app.store.analysis(aid)
     p = a.get("params") or {}
-    if "config" not in p and p.get("values") is not None:
-        # Saved by the module-based UI: show it in the staged form.
-        p = dict(p, config=pio.config_from_legacy(p, _pio_spec(app)))
+    old = p.get("config")
+    if old is None and p.get("values") is not None:
+        old = pio.config_from_legacy(p)  # saved by the module-based UI
+    if old is not None and pio.is_v1(old):
+        # Saved as stages: convert to the tree (outputs of the old stages stay
+        # in stages/ until deleted; the tree's nodes start as not run).
+        p = dict(p, config=_pio(app, a["profile"]).migrate(a["out_dir"], old), converted=True)
         a = app.store.update_analysis(aid, params=p)
     return _analysis_dict(a) if query.get("cached") else _refresh_analysis(app, a)
 
@@ -671,6 +681,49 @@ def pio_cancel(app, body, query, aid):
 def pio_forget(app, body, query, aid):
     app.store.delete_analysis(aid)
     return {}
+
+
+@route("POST", "/api/pio/([0-9a-f]+)/gc")
+def pio_gc(app, body, query, aid):
+    """Delete outputs no node of the saved config refers to (after a branch was
+    deleted), and with body.legacy the version-1 stage outputs."""
+    a = app.store.analysis(aid)
+    res = _pio(app, a["profile"]).gc(a["out_dir"], bool(body.get("legacy")))
+    return dict(_refresh_analysis(app, a), removed=res.get("removed", []))
+
+
+@route("GET", "/api/pio/([0-9a-f]+)/nodelog")
+def pio_node_log(app, body, query, aid):
+    a = app.store.analysis(aid)
+    log = (a.get("status") or {}).get("log") or ""
+    node = query.get("node", [""])[0]
+    if not log:
+        return {"text": ""}
+    return {"text": _pio(app, a["profile"]).node_log(a["out_dir"], log, node)}
+
+
+@route("GET", "/api/pio/([0-9a-f]+)/protein")
+def pio_protein(app, body, query, aid):
+    """One protein's quantities at a node (the quantification and correction it reads)."""
+    a = app.store.analysis(aid)
+    node = query.get("node", [""])[0]
+    q = (query.get("q", [""])[0] or "").strip()
+    if not q:
+        raise ValueError("Give a protein or gene name.")
+    rows = {n["id"]: n for n in (a.get("status") or {}).get("nodes") or []}
+    n = rows.get(node)
+    if not n:
+        raise ValueError(f"Unknown node {node!r}")
+    prov = n.get("providers") or {}
+    # The node itself when it makes the matrix, else what it reads.
+    own = {"quant": "quant", "correct": "matrix"}.get(n.get("step"))
+    dirs = {}
+    for art in ("quant", "matrix", "qcmat"):
+        row = rows.get(node if art == own else prov.get(art))
+        dirs[art] = row.get("dir", "") if row and row.get("state") in ("current", "stale") else ""
+    if not dirs["quant"] or not dirs["qcmat"]:
+        raise ValueError("Run the quantification first.")
+    return _pio(app, a["profile"]).protein(a["out_dir"], dirs, q)
 
 
 @route("GET", "/api/pio/([0-9a-f]+)/log")

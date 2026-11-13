@@ -299,3 +299,150 @@ table.data tr.dim td { opacity: .55; }
 .chart-tip .strong { font-weight: 600; }
 .legend { max-height: 84px; overflow: auto; }
 .toast.warn { border-left-color: var(--warn); }
+
+/* ---------------------------------------------------------------------------
+   Analysis workspace: workflow | parameters | output
+   --------------------------------------------------------------------------- */
+main#view.wide { max-width: none; padding: 16px 20px 20px; }
+.ws {
+  display: grid; gap: 14px; height: calc(100vh - 168px); min-height: 480px;
+  grid-template-columns: minmax(260px, max-content) minmax(320px, 1fr) minmax(360px, 1.25fr);
+}
+.ws.wide-params { grid-template-columns: minmax(260px, max-content) minmax(420px, 1.8fr) minmax(320px, 1fr); }
+.ws-col {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  min-width: 0; min-height: 0; position: relative;
+}
+.ws-flow { overflow: auto; max-width: 46vw; padding: 12px; }
+.ws-params, .ws-out { overflow: hidden; }
+.ws-body { height: 100%; overflow: auto; padding: 14px 16px 24px; overscroll-behavior: contain; }
+.ws-col-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 10px;
+  font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+}
+.ws-col-head .small { text-transform: none; letter-spacing: 0; font-weight: 400; }
+.fields.one { grid-template-columns: 1fr; }
+.ws-actions { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+.ws-tabs { display: none; margin-bottom: 10px; }
+.ws-joblog { margin-top: 14px; }
+.ws-joblog > summary { cursor: pointer; font-weight: 600; }
+.ws-joblog[open] > summary { margin-bottom: 10px; }
+textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+
+/* flowchart */
+.flow { display: flex; justify-content: center; min-width: max-content; padding-bottom: 8px; }
+.fc-branch, .fc-unit { display: flex; flex-direction: column; align-items: center; }
+.fc-link { width: 2px; height: 14px; background: var(--border); flex: none; }
+.fc-fork { display: flex; align-items: flex-start; }
+.fc-arm { position: relative; padding: 14px 6px 0; display: flex; flex-direction: column; align-items: center; }
+.fc-arm::before {
+  content: ""; position: absolute; top: 0; left: 50%; width: 2px; height: 14px; margin-left: -1px;
+  background: var(--border);
+}
+.fc-arm::after { content: ""; position: absolute; top: 0; left: 0; right: 0; border-top: 2px solid var(--border); }
+.fc-arm:first-child::after { left: 50%; }
+.fc-arm:last-child::after { right: 50%; }
+.fc-node {
+  width: 224px; background: var(--panel); border: 1px solid var(--border); border-left: 4px solid var(--idle);
+  border-radius: 8px; padding: 7px 10px; cursor: pointer; text-align: left;
+}
+.fc-node:hover { border-color: var(--muted); }
+.fc-node.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fc-node:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fc-node.skip, .fc-node.na { border-style: dashed; background: transparent; opacity: .72; }
+.fc-node.skip .fc-title, .fc-node.na .fc-title { text-decoration: line-through; text-decoration-color: var(--muted); }
+.fc-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.fc-title { font-weight: 600; font-size: 13px; }
+.fc-state { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.fc-label { font-size: 11.5px; color: var(--accent); font-weight: 600; }
+.fc-short { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-chips { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 4px; }
+.fc-chip {
+  font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--warn-bg); color: var(--warn);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.fc-toggle { margin: 0 -2px 0 0; flex: none; cursor: pointer; }
+.fc-head .fc-title { flex: 1; min-width: 0; }
+.fc-state.st-new { color: var(--info); }
+.fc-node.st-new { border-left-color: var(--info); }
+.fc-node.st-current { border-left-color: var(--ok); }
+.fc-node.st-stale, .fc-node.st-affected { border-left-color: var(--warn); }
+.fc-node.st-failed, .fc-node.st-invalid, .fc-node.st-blocked, .fc-node.st-interrupted { border-left-color: var(--bad); }
+.fc-node.st-running, .fc-node.st-edited { border-left-color: var(--info); }
+.fc-state.st-current { color: var(--ok); }
+.fc-state.st-stale, .fc-state.st-affected { color: var(--warn); }
+.fc-state.st-failed, .fc-state.st-invalid, .fc-state.st-blocked, .fc-state.st-interrupted { color: var(--bad); }
+.fc-state.st-edited { color: var(--info); }
+.fc-plots { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--border); }
+.fc-plot {
+  width: 27px; height: 27px; border-radius: 50%; padding: 0; font-size: 9px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 2px solid var(--idle); background: var(--panel); color: var(--text);
+}
+.fc-plot.st-current { border-color: var(--ok); }
+.fc-plot.st-stale, .fc-plot.st-affected { border-color: var(--warn); }
+.fc-plot.st-failed, .fc-plot.st-invalid, .fc-plot.st-blocked { border-color: var(--bad); }
+.fc-plot.st-running, .fc-plot.st-edited, .fc-plot.st-new { border-color: var(--info); }
+.fc-plot.builtin { border-style: dotted; border-color: var(--muted); color: var(--muted); font-size: 12px; }
+.fc-plot.skip, .fc-plot.st-skipped { border-style: dashed; opacity: .5; }
+.fc-plot.sel { box-shadow: 0 0 0 2px var(--accent); }
+.fc-plot .spinner { width: 12px; height: 12px; }
+.fc-hidden { font-size: 12px; color: var(--muted); border-style: dashed; max-width: 236px; white-space: normal; }
+
+/* scrolling past a panel's end moves along the branch */
+.pull {
+  position: absolute; left: 16px; right: 16px; z-index: 4; overflow: hidden; pointer-events: none;
+  background: var(--info-bg); color: var(--info); border-radius: 999px;
+  font-size: 12px; font-weight: 600; text-align: center; padding: 4px 10px;
+}
+.pull.top { top: 8px; }
+.pull.bottom { bottom: 8px; }
+.pull-bar { position: absolute; left: 0; top: 0; bottom: 0; background: color-mix(in srgb, var(--info) 24%, transparent); }
+.pull span { position: relative; }
+
+/* context menu */
+.ctx-menu {
+  position: fixed; z-index: 70; min-width: 210px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,.2);
+}
+.ctx-menu .ctx-menu { position: absolute; max-height: 70vh; overflow: auto; }
+.ctx-item {
+  display: flex; justify-content: space-between; width: 100%; text-align: left; border: 0; background: none;
+  padding: 6px 10px; border-radius: 5px; font-size: 13px; color: var(--text);
+}
+.ctx-item:hover:not(:disabled), .ctx-item:focus { background: var(--idle-bg); outline: none; }
+.ctx-item.danger { color: var(--bad); }
+.ctx-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+.ctx-arrow { color: var(--muted); margin-left: 12px; }
+
+/* outputs */
+.plot-large figure { margin: 0 0 14px; border: 1px solid var(--border); border-radius: 6px; padding: 8px; background: #fff; }
+.plot-large img { width: 100%; height: auto; display: block; cursor: zoom-in; }
+.plot-large figcaption { color: #555; margin-top: 6px; }
+.gallery img { cursor: zoom-in; }
+figure.flash { box-shadow: 0 0 0 3px var(--accent); transition: box-shadow .3s; }
+.lightbox-img { max-width: 100%; max-height: 72vh; background: #fff; border-radius: 6px; }
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.compare-col { min-width: 0; }
+.compare .gallery { grid-template-columns: 1fr; }
+table.samples td { padding: 4px 6px; }
+.protein-plot { width: 100%; max-width: 640px; height: auto; display: block; }
+.protein-plot .grid { stroke: var(--border); }
+.protein-plot .tick { fill: var(--muted); font-size: 11px; }
+.protein-plot .dot.s0 { fill: var(--s1); stroke: var(--s1); }
+.protein-plot .dot.s1 { fill: var(--s2); stroke: var(--s2); }
+.protein-plot .dot.imputed { fill: var(--panel); stroke-width: 1.5; }
+.protein-plot .err.s0 { stroke: var(--s1); }
+.protein-plot .err.s1 { stroke: var(--s2); }
+
+@media (max-width: 1100px) {
+  .ws { grid-template-columns: 1fr; height: auto; }
+  .ws-flow { max-width: none; max-height: 45vh; }
+  .ws-tabs { display: inline-flex; }
+  .ws[data-tab="params"] .ws-out, .ws[data-tab="output"] .ws-params { display: none; }
+  .ws-params, .ws-out { height: 72vh; }
+}
+@media (max-width: 600px) {
+  main#view.wide { padding: 12px; }
+  .compare { grid-template-columns: 1fr; }
+}

@@ -1,13 +1,14 @@
 """proteomeio analyses: config, Slurm job, remote ops.
 
 An analysis is a folder on the cluster holding proteomeio's analysis config
-(analysis.json), the UI's own settings (proteomeio_ui.json: name, Slurm
-resources) and the outputs of proteomeio's stages (stages/<id>/). The stages
-and their parameters come from the cluster's proteomeio (options.py describe),
-so the browser form always matches the code that runs. All computation runs
-in Slurm jobs (job_script: process.py run, for all stale stages or a chosen
-subset); the login node only writes the config, validates it with options.py
-(standard library only), submits the job and reads stage status.
+(analysis.json: a tree of steps), the UI's own settings (proteomeio_ui.json:
+name, Slurm resources) and the outputs of its nodes (nodes/<step>/<key>/).
+The steps and their parameters come from the cluster's proteomeio
+(options.py describe), so the browser always matches the code that runs. All
+computation runs in Slurm jobs (job_script: process.py run, for every node
+that is not current or a chosen subset); the login node only writes the
+config, validates it with options.py (standard library only), submits the job
+and reads node status.
 """
 
 import base64
@@ -37,26 +38,32 @@ def slurm_resources(given, defaults=DEFAULT_RESOURCES):
     return r
 
 
-_STAGE_ID = re.compile(r"[a-z]+")
+_NODE_ID = re.compile(r"[a-z0-9_]{1,32}")
 
 
 def run_args(run):
-    """process.py run options for {stages: [...], through: id, force: bool}:
-    the listed stages (with any stale upstream), stale stages through one, or
-    every stale stage."""
+    """process.py run options for {nodes: [...], stages: [step ids], through:
+    node, force: bool, adapt: bool}: the listed nodes (with anything they
+    read that is not current), what is not current through one node, or
+    every node that is not current."""
     run = run or {}
+    nodes = [s for s in (run.get("nodes") or []) if s]
     stages = [s for s in (run.get("stages") or []) if s]
     through = run.get("through") or ""
-    for s in stages + ([through] if through else []):
-        if not _STAGE_ID.fullmatch(s):
-            raise ValueError(f"Invalid stage name {s!r}")
+    for s in nodes + stages + ([through] if through else []):
+        if not _NODE_ID.fullmatch(s):
+            raise ValueError(f"Invalid node or step name {s!r}")
     args = []
+    if nodes:
+        args += ["--nodes", ",".join(nodes)]
     if stages:
         args += ["--stages", ",".join(stages)]
-    elif through:
+    if through and not nodes and not stages:
         args += ["--through", through]
     if run.get("force"):
         args.append("--force")
+    if run.get("adapt"):
+        args.append("--adapt")
     return args
 
 
@@ -136,46 +143,72 @@ echo "queued proteomeio job $id"
 """
 
 
-def default_config(spec, report="", samples=None):
-    """A config with every parameter at its default (as the spec gives them)."""
-    cfg = json.loads(json.dumps(spec["defaults"]))
-    cfg["stages"]["load"]["report"] = report
-    if samples is not None:
-        cfg["stages"]["qc"]["samples"] = samples
+def default_config(spec, report="", samples=None, multiplexed=False):
+    """The default workflow (the spec's template) for a report."""
+    cfg = json.loads(json.dumps(spec["templates"]["multiplexed" if multiplexed else "labelfree"]))
+    for n in cfg["nodes"].values():
+        if n["step"] == "read":
+            n["params"]["report"] = report
+        if n["step"] == "samples" and samples is not None:
+            n["params"]["samples"] = samples
     return cfg
 
 
-def config_from_legacy(old, spec):
-    """Config for analysis settings saved by the module-based UI (modules /
-    values / samples), so older analyses open in the staged one."""
-    cfg = default_config(spec, old.get("report") or "")
-    fields = {}
-    for s in spec["stages"]:
-        for f in s["fields"]:
-            if not f.get("hidden"):
-                fields.setdefault(f["key"], []).append((s["id"], f))
+def is_v1(config):
+    return bool(config) and "nodes" not in config
+
+
+def config_from_legacy(old):
+    """A version-1 config (convert it with PioRemote.migrate) for analysis
+    settings saved by the module-based UI (modules / values / samples)."""
+    stage_of = {
+        "load": ["contam_keywords", "remove_contaminants", "contam_tag", "qval", "lib_pg_qval",
+                 "id_qval", "channels", "sum_channels", "normalize_channel", "channel_qval"],
+        "qc": ["min_proteins_per_run", "run_cut", "run_cut_metric", "run_cut_by",
+               "run_cut_threshold", "drop_duplicates", "force_keep", "force_drop"],
+        "features": ["feature_cut_mode", "feature_cut_n", "smooth_sigma"],
+        "dea": ["dea_scheme", "reference_condition", "missingness_covariate", "covariates_csv",
+                "channel_contrasts"],
+        "explore": ["plots", "mds_top", "volcano_xlim", "volcano_ylim"],
+        "go": ["go_method", "go_organism", "go_ontology", "pval_thresh", "fc_min", "fc_max"],
+        "rna": ["rna_path"],
+        "turnover": ["turnover_new", "turnover_old", "doubling_time", "turnover_use_imputed",
+                     "pval_thresh", "min_points", "min_times"],
+    }
+    lists = {"contam_keywords", "channels", "sum_channels", "force_keep", "force_drop",
+             "channel_contrasts", "plots", "turnover_new", "turnover_old"}
+    stages = {"load": {"report": old.get("report") or ""}}
     for k, v in (old.get("values") or {}).items():
         if k == "contam_keywords" and not str(v or "").strip():
             continue  # blank meant proteomeio's default list
-        for sid, f in fields.get(k, []):
-            if f["type"] in ("list", "multi") and isinstance(v, str):
-                v = v.replace(",", " ").split()
-            cfg["stages"][sid][k] = v
+        if k in lists and isinstance(v, str):
+            v = v.replace(",", " ").split()
+        for sid, keys in stage_of.items():
+            if k in keys:
+                stages.setdefault(sid, {})[k] = v
     mods = old.get("modules") or {}
     if mods.get("contaminants") is False:
-        cfg["stages"]["load"]["remove_contaminants"] = False
+        stages["load"]["remove_contaminants"] = False
     if mods.get("feature_cut") is False:
-        cfg["stages"]["features"]["feature_cut_mode"] = "none"
-    for k in cfg.get("enabled", {}):
-        if k in mods:
-            cfg["enabled"][k] = bool(mods[k])
+        stages.setdefault("features", {})["feature_cut_mode"] = "none"
     samples = old.get("samples") or []
     if samples:
-        cfg["stages"]["qc"]["samples"] = [
+        stages.setdefault("qc", {})["samples"] = [
             {"run": x["run"], "include": x.get("include", True),
              "batch": x.get("batch") or "all", "condition": x.get("condition") or "unknown",
              "time": x.get("time") or None} for x in samples]
-    return cfg
+    enabled = {k: bool(mods[k]) for k in ("go", "rna", "turnover") if k in mods}
+    return {"version": 1, "stages": stages, "enabled": enabled}
+
+
+def report_of(config):
+    """The report path of a config (either version)."""
+    if not config:
+        return ""
+    if is_v1(config):
+        return ((config.get("stages") or {}).get("load") or {}).get("report", "")
+    root = next((n for n in (config.get("nodes") or {}).values() if n.get("step") == "read"), {})
+    return (root.get("params") or {}).get("report", "")
 
 
 def _write_files(files, on_error, folder="$OUT"):
@@ -366,7 +399,7 @@ echo "#job $id"
             ".pio_status.json": json.dumps({"state": "waiting", "job_id": "",
                                             "exit_code": None, "updated_at": ""}) + "\n"})
         hook = on_done_write(run_out_dir, f"proteomeio-{_safe(spec['name'])}.sh",
-                             follow_up_script(out, config["stages"]["load"]["report"]))
+                             follow_up_script(out, report_of(config)))
         # The report does not exist yet, so options.py check is not run here.
         writes = _write_files(files, 'echo "#error cannot write $OUT/{name}"; exit 0')
         _, out_b, err = self.remote._run(f'''
@@ -383,7 +416,7 @@ echo ok
             raise_remote("could not schedule the analysis", out_b, err)
 
     def status(self, out_dir, job_id):
-        """Job state (status file, Slurm), last log lines and every stage's
+        """Job state (status file, Slurm), last log lines and every node's
         state (options.py status)."""
         o = quote(out_dir.rstrip("/"))
         _, out, _ = self.remote._run(self._resolve() + f'''
@@ -401,13 +434,13 @@ fi
 echo {SEP}
 l="$o/proteomeio_$j.log"; [ -f "$l" ] || l=$(ls -1t "$o"/proteomeio_*.log 2>/dev/null | head -n 1)
 echo "$l"
-[ -n "$l" ] && grep -E '^\\[stage |^Done\\.|^ERROR|Error' "$l" 2>/dev/null | tail -n 3
+[ -n "$l" ] && grep -E '^\\[node |^Done\\.|^Finished|^ERROR|Error' "$l" 2>/dev/null | tail -n 3
 echo {SEP}
 if [ -f "$PIO/options.py" ]; then "$PY" "$PIO/options.py" status "$o" 2>&1 | tail -c 4000000
 else echo "no options.py in $PIO"; fi
 ''', timeout=120)
         p = (_text(out).split(SEP + "\n") + [""] * 6)[:6]
-        st = _json_or(p[0].strip()) or {}
+        st_file = _json_or(p[0].strip()) or {}
         job = p[1].strip() or job_id or ""
         qlines = p[2].strip().splitlines()
         queue_ok = bool(qlines) and qlines[-1] == "#rc=0"
@@ -415,7 +448,7 @@ else echo "no options.py in $PIO"; fi
                   if job and ln.split("|")[0] == job), None)
         sacct = p[3].strip().split("|") if p[3].strip() else []
         log_lines = p[4].strip().splitlines()
-        state, note = st.get("state") or ("unknown" if job else "not submitted"), ""
+        state, note = st_file.get("state") or ("unknown" if job else "not submitted"), ""
         if state == "waiting":
             note = "Queued automatically when its autodiann run finishes"
         if q:
@@ -425,33 +458,141 @@ else echo "no options.py in $PIO"; fi
             note = (f"Job {job} left the queue without recording how it ended"
                     + (f"; Slurm reports {sacct[0]}" if sacct else ""))
         active = state in ("queued", "running")
-        stages = _json_or(p[5].strip(), None)
+        st = _json_or(p[5].strip(), None)
         stage_error = ""
-        if not isinstance(stages, dict):
-            stage_error = p[5].strip()[-500:] or "no stage status"
-            stages = {"stages": [], "error": stage_error, "config": None, "run": None}
-        for s in stages.get("stages") or []:
-            if s.get("record"):
-                s["record"].pop("params", None)  # the changed list says what differs
-            attempt = s.get("attempt") or {}
+        if not isinstance(st, dict):
+            stage_error = p[5].strip()[-500:] or "no node status"
+            st = {"nodes": [], "error": stage_error, "config": None, "run": None}
+        for n in st.get("nodes") or []:
+            if n.get("record"):
+                n["record"].pop("params", None)  # the changed list says what differs
+            attempt = n.get("attempt") or {}
             if attempt.get("state") != "failed":
                 attempt.pop("traceback", None)
-            # A stage still marked running by a job that has ended was cut off.
-            if not active and s.get("state") == "running":
-                s["state"] = "interrupted"
+            # A node still marked running by a job that has ended was cut off.
+            if not active and n.get("state") == "running":
+                n["state"] = "interrupted"
         return {
             "state": state, "active": active, "note": note,
-            "job_id": job, "exit_code": st.get("exit_code"), "updated_at": st.get("updated_at", ""),
+            "job_id": job, "exit_code": st_file.get("exit_code"),
+            "updated_at": st_file.get("updated_at", ""),
             "slurm": ({"state": q[0], "elapsed": q[1], "limit": q[2], "nodes": q[3],
                        "reason": q[4] if len(q) > 4 else ""} if q else None),
             "sacct_state": sacct[0] if sacct else "",
             "log": log_lines[0] if log_lines else "",
             "progress": log_lines[1:],
-            "stages": stages.get("stages") or [],
-            "stage_error": stages.get("error") or stage_error,
-            "run": stages.get("run"),
-            "multiplexed": stages.get("multiplexed"),
+            "nodes": st.get("nodes") or [],
+            "stage_error": st.get("error") or stage_error,
+            "version": st.get("version") or 2,
+            "legacy": st.get("legacy") or [],
+            "run": st.get("run"),
+            "multiplexed": st.get("multiplexed"),
         }
+
+    def migrate(self, out_dir, config):
+        """A version-1 config as the version-2 tree (options.py migrate)."""
+        data = quote(json.dumps(config))
+        _, out, err = self.remote._run(self._resolve() + f'''
+[ -f "$PIO/options.py" ] || {{ echo "#error no options.py in $PIO"; exit 0; }}
+printf %s {data} | "$PY" "$PIO/options.py" migrate {quote(out_dir.rstrip("/"))} --stdin 2>&1
+''')
+        text = _text(out).strip()
+        if text.startswith("#error"):
+            raise RemoteError(text[7:])
+        cfg = _json_or(text.splitlines()[-1] if text else "")
+        if not isinstance(cfg, dict) or "nodes" not in cfg:
+            raise_remote("could not convert the version-1 analysis settings", out, err)
+        return cfg
+
+    def gc(self, out_dir, legacy=False):
+        """Delete outputs no node refers to (options.py gc); refuses while a job runs."""
+        o = quote(out_dir.rstrip("/"))
+        _, out, err = self.remote._run(self._resolve() + f'''
+OUT={o}
+if [ -f "$OUT/.pio_status.json" ]; then
+    j=$(grep -o '"job_id": *"[0-9]*"' "$OUT/.pio_status.json" | grep -o '[0-9][0-9]*')
+    if [ -n "$j" ] && [ -n "$(squeue -h -j "$j" -o %i 2>/dev/null)" ]; then
+        echo "#error job $j is running for this analysis; delete outputs once it ends"; exit 0
+    fi
+fi
+"$PY" "$PIO/options.py" gc "$OUT" {"--legacy" if legacy else ""} 2>&1
+''')
+        text = _text(out).strip()
+        if text.startswith("#error"):
+            raise RemoteError(text[7:])
+        res = _json_or(text.splitlines()[-1] if text else "")
+        if not isinstance(res, dict):
+            raise_remote("could not delete the outputs", out, err)
+        return res
+
+    def node_log(self, out_dir, log, node, lines=400):
+        """The part of a job log printed while one node ran (its last *lines*)."""
+        if not _NODE_ID.fullmatch(node or ""):
+            raise ValueError("Invalid node name")
+        _, out, _ = self.remote._run(f'''
+l={quote(log)}; case "$l" in /*) ;; *) l={quote(out_dir.rstrip("/"))}/"$l";; esac
+[ -f "$l" ] || exit 0
+# From the node's last "[node ID step] running" line to the next other node's line.
+awk -v n="[node {node} " -v keep={int(lines)} '
+    index($0, n) == 1 && / running$/ {{ on = 1; c = 0 }}
+    on && index($0, "[node ") == 1 && index($0, n) != 1 {{ on = 0 }}
+    on {{ a[c++] = $0 }}
+    END {{ s = (c > keep) ? c - keep : 0; for (i = s; i < c; i++) print a[i] }}' "$l"
+''', timeout=60)
+        return _text(out)
+
+    def protein(self, out_dir, dirs, query):
+        """One protein's values across samples: dirs {quant, matrix, qcmat} are
+        node folders relative to out_dir (matrix may be ""). query matches a
+        Protein.Group or a gene name (protein_genes.csv), case-insensitively."""
+        o = out_dir.rstrip("/")
+        args = [quote(f"{o}/{dirs[k]}") if dirs.get(k) else "''" for k in ("quant", "matrix", "qcmat")]
+        _, out, err = self.remote._run(self._resolve() + f'''
+"$ENV/bin/python" - {" ".join(args)} {quote(query)} <<'PYEOF' 2>&1
+import json, os, sys
+import pyarrow.parquet as pq
+quant, matrix, qcmat, q = sys.argv[1:5]
+ql = q.strip().lower()
+cols = pq.ParquetFile(os.path.join(quant, "quant.parquet")).schema_arrow.names
+cols = [c for c in cols if c != "RunID"]
+genes = {{}}
+gp = os.path.join(quant, "protein_genes.csv")
+if os.path.exists(gp):
+    import csv
+    with open(gp) as fh:
+        for r in csv.DictReader(fh):
+            pid = r.get("") or r.get("Protein.Group") or next(iter(r.values()))
+            genes[pid] = r.get("Genes") or ""
+hits = [c for c in cols if ql == c.lower() or ql == genes.get(c, "").lower()]
+hits += [c for c in cols if c not in hits and (ql in c.lower() or ql in genes.get(c, "").lower())]
+res = {{"matches": [{{"protein": c, "gene": genes.get(c, "")}} for c in hits[:20]]}}
+if hits:
+    p = hits[0]
+    def col(folder, name):
+        t = pq.read_table(os.path.join(folder, name), columns=["RunID", p]).to_pydict()
+        return dict(zip(t["RunID"], t[p]))
+    res["protein"] = p
+    res["quant"] = col(quant, "quant.parquet")
+    res["quant_se"] = col(quant, "quant_se.parquet")
+    if matrix:
+        res["corrected"] = col(matrix, "corrected.parquet")
+        res["corrected_se"] = col(matrix, "corrected_se.parquet")
+    try:
+        res["observed"] = col(qcmat, "pcadf_qc.parquet")
+    except Exception:
+        pass
+    import csv
+    with open(os.path.join(qcmat, "samples.csv")) as fh:
+        res["samples"] = [{{k: r[k] for k in ("Run", "RunID", "Condition", "Batch") if k in r}}
+                          for r in csv.DictReader(fh)]
+print(json.dumps(res, default=lambda x: None))
+PYEOF
+''', timeout=120)
+        text = _text(out).strip()
+        data = _json_or(text.splitlines()[-1] if text else "")
+        if not isinstance(data, dict):
+            raise_remote("could not read the protein", out, err)
+        return data
 
     def cancel(self, job_id):
         return self.remote.cancel(job_id)
