@@ -3,9 +3,11 @@
 import argparse
 import shutil
 import sys
+import threading
+import time
 import webbrowser
 
-from . import __version__
+from . import __version__, focus
 from .server import App, make_server
 from .store import Store
 
@@ -34,19 +36,27 @@ def main(argv=None):
                  if sys.platform == "win32" else "."), file=sys.stderr)
     sys.stdout.flush()
 
-    # Log in now, so a password / MFA prompt lands here before the browser opens.
-    if store.profile() and sys.stdin.isatty():
-        status = app.conn().connect()
-        if status == "disconnected":
-            print(app.conn().message, file=sys.stderr)
-
     if not args.no_browser:
-        webbrowser.open(url)
+        app.url = url  # reconnects from the browser return to it after a login
+    # Serve while logging in, so a page left open from before keeps working.
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        server.serve_forever()
+        # Log in first: the browser opens only once a password / MFA prompt
+        # here has been answered.
+        if store.profile() and sys.stdin.isatty():
+            conn = app.conn()
+            if conn.connect() == "connecting":
+                focus.wait_login(conn, timeout=None)
+            if conn.status() != "connected" and conn.message:
+                print(conn.message, file=sys.stderr)
+        if not args.no_browser:
+            webbrowser.open(url)
+        while True:
+            time.sleep(3600)
     except KeyboardInterrupt:
         pass
     finally:
+        server.shutdown()
         server.server_close()
         app.close()
         print("\nautodiann-ui stopped. Running jobs are not affected.")

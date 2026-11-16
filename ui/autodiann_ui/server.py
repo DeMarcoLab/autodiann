@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import conffile, inspect, pio
+from . import conffile, focus, inspect, pio
 from .remote import Remote
 from .session import default_transport
 from .ssh import NotConnected, RemoteError
@@ -100,6 +100,7 @@ class App:
         self._pio_specs = {}
         self._lock = threading.Lock()
         self.downloads = {}
+        self.url = ""  # the UI's address, set by __main__ (focus after a login)
 
     # -- plumbing -----------------------------------------------------------------
 
@@ -245,7 +246,12 @@ def get_connection(app, body, query):
 
 @route("POST", "/api/connect")
 def connect(app, body, query):
-    app.conn().connect()
+    c = app.conn()
+    was = c.status()
+    if c.connect() == "connecting" and was != "connecting" and app.url:
+        # A password / MFA prompt in the terminal: bring it forward, then
+        # return to the browser once the login succeeds.
+        focus.prompt_then_return(c, app.url)
     return get_connection(app, body, query)
 
 
