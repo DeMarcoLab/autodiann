@@ -621,6 +621,14 @@ def pio_runs(app, body, query):
     return _pio(app).runs(report, fallback)
 
 
+@route("POST", "/api/pio/rna_columns")
+def pio_rna_columns(app, body, query):
+    path = (body.get("path") or "").strip()
+    if not path.startswith("/"):
+        raise ValueError("Give the absolute path of the RNA table.")
+    return _pio(app).rna_columns(path)
+
+
 @route("POST", "/api/pio/load")
 def pio_load(app, body, query):
     """Open an analysis folder: its settings, converted from the module-based

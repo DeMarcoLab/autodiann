@@ -325,6 +325,42 @@ f={quote(fallback_list)}
                             f"could not be read ({reason[-200:]})."}
         raise RemoteError(f"could not read runs from {report}: {reason[-300:] or err[-300:]}")
 
+    def rna_columns(self, path):
+        """Sample columns of an RNA table (CSV / TSV, optionally gzipped): the
+        numeric columns after the first, judged on the first 200 rows; reads
+        nothing else (standard library only)."""
+        _, out, err = self.remote._run(self._resolve() + f'''
+"$PY" - {quote(path)} <<'PYEOF' 2>&1 || echo "#fail"
+import csv, gzip, json, re, sys
+p = sys.argv[1]
+sep = "\\t" if re.search(r"\\.(tsv|txt|tab)(\\.gz)?$", p, re.I) else ","
+with (gzip.open if p.endswith(".gz") else open)(p, "rt", newline="") as fh:
+    r = csv.reader(fh, delimiter=sep)
+    head = next(r)
+    rows = [row for _, row in zip(range(200), r)]
+def numeric(i):
+    n = 0
+    for row in rows:
+        v = row[i].strip() if i < len(row) else ""
+        if v in ("", "NA", "nan", "NaN"):
+            continue
+        try:
+            float(v)
+        except ValueError:
+            return False
+        n += 1
+    return n > 0
+cols = [h for i, h in enumerate(head) if i > 0 and numeric(i)]
+print(json.dumps({{"samples": cols, "other_columns": [h for h in head if h not in cols]}}))
+PYEOF
+''', timeout=120)
+        text = _text(out).strip()
+        data = _json_or(text.splitlines()[-1] if text else "")
+        if not data:
+            raise RemoteError(f"could not read the columns of {path}: "
+                              f"{(text or _text(err)).strip()[-300:]}")
+        return data
+
     def load(self, out_dir):
         """{ui, config} saved in an analysis folder (either may be None)."""
         o = out_dir.rstrip("/")
