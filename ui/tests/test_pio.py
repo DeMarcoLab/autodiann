@@ -535,6 +535,71 @@ class PioEndToEndTest(unittest.TestCase):
         self.assertEqual(json.loads((out / ".pio_status.json").read_text())["job_id"], "555")
         self.assertIn("process.py run", (out / "proteomeio_job.sh").read_text().replace("'", ""))
 
+    def test_live_analysis_during_run(self):
+        # With interim updates (the default) a live analysis of the interim
+        # report is queued after every interim report, and the final analysis
+        # takes over its tree, pointed at the final report.
+        from autodiann_ui.server import _schedule_follow_ups
+        run_out = self.tmp / "diann-live"
+        run = self.store.add_run("t", str(self.tmp / "autodiann.conf"), str(run_out))
+        res = _schedule_follow_ups(self.app, run, {"analysis": True}, {})
+        self.assertEqual(res, {"analysis": ""})
+        rec = self.store.run(run["id"])
+        live = self.store.analysis(rec["live_analysis"])
+        final = self.store.analysis(rec["auto_analysis"])
+        self.assertEqual((live["kind"], final["kind"]), ("live", "final"))
+        lout, fout = Path(live["out_dir"]), Path(final["out_dir"])
+        interim = run_out / "interim" / "report.parquet"
+        self.assertEqual(pio.report_of(json.loads((lout / "analysis.json").read_text())), str(interim))
+        hooks = list((run_out / ".autodiann_state" / "on_interim").glob("proteomeio-*.sh"))
+        self.assertEqual(len(hooks), 1)
+
+        log = self.stubs / "sbatch.log"
+        log.write_text("")
+        # No interim report yet: nothing queued.
+        r = subprocess.run(["bash", str(hooks[0])], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(log.read_text(), "")
+        interim.parent.mkdir(parents=True)
+        shutil.copy(self.report, interim)
+        r = subprocess.run(["bash", str(hooks[0])], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"{lout} --parsable proteomeio_job.sh", log.read_text())
+        # While that job is queued, the next interim report queues nothing.
+        log.write_text("")
+        (self.stubs / "queue.txt").write_text("555|PENDING|0:00|12:00:00||Priority\n")
+        try:
+            r = subprocess.run(["bash", str(hooks[0])], capture_output=True, text=True)
+        finally:
+            (self.stubs / "queue.txt").write_text("")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("skipped", r.stdout)
+        self.assertEqual(log.read_text(), "")
+
+        # The reviewer changes the live tree; the final analysis gets it.
+        cfg = json.loads((lout / "analysis.json").read_text())
+        rf = nodes_of(cfg, "run_filter")[0]
+        cfg["nodes"][rf]["params"]["min_proteins_per_run"] = "123"
+        (lout / "analysis.json").write_text(json.dumps(cfg))
+        (run_out / "final").mkdir()
+        shutil.copy(self.report, run_out / "final" / "report.parquet")
+        done = list((run_out / ".autodiann_state" / "on_done").glob("proteomeio-*.sh"))
+        self.assertEqual(len(done), 1)
+        r = subprocess.run(["bash", str(done[0])], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads((fout / "analysis.json").read_text())
+        self.assertEqual(pio.report_of(got), str(run_out / "final" / "report.parquet"))
+        self.assertEqual(got["nodes"][rf]["params"]["min_proteins_per_run"], "123")
+        self.assertIn(f"{fout} --parsable proteomeio_job.sh", log.read_text())
+
+    def test_no_live_analysis_without_interim_updates(self):
+        from autodiann_ui.server import _schedule_follow_ups
+        run_out = self.tmp / "diann-nolive"
+        run = self.store.add_run("t", str(self.tmp / "autodiann.conf"), str(run_out))
+        _schedule_follow_ups(self.app, run, {"analysis": True}, {"INTERIM_UPDATES": "false"})
+        self.assertFalse(self.store.run(run["id"]).get("live_analysis"))
+        self.assertFalse((run_out / ".autodiann_state" / "on_interim").exists())
+
     def test_env_problems_block_submit(self):
         self.store.put_profile({"name": "t", "target": "localhost", "autodiann_dir": "/x",
                                 "proteomeio_dir": str(self.pio_dir), "omics_env": "no-such-env"}, "t")

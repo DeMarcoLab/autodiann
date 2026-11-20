@@ -124,16 +124,56 @@ python -u {cmd} --rscript "$RSCRIPT"
 """
 
 
-def follow_up_script(out_dir, report):
-    """autodiann on_done follow-up: once the run has finished, submit the
-    analysis job already written to out_dir (its config has no samples
-    table, so every run goes forward with one batch and no conditions)."""
+# Shell: rewrite the report of every read node of $OUT/analysis.json to $R.
+_SET_REPORT = r'''python3 - "$OUT/analysis.json" "$R" <<'PYEOF' || { echo "could not set the report in $OUT/analysis.json"; exit 1; }
+import json, sys
+path, report = sys.argv[1:3]
+cfg = json.load(open(path))
+for n in cfg.get("nodes", {}).values():
+    if n.get("step") == "read":
+        n.setdefault("params", {})["report"] = report
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+__import__("os").replace(tmp, path)
+PYEOF'''
+
+# Shell: exit 0 (nothing to do) while the job in $OUT/.pio_status.json is queued.
+_SKIP_IF_QUEUED = r'''j=$(grep -o '"job_id": *"[0-9]*"' "$OUT/.pio_status.json" 2>/dev/null | grep -o '[0-9][0-9]*')
+if [ -n "$j" ] && [ -n "$(squeue -h -j "$j" -o %i 2>/dev/null)" ]; then
+    echo "proteomeio job $j is still running for $OUT; this update is skipped"; exit 0
+fi'''
+
+
+def follow_up_script(out_dir, report, clone_from="", live=False):
+    """autodiann follow-up submitting the analysis job already written to
+    out_dir (its config has no samples table, so every run goes forward with
+    one batch and no conditions).
+
+    on_done (live=False): once the run has finished. With clone_from (the
+    run's live analysis), its analysis.json, with whatever the reviewer
+    changed during acquisition, replaces this one's, pointed at report.
+    on_interim (live=True): after every interim report; does nothing while
+    the previous update's job is still queued or running."""
     out = out_dir.rstrip("/")
+    clone = ""
+    if clone_from:
+        clone = f'''
+L={quote(clone_from.rstrip("/"))}
+if [ -f "$L/analysis.json" ]; then
+    cp -f "$L/analysis.json" "$OUT/analysis.json.new" && mv -f "$OUT/analysis.json.new" "$OUT/analysis.json" \\
+        || {{ echo "could not copy $L/analysis.json"; exit 1; }}
+    {_SET_REPORT}
+    echo "analysis tree copied from the live analysis $L"
+fi'''
+    what = "after each interim report of the running" if live else "for the finished"
     return f"""#!/bin/bash
 # Written by autodiann-ui: queue the proteomeio analysis in {out}
-# for the finished autodiann run.
+# {what} autodiann run.
 OUT={quote(out)}; R={quote(report)}
 [ -f "$R" ] || {{ echo "no report at $R; analysis not queued"; exit 1; }}
+{_SKIP_IF_QUEUED if live else ""}{clone}
 cd "$OUT" || exit 1
 id=$(command sbatch --parsable proteomeio_job.sh 2>&1) || {{ echo "sbatch failed: $id"; exit 1; }}
 id=${{id%%;*}}
@@ -425,9 +465,11 @@ echo "#job $id"
             raise RemoteError(f"submission failed: {text[-300:]}")
         return jobs[-1]
 
-    def schedule(self, spec, ui, config, run_out_dir):
+    def schedule(self, spec, ui, config, run_out_dir, live=False, clone_from=""):
         """Write the settings and job to out_dir and have autodiann submit it
-        when the run in run_out_dir finishes (state "waiting" until then)."""
+        when the run in run_out_dir finishes, or with live after every
+        interim report (state "waiting" until then). clone_from: the live
+        analysis whose tree the final one takes over (follow_up_script)."""
         from .inspect import on_done_write
         out = spec["out_dir"].rstrip("/")
         files = dict(self._files(ui, config), **{
@@ -435,7 +477,8 @@ echo "#job $id"
             ".pio_status.json": json.dumps({"state": "waiting", "job_id": "",
                                             "exit_code": None, "updated_at": ""}) + "\n"})
         hook = on_done_write(run_out_dir, f"proteomeio-{_safe(spec['name'])}.sh",
-                             follow_up_script(out, report_of(config)))
+                             follow_up_script(out, report_of(config), clone_from, live),
+                             when="on_interim" if live else "on_done")
         # The report does not exist yet, so options.py check is not run here.
         writes = _write_files(files, 'echo "#error cannot write $OUT/{name}"; exit 0')
         _, out_b, err = self.remote._run(f'''

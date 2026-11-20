@@ -298,6 +298,7 @@ STATUS_STEP=""      # what the pipeline is doing right now
 STATUS_WARNING=""   # last WARNING logged
 STATUS_ERROR=""     # last ERROR logged, or why the job stopped
 n_stable=""         # stable raw files at the last scan
+INTERIM_STATE="idle" # interim quantitation: idle, running or failed
 
 now_iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 
@@ -333,6 +334,13 @@ write_status() {
     "param_opt_min": $(json_int "${PARAM_OPT_MIN_FILES:-}"),
     "emp_lib_min": $(json_int "${EMP_LIB_MIN_FILES:-}"),
     "expected": $(json_int "${TOTAL_FILES_EXPECTED:-}")
+  },
+  "interim": {
+    "enabled": $([[ "${INTERIM_UPDATES:-true}" == "true" ]] && echo true || echo false),
+    "state": $(json_str "$INTERIM_STATE"),
+    "files": $(json_int "$(cat "$STATE_DIR/interim_n" 2>/dev/null)"),
+    "updated_at": $(json_str "$(cat "$STATE_DIR/interim_updated_at" 2>/dev/null)"),
+    "report": $(json_str "$([[ -f "$OUT_DIR/interim/report.parquet" ]] && echo "$OUT_DIR/interim/report.parquet")")
   },
   "params": {
     "scan_window": $(json_str "${SCAN_WINDOW:-}"),
@@ -561,6 +569,9 @@ CONT_QUANT_EXCLUDE="${CONT_QUANT_EXCLUDE:-}"
 WHITELIST="${WHITELIST:-}"
 BLACKLIST="${BLACKLIST:-}"
 FILE_STABLE_SECS="${FILE_STABLE_SECS:-120}"
+INTERIM_UPDATES="${INTERIM_UPDATES:-true}"
+INTERIM_MIN_FILES="${INTERIM_MIN_FILES:-3}"
+INTERIM_EVERY_N_FILES="${INTERIM_EVERY_N_FILES:-1}"
 SLURM_PARTITION="${SLURM_PARTITION:-research}"
 LIB_FOR_RUNS=""   # set after empirical library generation
 
@@ -589,6 +600,8 @@ PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"
 PROCESSED_LIST="$STATE_DIR/processed_files.txt"
 SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
 TRIGGER_FILE="$STATE_DIR/trigger_final"
+INTERIM_LIST="$STATE_DIR/interim_files.txt"
+INTERIM_N_FILE="$STATE_DIR/interim_n"
 STAGE_DIR="$STATE_DIR/staged"
 STAGE_MAP="$STATE_DIR/staged_map.tsv"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
@@ -1068,13 +1081,19 @@ set_phase_after_params() {
     fi
 }
 
-# Follow-up scripts for a finished pipeline (e.g. analysis or inspection
-# jobs queued by autodiann-ui), run once each when the pipeline reaches DONE.
-# A script that succeeds moves to on_done/done/; one that fails stays, so it
-# runs again if the pipeline is resumed. They usually sbatch a job of their
-# own, so this job's Slurm variables (which sbatch would inherit) are removed.
-run_done_hooks() {
-    local d="$STATE_DIR/on_done" f
+# Follow-up scripts (e.g. analysis or inspection jobs queued by autodiann-ui).
+# They usually sbatch a job of their own, so this job's Slurm variables (which
+# sbatch would inherit) are removed.
+#
+# run_hooks <dir> once|always
+#   once:   (on_done/, run when the pipeline reaches DONE) a script that
+#           succeeds moves to <dir>/done/; one that fails stays, so it runs
+#           again if the pipeline is resumed.
+#   always: (on_interim/, run after every interim report) scripts stay and run
+#           every time; a failure is logged and otherwise ignored. They must
+#           return quickly: queue a job, or do nothing if one is still queued.
+run_hooks() {
+    local d="$1" mode="$2" f
     for f in "$d"/*.sh; do
         [[ -f "$f" ]] || continue
         log "Running follow-up $(basename "$f")"
@@ -1082,11 +1101,62 @@ run_done_hooks() {
                  case "$_v" in SLURM_*|SBATCH_*) unset "$_v" ;; esac
              done
              bash "$f" ) 2>&1; then
-            mkdir -p "$d/done" && mv -f "$f" "$d/done/"
-        else
+            if [[ "$mode" == "once" ]]; then
+                mkdir -p "$d/done" && mv -f "$f" "$d/done/"
+            fi
+        elif [[ "$mode" == "once" ]]; then
             log "WARNING: follow-up $(basename "$f") failed; it runs again if this pipeline is resumed"
+        else
+            log "WARNING: follow-up $(basename "$f") failed (interim; runs again after the next interim report)"
         fi
     done
+    return 0
+}
+
+# Interim cross-run quantitation: refresh OUT_DIR/interim/ from the .quant
+# files of every run processed so far (no MBR, no raw-file search), then run
+# the on_interim/ follow-ups, so results can be reviewed while acquisition
+# continues. Called in PROCESSING only when no stable file is waiting to be
+# processed. Skipped while there are fewer than INTERIM_MIN_FILES processed
+# runs or fewer than INTERIM_EVERY_N_FILES new ones since the last interim
+# report, and when the final step is due anyway. A failure is logged and never
+# stops the pipeline.
+maybe_run_interim() {
+    [[ "$INTERIM_UPDATES" == "true" ]] || return 0
+    [[ -f "$TRIGGER_FILE" ]] && return 0
+    [[ -n "$n_stable" && $n_stable -ge $TOTAL_FILES_EXPECTED ]] && return 0
+
+    local n last
+    n=$(count_lines "$PROCESSED_LIST")
+    n=${n:-0}
+    last=$(cat "$INTERIM_N_FILE" 2>/dev/null || true)
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [[ $n -ge $INTERIM_MIN_FILES ]] || return 0
+    [[ $(( n - last )) -ge $INTERIM_EVERY_N_FILES ]] || return 0
+
+    cp "$PROCESSED_LIST" "$INTERIM_LIST"
+    log "Interim quantitation ($n files, no MBR)..."
+    INTERIM_STATE="running"
+    set_step "Interim quantitation ($n files)"
+    # Staged copies are kept until the final step (or exit), so each colliding
+    # file is copied once rather than at every interim report; stage_in skips
+    # copies that are already in place.
+    stage_in "$INTERIM_LIST"
+    if bash "$SCRIPT_DIR/final_quant.sh" "$INTERIM_LIST" "$ENV_FILE" interim; then
+        echo "$n" > "$INTERIM_N_FILE"
+        now_iso > "$STATE_DIR/interim_updated_at"
+        INTERIM_STATE="idle"
+        write_status running
+        log "Interim report updated: $OUT_DIR/interim/report.parquet ($n files)"
+        run_hooks "$STATE_DIR/on_interim" always
+    else
+        rm -rf "$OUT_DIR/interim/.new"
+        # Count it as done, so a run that breaks the interim step is not
+        # retried at every poll; the next new file tries again.
+        echo "$n" > "$INTERIM_N_FILE"
+        INTERIM_STATE="failed"
+        log "WARNING: interim quantitation failed ($n files); per-run processing continues"
+    fi
     return 0
 }
 
@@ -1126,6 +1196,9 @@ mkdir -p "$OUT_DIR"
 # them; drop any left by an interrupted step now (on_exit does so on any exit).
 clear_staged_copies
 
+# An interim report interrupted mid-write leaves its outputs in interim/.new/.
+rm -rf "$OUT_DIR/interim/.new"
+
 # ---- RERUN_FROM_SCRATCH override -------------------------------------------
 
 if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
@@ -1144,6 +1217,8 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
           "$OUT_DIR/report-empirical.parquet" \
           "$OUT_DIR/preprocess_report.parquet" \
           "$OUT_DIR/runs/report.parquet"
+    rm -rf "$OUT_DIR/interim"
+    rm -f "$INTERIM_LIST" "$INTERIM_N_FILE" "$STATE_DIR/interim_updated_at"
 
     # Parameter and empirical-library logs, file lists
     rm -f "$STATE_DIR/opt_params.log" "$STATE_DIR/opt_files.txt" \
@@ -1424,12 +1499,20 @@ while true; do
             set_step "Processing ${#to_process[@]} file(s)"
             stage_in "$PROC_BATCH"
             bash "$SCRIPT_DIR/process_run.sh" "$PROC_BATCH"
-            stage_out "$PROC_BATCH"
+            # With interim updates the batch's staged copies stay for the
+            # interim and final steps (removed by the final step or on exit).
+            [[ "$INTERIM_UPDATES" == "true" ]] || stage_out "$PROC_BATCH"
             printf '%s\n' "${to_process[@]}" >> "$PROCESSED_LIST"
+            # Scan again straight away: files that arrived during the batch
+            # are processed before any interim report is made.
+            continue
         fi
 
         n_stable="${#stable_files[@]}"
         log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."
+
+        # Caught up: refresh the interim report if enough new runs are in.
+        maybe_run_interim
 
         if [[ -f "$TRIGGER_FILE" ]]; then
             log "Manual trigger detected (crossrun.sh). Proceeding to final quantitation."
@@ -1469,7 +1552,7 @@ while true; do
     # -----------------------------------------------------------------------
     DONE)
         log "Pipeline complete. Results in $OUT_DIR/final/"
-        run_done_hooks
+        run_hooks "$STATE_DIR/on_done" once
         write_status done 0
         exit 0
         ;;

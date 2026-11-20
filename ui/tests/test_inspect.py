@@ -386,6 +386,56 @@ class InspectEndToEndTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("index.sh", log.read_text())
 
+    def test_live_follow_up(self):
+        # After each interim report: new files converted and the interim
+        # report indexed; skipped while earlier inspection jobs are queued.
+        # At the end, a run with jobs still queued resubmits after them.
+        from autodiann_ui.server import _schedule_follow_ups
+        rid = self.rec["id"]
+        rec = self.store.run(rid)
+        self.assertEqual(_schedule_follow_ups(self.app, rec, {"inspect": True}, {}), {"inspect": ""})
+        state = self.out / ".autodiann_state"
+        live, done = state / "on_interim" / "inspect.sh", state / "on_done" / "inspect.sh"
+        self.assertTrue(live.exists())
+        interim = self.out / "interim" / "report.parquet"
+        interim.parent.mkdir(exist_ok=True)
+        interim.write_text("placeholder")
+        log, queue = self.stubs / "sbatch.log", self.stubs / "queue.txt"
+        try:
+            # The Inspect page falls back to the interim report until the final one exists.
+            hidden = self.report.with_name("hidden.parquet")
+            self.report.rename(hidden)
+            try:
+                code, st = self.api("GET", f"/api/inspect/{rid}")
+            finally:
+                hidden.rename(self.report)
+            self.assertEqual((st["report"], st["interim"], st["report_exists"]),
+                             (str(interim), True, True))
+
+            log.write_text("")
+            r = subprocess.run(["bash", str(live)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f"index.sh {interim}", log.read_text())
+
+            jobs = (self.out / "inspect" / "jobs.txt").read_text().split()[1::2]
+            queue.write_text("".join(f"{j} PENDING\n" for j in jobs))
+            log.write_text("")
+            r = subprocess.run(["bash", str(live)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("skipped", r.stdout)
+            self.assertEqual(log.read_text(), "")
+
+            r = subprocess.run(["bash", str(done)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            calls = log.read_text()
+            self.assertIn(f"--dependency=afterany:{':'.join(sorted(set(jobs)))}", calls)
+            self.assertIn("--wrap", calls)
+            self.assertNotIn("index.sh", calls)
+        finally:
+            queue.unlink(missing_ok=True)
+            shutil.rmtree(interim.parent, ignore_errors=True)
+            shutil.rmtree(state / "on_interim", ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

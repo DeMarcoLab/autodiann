@@ -67,6 +67,7 @@ def summarize(raw, queue_ok, queue, known_job=""):
         "sacct_exit": sacct[1] if len(sacct) > 1 else "",
         "use_empirical": st.get("use_empirical"),
         "files": st.get("files") or {}, "params": st.get("params") or {},
+        "interim": st.get("interim") or {},
         "error": st.get("error", ""), "last_warning": st.get("last_warning", ""),
         "started_at": st.get("started_at", ""), "updated_at": st.get("updated_at", ""),
         "log": st.get("log", ""), "final_files": raw["final_files"],
@@ -327,24 +328,25 @@ def submit(app, body, query):
 
 def _schedule_follow_ups(app, run, follow, values):
     """Queue an analysis and/or the inspection index for when the run finishes
-    (autodiann on_done follow-ups). Returns {kind: "" or an error message}."""
+    (autodiann on_done follow-ups). Unless the config turns interim updates
+    off, both are also refreshed after every interim report while the run is
+    going (on_interim follow-ups): a live analysis of interim/report.parquet,
+    whose tree the final analysis takes over when the run finishes, and the
+    inspection cache and index. Returns {kind: "" or an error message}."""
     out = {}
-    report = f"{run['out_dir'].rstrip('/')}/final/report.parquet"
+    o = run["out_dir"].rstrip("/")
+    report = f"{o}/final/report.parquet"
+    interim = f"{o}/interim/report.parquet"
+    live = str(values.get("INTERIM_UPDATES", "true")).strip().lower() != "false"
     name = app.run_dict(run)["name"]
     if follow.get("analysis"):
         try:
             aname = f"{name}-{time.strftime('%Y-%m-%d')}"
-            config = pio.default_config(_pio_spec(app), report)
-            params = {"name": aname, "run_id": run["id"],
-                      "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
-                      "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
-            # The report does not exist yet: switch to the multiplexed workflow
-            # if it turns out to be multiplexed.
-            prem, spec = _pio_job(app, params, {"adapt": True})
-            prem.schedule(spec, _pio_ui(params), config, run["out_dir"])
-            a = app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
-                                       report=report, run_id=run["id"], job_id="", params=params)
-            app.store.update_run(run["id"], auto_analysis=a["id"])
+            la = _schedule_analysis(app, run, f"{aname}-live", interim, live=True) if live else None
+            a = _schedule_analysis(app, run, aname, report,
+                                   clone_from=la["out_dir"] if la else "")
+            app.store.update_run(run["id"], auto_analysis=a["id"],
+                                 live_analysis=la["id"] if la else "")
             out["analysis"] = ""
         except (ValueError, RemoteError) as e:
             out["analysis"] = str(e)
@@ -352,7 +354,7 @@ def _schedule_follow_ups(app, run, follow, values):
         try:
             # The run's optimised mass accuracy is not known yet: MZ_ERROR if set.
             tol = _inspect_tol(app, dict(run, summary={"params": {"mz_error": values.get("MZ_ERROR")}}))
-            _inspect(app, run).schedule(run["out_dir"], report, name, tol=tol)
+            _inspect(app, run).schedule(run["out_dir"], report, name, tol=tol, live=live)
             app.store.update_run(run["id"], inspect_report=report, auto_inspect=True)
             out["inspect"] = ""
         except (ValueError, RemoteError) as e:
@@ -751,6 +753,22 @@ def pio_log(app, body, query, aid):
 
 # -- raw-data inspection ------------------------------------------------------------
 
+def _schedule_analysis(app, run, aname, report, live=False, clone_from=""):
+    """Write a proteomeio analysis of report under the run's out_dir and have
+    autodiann queue it (pio.PioRemote.schedule). Returns the stored analysis."""
+    config = pio.default_config(_pio_spec(app), report)
+    params = {"name": aname, "run_id": run["id"],
+              "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
+              "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
+    # The report does not exist yet: switch to the multiplexed workflow if it
+    # turns out to be multiplexed.
+    prem, spec = _pio_job(app, params, {"adapt": True})
+    prem.schedule(spec, _pio_ui(params), config, run["out_dir"], live=live, clone_from=clone_from)
+    return app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
+                                  report=report, run_id=run["id"], job_id="", params=params,
+                                  kind="live" if live else "final")
+
+
 def _inspect(app, run):
     p = app.profile(run["profile"])
     return inspect.InspectRemote(app.remote(p["name"]), p.get("inspect_env") or "alphaviz")
@@ -791,6 +809,10 @@ def inspect_prepare(app, body, query, run_id):
     resources = {k: str(v) for k, v in (body.get("resources") or {}).items()}
     res = _inspect(app, r).prepare(r["out_dir"], report, app.run_dict(r)["name"],
                                    resources, bool(body.get("reconvert")), _inspect_tol(app, r))
+    # An interim report is only a stand-in while the run goes: not remembered,
+    # so the Inspect page moves on to the final report once there is one.
+    if report.rstrip("/").endswith("/interim/report.parquet"):
+        report = r.get("inspect_report") or ""
     app.store.update_run(run_id, inspect_report=report, inspect_resources=dict(
         inspect.CONVERT_RESOURCES, **{k: v for k, v in resources.items() if v}))
     return res

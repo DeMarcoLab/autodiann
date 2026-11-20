@@ -82,10 +82,13 @@ def index_script(spec):
 #SBATCH --time={r['time']}
 #SBATCH --output={c}/logs/index_%j.log
 # Written by autodiann-ui: indexes the DIA-NN report for raw-data inspection.
+# $1: the report (default: the one the scripts were written for); submit.sh
+# passes the interim report for a live update.
 
 C={quote(c)}
+R=${{1:-{quote(spec['report'])}}}
 {_env_lines(spec)}
-python "$C/inspect_tool.py" index {quote(spec['report'])} "$C" --tol {float(spec.get('tol') or 20)}
+python "$C/inspect_tool.py" index "$R" "$C" --tol {float(spec.get('tol') or 20)}
 """
 
 
@@ -121,18 +124,39 @@ fi
 '''
 
 
-def submit_script(spec, out_dir, parallel):
+def submit_script(spec, out_dir, parallel, partition="research"):
     """Submits conversion of every raw file whose cache is missing, stale or
     failed (all, with argument "reconvert"), then the index job. Prints the
     number of files to convert and jobs.txt, or "#error <reason>" (exit 1).
-    Run by the Inspect page, and by autodiann as a follow-up of a finished run."""
+    Run by the Inspect page, and by autodiann as a follow-up: "live" after
+    each interim report (the report is $INSPECT_REPORT; does nothing while
+    earlier inspection jobs are still queued, as the next interim report
+    catches up), "after" when the run finishes (if such jobs are still
+    queued, a small job runs this script again once they have ended: their
+    pending array tasks still read todo.tsv, so it cannot be rewritten now)."""
     return f"""#!/bin/bash
 # Written by autodiann-ui: submits the raw-data inspection jobs for one run.
-O={quote(out_dir)}; C={quote(spec['cache'])}; R={quote(spec['report'])}
-want="stale|missing|failed"; [ "${{1:-}}" = reconvert ] && want="ok|$want"
+O={quote(out_dir)}; C={quote(spec['cache'])}; R=${{INSPECT_REPORT:-{quote(spec['report'])}}}
+want="stale|missing|failed"; mode=""
+for a in "$@"; do
+    case "$a" in reconvert) want="ok|$want" ;; live|after) mode=$a ;; esac
+done
 [ -f "$R" ] || {{ echo "#error report not found: $R"; exit 1; }}
 active=$({_JOBS})
-[ -z "$active" ] || {{ echo "#error inspection jobs are still running for this run"; exit 1; }}
+if [ -n "$active" ]; then
+    case "$mode" in
+        live) echo "inspection jobs are still running; this update is skipped"; exit 0 ;;
+        after)
+            ids=$(echo "$active" | awk '{{print $2}}' | sort -u | paste -sd: -)
+            w=$(command sbatch --parsable --dependency=afterany:$ids --partition={partition} \
+                --cpus-per-task=1 --mem=1G --time=00:10:00 --job-name=adui-inspect-after \
+                --output="$C/logs/after_%j.log" --wrap "bash $(printf %q "$C/submit.sh")" 2>&1) \
+                || {{ echo "#error $w"; exit 1; }}
+            echo "inspection jobs $ids are still running; submit.sh runs again after them (job ${{w%%;*}})"
+            exit 0 ;;
+        *) echo "#error inspection jobs are still running for this run"; exit 1 ;;
+    esac
+fi
 {{ {_SOURCES} }} | awk -F'\t' -v w="^($want)$" '$3 ~ w {{print $1 "\t" $2}}' > "$C/todo.tsv"
 n=$(wc -l < "$C/todo.tsv" | tr -d ' ')
 cd "$C" || exit 1
@@ -142,15 +166,17 @@ if [ "$n" -gt 0 ]; then
     a=$(command sbatch --parsable --array=1-$n%{parallel} convert.sh 2>&1) || {{ echo "#error $a"; exit 1; }}
     a=${{a%%;*}}; echo "convert $a" >> jobs.txt; dep="--dependency=afterany:$a"
 fi
-i=$(command sbatch --parsable $dep index.sh 2>&1) || {{ echo "#error $i"; exit 1; }}
+i=$(command sbatch --parsable $dep index.sh "$R" 2>&1) || {{ echo "#error $i"; exit 1; }}
 i=${{i%%;*}}; echo "index $i" >> jobs.txt
 echo "$n"; cat jobs.txt
 """
 
 
-def on_done_write(out_dir, name, script):
-    """Shell writing script as follow-up name of the autodiann run in out_dir."""
-    h = f"{out_dir.rstrip('/')}/.autodiann_state/on_done"
+def on_done_write(out_dir, name, script, when="on_done"):
+    """Shell writing script as follow-up name of the autodiann run in out_dir:
+    when="on_done" runs it once the run finishes, "on_interim" after every
+    interim report."""
+    h = f"{out_dir.rstrip('/')}/.autodiann_state/{when}"
     return (f'mkdir -p {quote(h)} || {{ echo "#error cannot create {h}"; exit 0; }}\n'
             f"printf %s {quote(base64.b64encode(script.encode()).decode())} | base64 -d > "
             f'{quote(h + "/" + name)} || {{ echo "#error cannot write {h}/{name}"; exit 0; }}')
@@ -170,6 +196,8 @@ class InspectRemote:
         o = out_dir.rstrip("/")
         _, out, _ = self.remote._run(f'''
 O={quote(o)}; C={quote(cache_dir(o))}; R={quote(report)}
+# Until the final report exists, a live run's interim report stands in.
+[ -f "$R" ] || {{ [ -f "$O/interim/report.parquet" ] && R="$O/interim/report.parquet"; }}
 {_SOURCES}
 echo {SEP}
 for f in "$C"/raw/*.failed; do
@@ -182,6 +210,7 @@ echo {SEP}
 [ -f "$C/index.h5" ] && echo index || echo noindex
 [ -f "$C/qc.json" ] && echo qc || echo noqc
 [ -f "$R" ] && [ -f "$C/index.h5" ] && [ "$R" -nt "$C/index.h5" ] && echo stale || echo fresh
+echo "$R"
 ls -1t "$C"/logs/*.log 2>/dev/null | head -n 1
 ''')
         p = (_text(out).split(SEP + "\n") + [""] * 4)[:4]
@@ -200,14 +229,16 @@ ls -1t "$C"/logs/*.log 2>/dev/null | head -n 1
                 j = {"kind": kind, "id": job, "running": 0, "pending": 0}
                 jobs.append(j)
             j["running" if state in ("RUNNING", "COMPLETING") else "pending"] += 1
-        flags = p[3].splitlines() + [""] * 5
+        flags = p[3].splitlines() + [""] * 6
+        report = flags[4] or report
         counts = {}
         for s in sources:
             counts[s["state"]] = counts.get(s["state"], 0) + 1
         return {"cache": cache_dir(o), "report": report, "sources": sources, "counts": counts,
                 "jobs": jobs, "active": bool(jobs),
                 "report_exists": flags[0] == "report", "index": flags[1] == "index",
-                "qc": flags[2] == "qc", "index_stale": flags[3] == "stale", "log": flags[4]}
+                "qc": flags[2] == "qc", "index_stale": flags[3] == "stale", "log": flags[5],
+                "interim": report.rstrip("/").endswith("/interim/report.parquet")}
 
     def qc(self, out_dir):
         text = self.remote.read_file(f"{cache_dir(out_dir)}/qc.json")
@@ -227,7 +258,7 @@ ls -1t "$C"/logs/*.log 2>/dev/null | head -n 1
             raise ValueError("Parallel conversions must be a number.")
         files = {"inspect_tool.py": TOOL, "convert.sh": convert_script(spec),
                  "index.sh": index_script(spec),
-                 "submit.sh": submit_script(spec, o, r["parallel"])}
+                 "submit.sh": submit_script(spec, o, r["parallel"], quote(r["partition"]))}
         writes = "\n".join(
             f"printf %s {quote(base64.b64encode(v.encode()).decode())} | base64 -d > "
             f"\"$C/{k}\" || {{ echo \"#error cannot write $C/{k}\"; exit 0; }}"
@@ -259,15 +290,23 @@ mkdir -p "$C/raw" "$C/logs" || {{ echo "#error cannot create $C"; exit 0; }}
         jobs = dict(ln.split()[:2] for ln in lines[1:] if len(ln.split()) >= 2)
         return {"converting": int(lines[0]), "jobs": jobs}
 
-    def schedule(self, out_dir, report, name, resources=None, tol=None):
+    def schedule(self, out_dir, report, name, resources=None, tol=None, live=True):
         """Write the job scripts now and have autodiann run submit.sh when the
-        run in out_dir finishes (an on_done follow-up)."""
+        run in out_dir finishes (an on_done follow-up) and, with live, after
+        every interim report (an on_interim follow-up: converts the new raw
+        files and indexes the interim report)."""
         c = cache_dir(out_dir)
-        self._call(self._write_scripts(out_dir, report, name, resources,
-                                       on_done_write(out_dir, "inspect.sh", f"""#!/bin/bash
+        hooks = on_done_write(out_dir, "inspect.sh", f"""#!/bin/bash
 # Written by autodiann-ui: build the inspection index for the finished run.
-exec bash {quote(c)}/submit.sh
-""") + "\necho ok", tol))
+exec bash {quote(c)}/submit.sh after
+""")
+        if live:
+            interim = f"{out_dir.rstrip('/')}/interim/report.parquet"
+            hooks += "\n" + on_done_write(out_dir, "inspect.sh", f"""#!/bin/bash
+# Written by autodiann-ui: convert new raw files and index the interim report.
+INSPECT_REPORT={quote(interim)} exec bash {quote(c)}/submit.sh live
+""", when="on_interim")
+        self._call(self._write_scripts(out_dir, report, name, resources, hooks + "\necho ok", tol))
 
     def env_path(self):
         _, out, _ = self.remote._run(resolve_env(self.env) + '''

@@ -214,7 +214,7 @@ const ROUTES = [
   [/^#\/run\/([0-9a-f]+)$/, viewRun, "runs"],
   [/^#\/run\/([0-9a-f]+)\/edit$/, (id, rid) => viewEditor({ runId: id }, rid), "runs"],
   [/^#\/analysis$/, viewAnalyses, "analysis"],
-  [/^#\/analysis\/new(?:\?run=([0-9a-f]+))?$/, (runId, rid) => viewPioWorkspace({ runId }, rid), "analysis"],
+  [/^#\/analysis\/new(?:\?run=([0-9a-f]+)(&interim=1)?)?$/, (runId, interim, rid) => viewPioWorkspace({ runId, interim: !!interim }, rid), "analysis"],
   [/^#\/analysis\/([0-9a-f]+)(?:\/([a-z0-9_]+))?$/, (id, node, rid) => viewPioWorkspace({ analysisId: id, nodeId: node }, rid), "analysis"],
   [/^#\/inspect$/, viewInspectList, "inspect"],
   [/^#\/inspect\/([0-9a-f]+)$/, viewInspect, "inspect"],
@@ -292,6 +292,13 @@ function progressOf(s) {
     default:
       return null;
   }
+}
+
+// "N files, updated 5 min ago" for status.json's interim block, or "".
+function interimLabel(i) {
+  if (!i || !i.files) return i && i.state === "running" ? "updating…" : "";
+  return `${i.files} files (no MBR), updated ${fmtAgo(i.updated_at)}` +
+    (i.state === "running" ? " · updating…" : i.state === "failed" ? " · last update failed" : "");
 }
 
 function progressBar(p) {
@@ -436,7 +443,11 @@ async function viewRun(id, rid) {
       callouts.push(h("div", { class: "callout small" }, s.state === "done" ? "Queued when the run finished: " : "When the run finishes, autodiann queues ",
         run.auto_analysis ? h("a", { href: `#/analysis/${run.auto_analysis}` }, "a proteomeio analysis") : null,
         run.auto_analysis && run.auto_inspect ? " and " : null,
-        run.auto_inspect ? h("a", { href: `#/inspect/${id}` }, "the inspection index") : null, "."));
+        run.auto_inspect ? h("a", { href: `#/inspect/${id}` }, "the inspection index") : null, ".",
+        run.live_analysis && s.state !== "done" ? [" Until then, ",
+          h("a", { href: `#/analysis/${run.live_analysis}` }, "a live analysis"),
+          run.auto_inspect ? " and the inspection index follow" : " follows",
+          " the interim report; the final analysis starts from the live analysis's workflow."] : null));
 
     const runStages = stagesOf(s);
     const phaseIdx = runStages.findIndex(([, ps]) => ps.includes(s.phase));
@@ -469,7 +480,8 @@ async function viewRun(id, rid) {
         dl("Last update", s.updated_at ? `${fmtAgo(s.updated_at)}` : ""),
         dl("Scan window", pr.scan_window),
         dl("MS2 mass accuracy", pr.mz_error ? `${pr.mz_error} ppm` : ""),
-        dl("MS1 mass accuracy", pr.ms1_error ? `${pr.ms1_error} ppm` : "")));
+        dl("MS1 mass accuracy", pr.ms1_error ? `${pr.ms1_error} ppm` : ""),
+        dl("Interim report", interimLabel(s.interim))));
   };
 
   const refresh = async () => {
@@ -504,14 +516,17 @@ async function viewRun(id, rid) {
   // -- results --------------------------------------------------------------
   const browser = fileBrowser(run, (path) => dl.start(path));
   const hasReport = () => ((run.summary || {}).final_files || []).includes("report.parquet");
+  const hasInterim = () => !!((run.summary || {}).interim || {}).report;
   resultsPanel.replaceChildren(
     h("div", { class: "row between", style: "margin-bottom:8px" },
       h("h2", { style: "margin:0" }, "Output"),
       h("div", { class: "row" },
         h("button", { class: "small", onclick: () => (location.hash = `#/inspect/${id}`) }, "Inspect raw data"),
         h("button", { class: "small", onclick: () => {
-          if (!hasReport()) toast("No final/report.parquet yet", "bad");
-          else location.hash = `#/analysis/new?run=${id}`;
+          if (hasReport()) location.hash = `#/analysis/new?run=${id}`;
+          else if (run.live_analysis) location.hash = `#/analysis/${run.live_analysis}`;
+          else if (hasInterim()) location.hash = `#/analysis/new?run=${id}&interim=1`;
+          else toast("No final or interim report yet", "bad");
         } }, "Analyze with proteomeio…"),
         h("button", { class: "small", onclick: () => dl.start(`${run.out_dir}/final`) }, "Download final/"))),
     browser.el);
@@ -1375,8 +1390,12 @@ async function viewInspect(id, rid) {
     const todo = (c.missing || 0) + (c.stale || 0) + (c.failed || 0);
     const conv = st.jobs.find((j) => j.kind === "convert"), idx = st.jobs.find((j) => j.kind === "index");
     const callouts = [];
-    if (!st.report_exists && st.run.auto_inspect) callouts.push(h("div", { class: "callout" }, "The index builds automatically when the run finishes."));
-    else if (!st.report_exists) callouts.push(h("div", { class: "callout warn" }, "No report at ", h("code", {}, st.report), " yet; the index needs the run's final report."));
+    if (st.interim) callouts.push(h("div", { class: "callout info small" },
+      "Showing the run's interim report (no match-between-runs), refreshed as runs are processed. ",
+      st.run.auto_inspect ? "New raw files are converted and the index rebuilt after each interim update; " : "",
+      "the final report replaces it when the run finishes."));
+    else if (!st.report_exists && st.run.auto_inspect) callouts.push(h("div", { class: "callout" }, "The index builds automatically once the run has an interim or final report."));
+    else if (!st.report_exists) callouts.push(h("div", { class: "callout warn" }, "No report at ", h("code", {}, st.report), " yet; the index needs the run's interim or final report."));
     if (!total) callouts.push(h("div", { class: "callout warn" }, "autodiann has not processed any raw files for this run yet."));
     if (c.unsupported) callouts.push(h("div", { class: "callout warn small" }, `${c.unsupported} file(s) are not .raw or .mzML and cannot be inspected.`));
     const failed = st.sources.filter((s) => s.state === "failed");
@@ -1425,7 +1444,8 @@ async function viewInspect(id, rid) {
   }
   async function prepare() {
     const resources = Object.fromEntries(Object.entries(resIn).map(([k, el]) => [k, el.value.trim()]));
-    const r = await attempt(() => api("POST", `/api/inspect/${id}/prepare`, { resources, reconvert: reconvert.checked }), "Prepare");
+    const r = await attempt(() => api("POST", `/api/inspect/${id}/prepare`,
+      { resources, reconvert: reconvert.checked, report: st.interim ? st.report : undefined }), "Prepare");
     if (!r) return;
     toast(r.converting ? `Converting ${r.converting} file(s) (job ${r.jobs.convert}); index job ${r.jobs.index}` : `Index job ${r.jobs.index} submitted`, "ok");
     log.reset();
