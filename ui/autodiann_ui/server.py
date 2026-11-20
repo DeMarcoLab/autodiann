@@ -18,10 +18,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import conffile, focus, inspect, pio
+from . import conffile, focus, inspect, pio, update
 from .remote import Remote
 from .session import default_transport
-from .ssh import NotConnected, RemoteError
+from .ssh import LocalShell, NotConnected, RemoteError
 
 STATIC = Path(__file__).resolve().parent / "static"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript",
@@ -92,6 +92,18 @@ def safe_name(text):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("_") or "run"
 
 
+def _local_commit():
+    """The commit of the checkout this UI runs from ("" if not a checkout)."""
+    if update.LOCAL_DIR is None:
+        return ""
+    try:
+        r = subprocess.run(["git", "-C", str(update.LOCAL_DIR), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 class App:
     def __init__(self, store, connection_factory=None):
         self.store = store
@@ -102,6 +114,8 @@ class App:
         self._lock = threading.Lock()
         self.downloads = {}
         self.url = ""  # the UI's address, set by __main__ (focus after a login)
+        self.restart_argv = None  # how to re-exec this server, set by __main__
+        self.code_version = _local_commit()
 
     # -- plumbing -----------------------------------------------------------------
 
@@ -234,6 +248,90 @@ def put_settings(app, body, query):
         app.store.data["download_dir"] = str(Path(d).expanduser())
         app.store.save()
     return get_state(app, body, query)
+
+
+# -- code updates (git pull from GitHub) -------------------------------------------
+
+def _update_targets(app):
+    """{target: (connection, directory)} for the active profile and this UI."""
+    targets = {"local": (LocalShell(), update.LOCAL_DIR)}
+    p = app.store.profile()
+    if p:
+        targets["autodiann"] = (None, p["autodiann_dir"])
+        if p.get("proteomeio_dir"):
+            targets["proteomeio"] = (None, p["proteomeio_dir"])
+    return targets
+
+
+def _update_check(app, target, action):
+    conn, d = _update_targets(app)[target]
+    if d is None:
+        r = update.parse("error\tthis UI is an installed copy, not a git checkout: "
+                         "pull autodiann yourself and reinstall it (or install with pip install -e)")
+        r["dir"] = ""
+        return r
+    try:
+        r = update.check(conn or app.conn(), d, action)
+    except (NotConnected, RemoteError) as e:
+        r = update.parse(f"error\t{e}")
+        r["dir"] = str(d)
+    if target == "local":
+        r["running"] = app.code_version  # the commit this server started from
+    return r
+
+
+def _active_jobs(app):
+    """Runs and analyses of the active profile last seen queued or running."""
+    name = app.store.data["active"]
+    runs = sum(1 for r in app.store.runs(name) if (r.get("summary") or {}).get("active"))
+    pios = sum(1 for a in app.store.analyses(name) if (a.get("status") or {}).get("active"))
+    return {"runs": runs, "analyses": pios}
+
+
+@route("GET", "/api/update")
+def update_status(app, body, query):
+    """Status of each checkout; ?fetch=1 checks GitHub for new commits first."""
+    action = "fetch" if query.get("fetch") else "status"
+    out = {t: _update_check(app, t, action) for t in _update_targets(app)}
+    out["active"] = _active_jobs(app)
+    out["can_restart"] = bool(app.restart_argv)
+    return out
+
+
+@route("POST", "/api/update")
+def update_pull(app, body, query):
+    """Fast-forward body.targets (autodiann, proteomeio, local) to GitHub."""
+    targets = _update_targets(app)
+    wanted = [t for t in body.get("targets") or [] if t in targets]
+    if not wanted:
+        raise ValueError("Nothing to update.")
+    out = {}
+    for t in wanted:
+        out[t] = _update_check(app, t, "pull")
+        if (out[t].get("pull") or {}).get("ok"):
+            name = (app.store.profile() or {}).get("name")
+            if t == "autodiann":
+                app._schemas.pop(name, None)  # config options may have changed
+            elif t == "proteomeio":
+                app._pio_specs.clear()  # steps and parameters may have changed
+    out["active"] = _active_jobs(app)
+    out["can_restart"] = bool(app.restart_argv)
+    return out
+
+
+@route("POST", "/api/restart")
+def restart(app, body, query):
+    """Restart this server (to run newly pulled UI code) on the same port."""
+    if not app.restart_argv:
+        raise ValueError("Restart autodiann-ui from its terminal (Ctrl-C, then start it again).")
+
+    def later():
+        time.sleep(0.5)  # let this response go out
+        print("\nRestarting autodiann-ui with the updated code…", flush=True)
+        # SSH master connections persist (ControlPersist), so no new login.
+        os.execv(sys.executable, app.restart_argv)
+    threading.Thread(target=later, daemon=True).start()
+    return {"ok": True}
 
 
 @route("GET", "/api/connection")

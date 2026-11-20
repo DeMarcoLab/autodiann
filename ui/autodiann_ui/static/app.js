@@ -2074,6 +2074,124 @@ async function viewSettings(rid) {
       h("div", { class: "muted small", style: "margin-top:6px" }, "Results are copied into a subfolder per run.")));
   draw();
   if (!st.profiles.length) edit(null);
+  else view.append(updatesPanel(rid));
+}
+
+// Settings > Updates: git status / fast-forward pull of the cluster's
+// autodiann and proteomeio checkouts and of this UI's own.
+function updatesPanel(rid) {
+  const LABELS = { autodiann: "autodiann (cluster)", proteomeio: "proteomeio (cluster)", local: "autodiann-ui (this computer)" };
+  const body = h("div", {}, h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Reading versions…"));
+  const out = h("div");
+  let st = null;
+  let busy = false;
+  const sameSha = (a, b) => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+
+  const restart = async () => {
+    if (!await attempt(() => api("POST", "/api/restart"), "Restart")) return;
+    out.replaceChildren(h("div", { class: "callout info" }, h("span", { class: "spinner" }), " Restarting autodiann-ui…"));
+    await new Promise((r) => setTimeout(r, 1500));
+    for (let i = 0; i < 60; i++) {
+      try { await api("GET", "/api/state"); location.reload(); return; } catch (e) { /* not up yet */ }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    out.replaceChildren(h("div", { class: "callout bad" }, "autodiann-ui did not come back; check its terminal."));
+  };
+
+  const stateOf = (t, r) => {
+    if (r.error) return h("span", { class: "badge failed" }, "unavailable");
+    if (r.behind && r.ahead) return h("span", { class: "badge lost" }, "diverged");
+    if (r.behind) return h("span", { class: "badge queued" }, `${r.behind} new commit${r.behind > 1 ? "s" : ""}`);
+    if (t === "local" && r.running && r.head && !sameSha(r.running, r.head.sha)) return h("span", { class: "badge queued" }, "restart needed");
+    return h("span", { class: "badge done" }, "up to date");
+  };
+
+  const row = (t, r) => {
+    const notes = [];
+    if (r.error) notes.push(h("div", { class: "callout bad small" }, r.error));
+    if (r.fetch_error) notes.push(h("div", { class: "callout bad small" }, "Could not reach GitHub: ", h("span", { class: "mono" }, r.fetch_error)));
+    if (r.ahead) notes.push(h("div", { class: "muted small" }, `${r.ahead} local commit${r.ahead > 1 ? "s are" : " is"} not on GitHub${r.behind ? "; the branches have diverged, so this must be merged by hand" : ""}.`));
+    if (r.dirty.length) notes.push(h("div", { class: "muted small" }, `Edited here (not committed): ${r.dirty.slice(0, 6).join(", ")}${r.dirty.length > 6 ? ` and ${r.dirty.length - 6} more` : ""}. `,
+      "An update that touches these files is refused."));
+    if (r.behind && r.deps_changed.length) notes.push(h("div", { class: "callout warn small" }, `Changes ${r.deps_changed.join(", ")}: the environment may need updating after this update.`));
+    if (t === "local" && r.running && r.head && !sameSha(r.running, r.head.sha)) {
+      notes.push(h("div", { class: "row" }, h("span", { class: "muted small" }, `Running ${r.running}; the checkout is now at ${r.head.sha}.`),
+        st.can_restart ? h("button", { class: "small primary", onclick: restart }, "Restart to use it") : h("span", { class: "muted small" }, "Restart autodiann-ui to use it.")));
+    }
+    if (r.incoming.length) notes.push(h("details", {}, h("summary", { class: "small" }, `What's new (${r.behind})`),
+      h("table", { class: "files small" }, r.incoming.map((c) => h("tr", {},
+        h("td", { class: "mono" }, c.sha), h("td", { class: "muted" }, fmtTime(c.date)), h("td", {}, c.subject), h("td", { class: "muted" }, c.author))))));
+    return h("tr", {},
+      h("td", {}, h("b", {}, LABELS[t]), h("div", { class: "fname muted small" }, r.dir)),
+      h("td", {}, r.head ? [h("span", { class: "mono" }, r.head.sha), " ", h("span", { class: "muted small" }, fmtTime(r.head.date)), h("div", { class: "small ellipsis", title: r.head.subject }, r.head.subject)] : "",
+        r.branch && r.branch !== "HEAD" ? h("div", { class: "muted small" }, `branch ${r.branch}`) : null),
+      h("td", {}, stateOf(t, r), notes),
+      h("td", { class: "act" }, r.behind && !r.ahead && !r.error ? h("button", { class: "small", disabled: busy, onclick: () => pull([t]) }, "Update") : null));
+  };
+
+  const draw = () => {
+    const ts = ["autodiann", "proteomeio", "local"].filter((t) => st[t]);
+    const pullable = (list) => list.filter((t) => st[t].behind && !st[t].ahead && !st[t].error);
+    const cluster = pullable(["autodiann", "proteomeio"]);
+    const all = pullable(ts);
+    const a = st.autodiann, l = st.local;
+    const mismatch = a && l && a.head && l.head && !a.error && !l.error && !sameSha(a.head.sha, l.head.sha);
+    body.replaceChildren(
+      h("table", { class: "files" }, ts.map((t) => row(t, st[t]))),
+      mismatch ? h("div", { class: "callout warn small", style: "margin-top:8px" },
+        `The cluster's autodiann (${a.head.sha}) and this UI (${l.head.sha}) are on different commits; the UI writes scripts that expect a matching cluster copy.`) : null,
+      h("div", { class: "row", style: "margin-top:10px" },
+        h("button", { disabled: busy, onclick: () => load(true) }, "Check for updates"),
+        cluster.length > 1 ? h("button", { disabled: busy, onclick: () => pull(cluster) }, "Update autodiann + proteomeio") : null,
+        all.length > 1 ? h("button", { class: "primary", disabled: busy, onclick: () => pull(all) }, "Update all") : null));
+  };
+
+  const load = async (fetch) => {
+    busy = true;
+    if (st) draw();
+    if (fetch) out.replaceChildren(h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Checking GitHub…"));
+    const r = await attempt(() => api("GET", `/api/update${fetch ? "?fetch=1" : ""}`), "Updates");
+    busy = false;
+    if (!current(rid)) return;
+    if (fetch) out.replaceChildren();
+    if (!r) { if (!st) body.replaceChildren(); else draw(); return; }
+    st = r;
+    draw();
+  };
+
+  const pull = async (targets) => {
+    const warn = [];
+    if (targets.includes("autodiann") && st.active.runs)
+      warn.push(`${st.active.runs} autodiann run${st.active.runs > 1 ? "s are" : " is"} active: ${st.active.runs > 1 ? "they keep" : "it keeps"} running the current autodiann.sh, but scripts started from now on (e.g. final quantitation) will be the new versions.`);
+    if (targets.includes("proteomeio") && st.active.analyses)
+      warn.push(`${st.active.analyses} proteomeio analys${st.active.analyses > 1 ? "es are" : "is is"} running and may pick up new code partway through.`);
+    if (warn.length && !confirm(`${warn.join("\n\n")}\n\nUpdate anyway?`)) return;
+    busy = true; draw();
+    out.replaceChildren(h("div", { class: "muted small" }, h("span", { class: "spinner" }), ` Updating ${targets.map((t) => LABELS[t]).join(", ")}…`));
+    const r = await attempt(() => api("POST", "/api/update", { targets }), "Update");
+    busy = false;
+    if (!current(rid)) return;
+    if (!r) { out.replaceChildren(); draw(); return; }
+    const msgs = [];
+    for (const t of targets) {
+      const x = r[t];
+      Object.assign(st[t], x);
+      const ok = x.pull && x.pull.ok;
+      msgs.push(h("div", { class: `callout ${ok ? "ok" : "bad"} small` },
+        h("b", {}, LABELS[t]), ok ? ` updated to ${x.head ? x.head.sha : "?"}.` : " was not updated.",
+        !ok && (x.error || (x.pull && x.pull.output)) ? h("pre", { class: "mono small" }, x.error || x.pull.output) : null));
+    }
+    st.active = r.active;
+    out.replaceChildren(...msgs);
+    if (targets.includes("autodiann") || targets.includes("proteomeio")) S.schema = null;
+    draw();
+  };
+
+  load(false);
+  return h("div", { class: "panel" }, h("h2", {}, "Updates"),
+    h("p", { class: "muted small" }, "Pulls the latest code from GitHub (fast-forward only: local commits or conflicting edits are never overwritten). ",
+      "The cluster uses its own git credentials."),
+    body, out);
 }
 
 // ---------------------------------------------------------------------------

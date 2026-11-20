@@ -36,6 +36,13 @@ def main(argv=None):
                  if sys.platform == "win32" else "."), file=sys.stderr)
     sys.stdout.flush()
 
+    if sys.platform != "win32":
+        # For Settings > Updates: re-exec on the same port, without opening
+        # another browser tab (the open page reloads itself).
+        app.restart_argv = [sys.executable, "-m", "autodiann_ui",
+                            "--port", str(server.server_address[1]), "--no-browser"]
+        if args.state:
+            app.restart_argv += ["--state", args.state]
     if not args.no_browser:
         app.url = url  # reconnects from the browser return to it after a login
     # Serve while logging in, so a page left open from before keeps working.

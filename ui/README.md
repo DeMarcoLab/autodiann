@@ -66,6 +66,17 @@ Shows the raw spectra and chromatograms behind a run's identifications, using [a
 
 Lookups for one run read only the spectra in the precursor's retention-time range from the HDF files (one contiguous slice) and run directly on the login node: well under a second, tens of MB. **Compare across runs** reads every run, so it runs as a short `srun` job (2 CPUs, 4 GB, 10 min) on the same partition, and waits for a node. The cluster-side code is `cluster/inspect_tool.py`, sent with each lookup so it always matches the UI version.
 
+## Updates
+
+**Settings → Updates** shows the commit of the cluster's autodiann and proteomeio checkouts (the directories in the cluster profile) and of the checkout this UI runs from. **Check for updates** fetches from GitHub and lists what's new. You can then **Update** each one, **Update autodiann + proteomeio** together, or **Update all**.
+
+- Updates are `git pull --ff-only`. Local commits or uncommitted edits that conflict with the update are never overwritten; the update is refused with git's message.
+- The cluster pulls with its own git credentials, which are not needed once the repositories are public.
+- Updating autodiann while runs are active asks first: a running job keeps its `autodiann.sh` but uses the new versions of scripts it starts later.
+- After the UI's own checkout is updated, **Restart to use it** restarts autodiann-ui on the same port and reloads the page. The SSH login is kept. On Windows, restart it from its terminal instead.
+- Only a checkout can be updated. A copy installed with `pipx install ./ui` (not editable) is not a checkout; reinstall it after pulling, or install with `pip install -e ./ui`.
+- The page warns when the cluster's autodiann and the UI are on different commits, and when an update changes requirements files, since the environment may then need updating.
+
 ## How it works
 
 | Piece | What it does |
