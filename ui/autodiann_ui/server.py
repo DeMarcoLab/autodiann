@@ -677,7 +677,8 @@ def _analysis_dict(a):
 
 
 def _refresh_analysis(app, a):
-    s = _pio(app, a["profile"]).status(a["out_dir"], a.get("job_id", ""))
+    s = _pio(app, a["profile"]).status(a["out_dir"], a.get("job_id", ""),
+                                       live=a.get("kind") == "live")
     s["checked_at"] = int(time.time())
     return _analysis_dict(app.store.update_analysis(
         a["id"], status=s, job_id=s["job_id"] or a.get("job_id", "")))

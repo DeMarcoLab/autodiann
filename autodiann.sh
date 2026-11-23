@@ -1167,7 +1167,7 @@ run_hooks() {
 # with half this job's CPUs, so per-run searching carries on meanwhile; one
 # such job at a time, and the next one takes every run processed by then.
 #
-# Called in PROCESSING after each batch and at each poll. Skipped while an
+# Called in PROCESSING before each batch and at each poll. Skipped while an
 # interim job is queued or running, while there are fewer than
 # INTERIM_MIN_FILES processed runs or fewer than INTERIM_EVERY_N_FILES new ones
 # since the last interim job, and once every expected run is processed (the
@@ -1184,8 +1184,15 @@ maybe_run_interim() {
     n=$(count_lines "$PROCESSED_LIST")
     n=${n:-0}
     [[ $n -ge $TOTAL_FILES_EXPECTED ]] && return 0
-    last=$(count_lines "$INTERIM_LIST")
-    last=${last:-0}
+    # Runs in the last interim job: after a failure, the next one waits for
+    # new runs; a cancelled one (the main job stopped) is redone at once from
+    # the last report that was written.
+    if [[ "$state" == cancelled ]]; then
+        last=$(cat "$INTERIM_N_FILE" 2>/dev/null)
+    else
+        last=$(count_lines "$INTERIM_LIST")
+    fi
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
     [[ $n -ge $INTERIM_MIN_FILES ]] || return 0
     [[ $(( n - last )) -ge $INTERIM_EVERY_N_FILES ]] || return 0
     submit_interim "$n"
@@ -1257,9 +1264,9 @@ cancel_interim() {
     esac
     j=$(interim_job_id)
     [[ -n "$j" ]] && scancel "$j" 2>/dev/null && log "Cancelled interim report job $j"
-    # A job that had not started never records it (a running one does, from
-    # its TERM trap).
-    sed -i 's/"state": "queued"/"state": "cancelled"/' "$INTERIM_STATUS" 2>/dev/null
+    # Recorded here too: a job that had not started never records it, and a
+    # running one's TERM trap may not have run by the time this job looks.
+    sed -i -E 's/"state": "(queued|running)"/"state": "cancelled"/' "$INTERIM_STATUS" 2>/dev/null
     return 0
 }
 
@@ -1599,6 +1606,12 @@ while true; do
 
     # -----------------------------------------------------------------------
     PROCESSING)
+        # Queue an interim report of everything processed so far (its own
+        # job, so searching carries on). Checked before each batch, so a
+        # restarted run reports the runs it had already searched straight
+        # away, and at every poll once caught up.
+        maybe_run_interim
+
         mapfile -t stable_files < <(get_stable_files)
 
         n_stable="${#stable_files[@]}"
@@ -1632,17 +1645,10 @@ while true; do
             # interim and final steps (removed by the final step or on exit).
             [[ "$INTERIM_UPDATES" == "true" ]] || stage_out "$PROC_BATCH"
             printf '%s\n' "${to_process[@]}" >> "$PROCESSED_LIST"
-            # Queue an interim report of everything processed so far (its own
-            # job, so the next batch starts straight away), then scan again.
-            maybe_run_interim
             continue
         fi
 
         log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."
-
-        # Caught up: refresh the interim report if new runs are in and the
-        # last interim job has finished.
-        maybe_run_interim
 
         if [[ -f "$TRIGGER_FILE" ]]; then
             log "Manual trigger detected (crossrun.sh). Proceeding to final quantitation."

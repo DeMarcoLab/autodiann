@@ -76,7 +76,8 @@ PROCESSING
  └─ poll; process newly-stable files with LIB_FOR_RUNS in batches
     of PROCESS_BATCH_SIZE (oldest first), writing .quant files to
     OUT_DIR/runs/temp/
- └─ after each batch, queue a separate Slurm job (half the CPUs) that
+ └─ before each batch and at each poll, queue a separate Slurm job
+    (half the CPUs; one at a time) that
     refreshes the interim cross-run report in OUT_DIR/interim/ from
     the .quant files (no MBR) and runs the on_interim/ follow-ups,
     while searching continues — see "Interim updates"
@@ -205,7 +206,7 @@ DIA-NN writes to `OUT_DIR/interim/.new/`. When it succeeds, each output is moved
 
 An interim report costs one library load plus cross-run FDR and protein inference over the runs so far: minutes, not a search, and growing with the number of runs. It does not delay searching, but it does use a second allocation. To spend less cluster time on it, raise `INTERIM_EVERY_N_FILES`.
 
-The interim job's progress is in `.autodiann_state/interim_status.json` (`state`: `queued`, `running`, `idle` after a success, `failed` or `cancelled`; `job_id`; `files`), which the main job copies into `status.json`. No interim report is queued once every expected run is processed (the final report is next) or after `crossrun.sh` has been triggered; one already running carries on during the final step. When the main job exits it cancels a queued or running interim job, which uses its staged copies. A failed interim report is logged as a `WARNING` and never stops per-run processing; the next processed run tries again.
+The interim job's progress is in `.autodiann_state/interim_status.json` (`state`: `queued`, `running`, `idle` after a success, `failed` or `cancelled`; `job_id`; `files`), which the main job copies into `status.json`. No interim report is queued once every expected run is processed (the final report is next) or after `crossrun.sh` has been triggered; one already running carries on during the final step. When the main job exits it cancels a queued or running interim job, which uses its staged copies; a restarted main job queues a new one at once if it has searched runs that are not in the last interim report. A failed interim report is logged as a `WARNING` and never stops per-run processing; the next processed run tries again.
 
 After each interim report the interim job runs every `OUT_DIR/.autodiann_state/on_interim/*.sh`. Unlike `on_done` scripts, they stay in place and run again after every update. They should return quickly, normally by queuing a Slurm job or doing nothing if theirs is still queued. autodiann-ui uses them for a live proteomeio analysis and for live raw-data inspection.
 

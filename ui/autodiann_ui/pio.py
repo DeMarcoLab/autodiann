@@ -528,9 +528,10 @@ echo ok
         if not text.endswith("ok"):
             raise_remote("could not schedule the analysis", out_b, err)
 
-    def status(self, out_dir, job_id):
+    def status(self, out_dir, job_id, live=False):
         """Job state (status file, Slurm), last log lines and every node's
-        state (options.py status)."""
+        state (options.py status). live: a live analysis (runs after each
+        interim report rather than when the run finishes)."""
         o = quote(out_dir.rstrip("/"))
         _, out, _ = self.remote._run(self._resolve() + f'''
 o={o}; j={quote(job_id or "")}
@@ -563,7 +564,9 @@ else echo "no options.py in $PIO"; fi
         log_lines = p[4].strip().splitlines()
         state, note = st_file.get("state") or ("unknown" if job else "not submitted"), ""
         if state == "waiting":
-            note = "Queued automatically when its autodiann run finishes"
+            note = ("Queued automatically when its autodiann run's first interim report is "
+                    "written, then again after each later one" if live else
+                    "Queued automatically when its autodiann run finishes")
         if q:
             state = "running" if q[0] in ("RUNNING", "COMPLETING") else "queued"
         elif state in ("queued", "running") and queue_ok:
