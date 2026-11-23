@@ -473,3 +473,11 @@ table.samples td { padding: 4px 6px; }
   main#view.wide { padding: 12px; }
   .compare { grid-template-columns: 1fr; }
 }
+
+/* The "i" next to a plot or table title and the note it opens. */
+.info-btn { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; min-height: 0; padding: 0; margin-left: 6px; border-radius: 50%; border: 1px solid var(--border); background: transparent; color: var(--muted, #666); font: italic 600 11px/1 Georgia, serif; cursor: pointer; vertical-align: text-bottom; }
+.info-btn:hover, .info-btn[aria-expanded="true"] { background: var(--info-bg); color: var(--info); border-color: var(--info); }
+.info-box { margin-top: 6px; padding: 8px 10px; border-radius: 6px; background: var(--info-bg); color: var(--text); white-space: pre-line; line-height: 1.45; }
+.info-box[hidden] { display: none; }
+.gallery figcaption { display: flex; align-items: center; }
+.gallery figcaption .info-btn { flex: none; }

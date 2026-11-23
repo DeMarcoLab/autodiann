@@ -288,7 +288,8 @@ st() {
     echo "''' + SEP + r'''"
     cat "$o/.autodiann_state/phase" 2>/dev/null
     echo "''' + SEP + r'''"
-    j=$(grep -o '"job_id": *"[0-9]*"' "$f" 2>/dev/null | grep -o '[0-9][0-9]*')
+    # The first job_id is the run's own; the interim block has another.
+    j=$(grep -o '"job_id": *"[0-9]*"' "$f" 2>/dev/null | head -n 1 | grep -o '[0-9][0-9]*')
     j=${j:-$2}; echo "$j"
     echo "''' + SEP + r'''"
     if [ -n "$j" ] && command -v sacct >/dev/null 2>&1; then

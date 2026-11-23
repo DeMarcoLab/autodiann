@@ -497,7 +497,8 @@ validate_config() {
                 conf_warning OUT_DIR "OUT_DIR already holds an analysis (phase $(cat "$STATE_DIR/phase")); a new job resumes it"
             fi
         fi
-        job=$(grep -oP '"job_id": *"\K[0-9]+' "$STATUS_FILE" 2>/dev/null || true)
+        # The first job_id is the run's own (the interim block has another).
+        job=$(grep -oP '"job_id": *"\K[0-9]+' "$STATUS_FILE" 2>/dev/null | head -n 1 || true)
         if [[ -n "$job" ]] && command -v squeue >/dev/null 2>&1 \
            && [[ -n "$(squeue -h -j "$job" -o %i 2>/dev/null || true)" ]]; then
             conf_error OUT_DIR "autodiann job $job is already queued or running for this OUT_DIR"

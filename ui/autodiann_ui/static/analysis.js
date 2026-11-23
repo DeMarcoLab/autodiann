@@ -230,16 +230,19 @@ function lightbox(items, start) {
   let i = start || 0;
   const img = h("img", { class: "lightbox-img" });
   const cap = h("div", { class: "small muted", style: "margin-top:6px" });
+  const note = h("div", { class: "info-box small", style: "text-align:left" });
   const show = () => {
     const it = items[i];
     img.src = it.url;
     img.alt = it.title;
     cap.textContent = `${it.title}${it.caption ? ` — ${it.caption}` : ""}${items.length > 1 ? `  (${i + 1} / ${items.length})` : ""}`;
+    note.textContent = it.info || "";
+    note.hidden = !it.info;
   };
   const move = (d) => { i = (i + d + items.length) % items.length; show(); };
   const onKey = (e) => { if (e.key === "ArrowRight") move(1); if (e.key === "ArrowLeft") move(-1); };
   document.addEventListener("keydown", onKey);
-  const m = modal(items[i].title, h("div", { style: "text-align:center" }, img, cap), [
+  const m = modal(items[i].title, h("div", { style: "text-align:center" }, img, cap, note), [
     items.length > 1 ? h("button", { onclick: () => move(-1) }, "‹ Previous") : null,
     items.length > 1 ? h("button", { onclick: () => move(1) }, "Next ›") : null,
     h("a", { class: "btn", href: items[i].url, target: "_blank", onclick: (e) => { e.currentTarget.href = items[i].url; } }, "Open"),
@@ -1736,6 +1739,16 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         h("div", {}, h("dt", {}, k.replace(/_/g, " ")), h("dd", { class: "small" }, fmt(v)))));
   }
 
+  // An "i" button and the note it shows or hides: what a plot's axes or a
+  // table's columns mean. [null, null] without a note.
+  function infoToggle(text) {
+    if (!text) return [null, null];
+    const box = h("div", { class: "info-box small", hidden: true }, text);
+    const btn = h("button", { type: "button", class: "info-btn", title: "What this shows", "aria-label": "What this shows", "aria-expanded": "false",
+      onclick: (e) => { e.stopPropagation(); box.hidden = !box.hidden; btn.setAttribute("aria-expanded", String(!box.hidden)); } }, "i");
+    return [btn, box];
+  }
+
   function resultsOf(id, compact) {
     const ss = statusOf(id);
     const rec = ss && ss.record;
@@ -1743,27 +1756,36 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const dir = nodeDir(ss), v = rec.finished;
     const m = rec.manifest || { plots: [], tables: [] };
     const isPlot = tree().T[id] && tree().T[id].kind === "plot";
-    const items = m.plots.map((x) => ({ url: fileUrl(`${dir}/${x.file}`, v), title: x.title, caption: x.caption, file: x.file }));
+    const items = m.plots.map((x) => ({ url: fileUrl(`${dir}/${x.file}`, v), title: x.title, caption: x.caption, info: x.info, file: x.file }));
     const skipped = (rec.summary || {}).skipped_plots || [];
     return h("div", { style: nodeState(id) === "current" ? "" : "opacity:.85" },
       summaryBlock(rec.summary),
       skipped.length ? h("div", { class: "callout warn small" }, `Not drawn: ${skipped.map((x) => `${x.title || x} (${x.reason || "failed"})`).join("; ")}`) : null,
       items.length ? (isPlot && !compact
-        ? h("div", { class: "plot-large" }, items.map((it, i) => h("figure", { "data-file": it.file },
-          h("img", { src: it.url, alt: it.title, loading: "lazy", onclick: () => lightbox(items, i) }),
-          h("figcaption", { class: "small" }, it.title, it.caption ? h("span", { class: "muted" }, ` — ${it.caption}`) : null))))
-        : h("div", { class: "gallery" }, items.map((it, i) => h("figure", { title: it.caption || null, "data-file": it.file },
-          h("img", { src: it.url, loading: "lazy", alt: it.title, onclick: () => lightbox(items, i) }),
-          h("figcaption", { class: "small" }, it.title))))) : null,
+        ? h("div", { class: "plot-large" }, items.map((it, i) => {
+          const [btn, box] = infoToggle(it.info);
+          return h("figure", { "data-file": it.file },
+            h("img", { src: it.url, alt: it.title, loading: "lazy", onclick: () => lightbox(items, i) }),
+            h("figcaption", { class: "small" }, it.title, it.caption ? h("span", { class: "muted" }, ` — ${it.caption}`) : null, btn), box);
+        }))
+        : h("div", { class: "gallery" }, items.map((it, i) => {
+          const [btn, box] = infoToggle(it.info);
+          return h("figure", { title: it.caption || null, "data-file": it.file },
+            h("img", { src: it.url, loading: "lazy", alt: it.title, onclick: () => lightbox(items, i) }),
+            h("figcaption", { class: "small" }, it.title, btn), box);
+        }))) : null,
       m.tables.length && compact ? h("div", { class: "stack small", style: "margin-top:10px" }, m.tables.map((x) => h("div", { class: "row between" },
-        h("span", { class: "ellipsis grow", title: x.caption || x.title }, x.title),
+        h("span", { class: "ellipsis grow", title: [x.caption || x.title, x.info].filter(Boolean).join("\n\n") }, x.title),
         h("button", { class: "small", onclick: () => showTable(x.title, `${dir}/${x.file}`, v, dl && dl.start) }, "View")))) : null,
-      m.tables.length && !compact ? h("table", { class: "files", style: "margin-top:10px" }, m.tables.map((x) => h("tr", {},
-        h("td", {}, x.title, x.caption ? h("div", { class: "muted small" }, x.caption) : null),
+      m.tables.length && !compact ? h("table", { class: "files", style: "margin-top:10px" }, m.tables.map((x) => {
+        const [btn, box] = infoToggle(x.info);
+        return h("tr", {},
+        h("td", {}, x.title, btn, x.caption ? h("div", { class: "muted small" }, x.caption) : null, box),
         h("td", { class: "size" }, x.rows != null ? `${x.rows} rows` : ""),
         h("td", { class: "act" },
           h("button", { class: "small", onclick: () => showTable(x.title, `${dir}/${x.file}`, v, dl && dl.start) }, "View"), " ",
-          dl ? h("button", { class: "small", onclick: () => dl.start(`${dir}/${x.file}`) }, "Download") : null)))) : null,
+          dl ? h("button", { class: "small", onclick: () => dl.start(`${dir}/${x.file}`) }, "Download") : null));
+      })) : null,
       !compact && dl ? h("div", { style: "margin-top:10px" }, h("button", { class: "small", onclick: () => dl.start(dir) }, "Download this step's folder")) : null);
   }
 
