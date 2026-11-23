@@ -57,6 +57,7 @@ OVERRIDES = {
     "EMP_LIB_MIN_FILES": dict(_EMPIRICAL, min=1),
     "EMP_LIB_SUBSET_ONLY": _EMPIRICAL,
     "TOTAL_FILES_EXPECTED": {"min": 1},
+    "PROCESS_BATCH_SIZE": {"min": 0},
     "INTERIM_MIN_FILES": {"when": {"INTERIM_UPDATES": "true"}, "min": 1},
     "INTERIM_EVERY_N_FILES": {"when": {"INTERIM_UPDATES": "true"}, "min": 1},
     "QVALUE": {"min": 0, "max": 1},

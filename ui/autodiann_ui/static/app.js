@@ -296,9 +296,12 @@ function progressOf(s) {
 
 // "N files, updated 5 min ago" for status.json's interim block, or "".
 function interimLabel(i) {
-  if (!i || !i.files) return i && i.state === "running" ? "updating…" : "";
+  if (!i) return "";
+  const going = i.state === "running" ? `updating${i.pending_files ? ` to ${i.pending_files} files` : ""}…`
+    : i.state === "queued" ? `update${i.pending_files ? ` to ${i.pending_files} files` : ""} queued` : "";
+  if (!i.files) return going;
   return `${i.files} files (no MBR), updated ${fmtAgo(i.updated_at)}` +
-    (i.state === "running" ? " · updating…" : i.state === "failed" ? " · last update failed" : "");
+    (going ? ` · ${going}` : i.state === "failed" ? " · last update failed" : "");
 }
 
 function progressBar(p) {

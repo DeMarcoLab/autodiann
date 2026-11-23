@@ -19,7 +19,8 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `preprocess_run.sh` | Per-run first-pass search with in silico library |
 | `gen_empirical.sh` | Empirical spectral library generation |
 | `process_run.sh` | Per-run search with empirical (or in silico) library |
-| `final_quant.sh` | Final MBR + quantitation matrices |
+| `final_quant.sh` | Final MBR + quantitation matrices (and the interim reports, without MBR) |
+| `interim_quant.sh` | Slurm job for one interim report, queued by `autodiann.sh` |
 | `gen_insilico.sh` | In silico library generation from FASTA (optional) |
 | `diann_cfg.sh` | Writes each step's DIA-NN option file (`MOD_FLAGS` + multiplexing flags), passed as `--cfg`; sourced by the DIA-NN step scripts |
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
@@ -72,12 +73,13 @@ WAITING_FOR_EMP (only with USE_EMPIRICAL_FOR_RUNS=true; otherwise
     (reuses .quant files via --use-quant)
 
 PROCESSING
- └─ poll; process all newly-stable files with LIB_FOR_RUNS
-    writing .quant files to OUT_DIR/runs/temp/
- └─ once caught up (no stable file waiting), refresh the interim
-    cross-run report in OUT_DIR/interim/ from the .quant files
-    (no MBR) and run the on_interim/ follow-ups — see
-    "Interim updates"
+ └─ poll; process newly-stable files with LIB_FOR_RUNS in batches
+    of PROCESS_BATCH_SIZE (oldest first), writing .quant files to
+    OUT_DIR/runs/temp/
+ └─ after each batch, queue a separate Slurm job (half the CPUs) that
+    refreshes the interim cross-run report in OUT_DIR/interim/ from
+    the .quant files (no MBR) and runs the on_interim/ follow-ups,
+    while searching continues — see "Interim updates"
  └─ advance to FINAL when TOTAL_FILES_EXPECTED reached
     (or crossrun.sh trigger received)
 
@@ -185,6 +187,9 @@ filenames.
 | `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation. Ignored unless `USE_EMPIRICAL_FOR_RUNS=true` |
 | `EMP_LIB_SUBSET_ONLY` | `false` | Pre-process and build the empirical library from only the `EMP_LIB_MIN_FILES` largest files, even when more are already stable. Mirrors the parameter-optimisation behaviour and speeds up the empirical-library phase on large existing datasets |
 | `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached |
+| `PROCESS_BATCH_SIZE` | `5` | Most raw files searched in one per-run DIA-NN call, oldest first; `0` searches every waiting file in one call |
+
+Each per-run DIA-NN call loads the library once, so a batch saves that load time over searching its files one by one; the files themselves are searched one after another either way. With smaller batches, interim reports follow a backlog (such as a folder of runs that are already finished) instead of waiting until all of it is searched.
 
 ### Interim updates
 
@@ -194,15 +199,15 @@ filenames.
 | `INTERIM_MIN_FILES` | `3` | Processed runs required before the first interim report |
 | `INTERIM_EVERY_N_FILES` | `1` | New processed runs required before the interim report is refreshed again |
 
-During `PROCESSING`, whenever per-run processing has caught up (no stable file is waiting), the job refreshes an interim report. It runs the final step's DIA-NN call (`final_quant.sh … interim`) over every run processed so far. That call reuses their `.quant` files (`--use-quant`, no raw-file search) and writes the quantitation matrices, but never uses MBR. Its option file is `diann-interim.cfg`.
+During `PROCESSING`, after each per-run batch (and at each poll), the job queues an interim report of every run processed so far. The report is made by a Slurm job of its own, `interim_quant.sh` (job name `autodiann-interim`), with half of `CPUS` and DIA-NN threads, the same `MEM_PER_CPU`, a one-day time limit and the log `.autodiann_state/interim_logs/interim_<job>.log`. The main job carries on searching meanwhile. Only one interim job exists at a time: runs processed while it works go into the next one, queued once it has finished. It runs the final step's DIA-NN call (`final_quant.sh … interim`), which reuses the runs' `.quant` files (`--use-quant`, no raw-file search) and writes the quantitation matrices, but never uses MBR. Its option file is `diann-interim.cfg`.
 
 DIA-NN writes to `OUT_DIR/interim/.new/`. When it succeeds, each output is moved into `OUT_DIR/interim/`, with `report.parquet` moved last, so a reader never sees a partial file.
 
-The interim step costs one library load plus cross-run FDR and protein inference: minutes, not a search. It delays the next per-run batch by that much. To trade freshness for throughput on long series of short acquisitions, raise `INTERIM_EVERY_N_FILES`.
+An interim report costs one library load plus cross-run FDR and protein inference over the runs so far: minutes, not a search, and growing with the number of runs. It does not delay searching, but it does use a second allocation. To spend less cluster time on it, raise `INTERIM_EVERY_N_FILES`.
 
-No interim report is made when the final step is about to run: when `TOTAL_FILES_EXPECTED` is reached or `crossrun.sh` has been triggered. A failed interim report is logged as a `WARNING` and never stops per-run processing; the next processed run tries again.
+The interim job's progress is in `.autodiann_state/interim_status.json` (`state`: `queued`, `running`, `idle` after a success, `failed` or `cancelled`; `job_id`; `files`), which the main job copies into `status.json`. No interim report is queued once every expected run is processed (the final report is next) or after `crossrun.sh` has been triggered; one already running carries on during the final step. When the main job exits it cancels a queued or running interim job, which uses its staged copies. A failed interim report is logged as a `WARNING` and never stops per-run processing; the next processed run tries again.
 
-After each interim report the job runs every `OUT_DIR/.autodiann_state/on_interim/*.sh`. Unlike `on_done` scripts, they stay in place and run again after every update. They should return quickly, normally by queuing a Slurm job or doing nothing if theirs is still queued. autodiann-ui uses them for a live proteomeio analysis and for live raw-data inspection.
+After each interim report the interim job runs every `OUT_DIR/.autodiann_state/on_interim/*.sh`. Unlike `on_done` scripts, they stay in place and run again after every update. They should return quickly, normally by queuing a Slurm job or doing nothing if theirs is still queued. autodiann-ui uses them for a live proteomeio analysis and for live raw-data inspection.
 
 ### Search parameters
 
@@ -436,7 +441,7 @@ The job keeps a machine-readable summary of its progress in `OUT_DIR/.autodiann_
   "files": {"stable": 14, "preprocessed": 6, "processed": 11,
             "param_opt_min": 5, "emp_lib_min": 6, "expected": 24},
   "params": {"scan_window": "8", "mz_error": "12.5", "ms1_error": "6.1"},
-  "interim": {"enabled": true, "state": "idle", "files": 9,
+  "interim": {"enabled": true, "state": "idle", "job_id": "123470", "files": 9,
               "updated_at": "2026-10-27T11:31:02-0400",
               "report": "/path/to/diann-result/interim/report.parquet"},
   "last_warning": "",
@@ -454,11 +459,11 @@ The job keeps a machine-readable summary of its progress in `OUT_DIR/.autodiann_
 | `files.stable` | Stable raw files at the last scan (`null` before the first scan). Compare with `param_opt_min`, `emp_lib_min` or `expected`, depending on the phase |
 | `files.preprocessed` / `files.processed` | Files done in the pre-processing (empirical library only) / per-run processing steps |
 | `params` | Scan window and mass accuracies in use (blank until known) |
-| `interim` | Interim report: `state` is `idle`, `running` or `failed` (the last attempt failed); `files` is the number of runs in the last attempt; `updated_at` is when the last successful update finished; `report` is the path once one exists |
+| `interim` | Interim report: `state` is `idle`, `queued`, `running` (an interim job is queued or making a report), `failed` (the last attempt failed, or its job was killed) or `cancelled`; `job_id` is the interim job's; `files` is the number of runs in the last successful report; `updated_at` is when the last successful update finished; `report` is the path once one exists |
 | `last_warning` / `error` | Last `WARNING:` / `ERROR:` line logged; on `failed` or `terminated`, `error` says why the job stopped |
 | `exit_code` | Set once the job has exited |
 
-`updated_at` advances at least every `POLL_INTERVAL`, except during a DIA-NN step, which can take hours. A job killed with `SIGKILL` (e.g. a node failure) cannot update the file, so a monitor should also check the job with `squeue -j <job_id>`. If the file says `queued` or `running` but the job is gone, the job died without recording it.
+`updated_at` advances at least every `POLL_INTERVAL`, except during a DIA-NN step, which can take hours. The interim job's state changes in `interim_status.json` straight away, so read that file for it while a search runs. A job killed with `SIGKILL` (e.g. a node failure) cannot update the file, so a monitor should also check the job with `squeue -j <job_id>`. If the file says `queued` or `running` but the job is gone, the job died without recording it.
 
 The job runs under Slurm, not in your login session, so it is unaffected if your SSH connection drops. Even a submission cut off mid-way completes: `autodiann.sh` ignores the hangup and writes the job ID to `status.json` before printing anything. To pick up monitoring after reconnecting, read `status.json`, check `squeue -j <job_id>`, and follow the `log` file.
 

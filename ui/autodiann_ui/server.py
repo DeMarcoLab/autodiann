@@ -29,6 +29,21 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript",
 ACTIVE = ("queued", "running")
 
 
+def _interim(block, job, queue_ok, queue):
+    """status.json's interim block, with the state of the interim report's
+    own job (interim_status.json), which is newer while the main job is busy
+    in a search. A job recorded as queued or running that has left the queue
+    was killed: failed."""
+    out = dict(block)
+    if job.get("state"):
+        out["state"], out["job_id"] = job["state"], job.get("job_id", "")
+    if out.get("state") in ("queued", "running") and queue_ok and out.get("job_id") not in queue:
+        out["state"] = "failed"
+    if out.get("state") in ("queued", "running"):
+        out["pending_files"] = job.get("files")
+    return out
+
+
 def summarize(raw, queue_ok, queue, known_job=""):
     """One run's display state from status.json, the phase file and Slurm."""
     st = raw["status"] or {}
@@ -67,7 +82,8 @@ def summarize(raw, queue_ok, queue, known_job=""):
         "sacct_exit": sacct[1] if len(sacct) > 1 else "",
         "use_empirical": st.get("use_empirical"),
         "files": st.get("files") or {}, "params": st.get("params") or {},
-        "interim": st.get("interim") or {},
+        "interim": _interim(st.get("interim") or {}, raw.get("interim_job") or {},
+                            queue_ok, queue),
         "error": st.get("error", ""), "last_warning": st.get("last_warning", ""),
         "started_at": st.get("started_at", ""), "updated_at": st.get("updated_at", ""),
         "log": st.get("log", ""), "final_files": raw["final_files"],

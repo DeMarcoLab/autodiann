@@ -298,9 +298,39 @@ STATUS_STEP=""      # what the pipeline is doing right now
 STATUS_WARNING=""   # last WARNING logged
 STATUS_ERROR=""     # last ERROR logged, or why the job stopped
 n_stable=""         # stable raw files at the last scan
-INTERIM_STATE="idle" # interim quantitation: idle, running or failed
+# Written by the interim report's own job (interim_quant.sh), and by
+# submit_interim when it queues one.
+INTERIM_STATUS="$STATE_DIR/interim_status.json"
 
 now_iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+# Slurm job ID of the latest interim report job, if any.
+interim_job_id() {
+    grep -oP '"job_id": *"\K[0-9]+' "$INTERIM_STATUS" 2>/dev/null || true
+}
+
+# True unless Slurm job $1 has left the queue. When squeue itself fails the
+# job is assumed to be still there, so a hiccup never queues a second one.
+job_in_queue() {
+    local q
+    q=$(squeue -h -u "${USER:-$(whoami)}" -o %i 2>/dev/null) || return 0
+    grep -qxF "$1" <<<"$q"
+}
+
+# State of the interim report: idle (none yet, or the last one succeeded),
+# queued, running or failed. A job recorded as queued or running that is no
+# longer in the queue was killed (scancel, time limit, node failure): failed.
+interim_state() {
+    local s j
+    s=$(grep -oP '"state": *"\K[a-z]+' "$INTERIM_STATUS" 2>/dev/null || true)
+    case "$s" in
+        queued|running)
+            j=$(interim_job_id)
+            if [[ -z "$j" ]] || ! job_in_queue "$j"; then s=failed; fi ;;
+        "") s=idle ;;
+    esac
+    echo "$s"
+}
 
 # Number of lines in file $1; nothing if it does not exist.
 count_lines() {
@@ -337,7 +367,8 @@ write_status() {
   },
   "interim": {
     "enabled": $([[ "${INTERIM_UPDATES:-true}" == "true" ]] && echo true || echo false),
-    "state": $(json_str "$INTERIM_STATE"),
+    "state": $(json_str "$(interim_state)"),
+    "job_id": $(json_str "$(interim_job_id)"),
     "files": $(json_int "$(cat "$STATE_DIR/interim_n" 2>/dev/null)"),
     "updated_at": $(json_str "$(cat "$STATE_DIR/interim_updated_at" 2>/dev/null)"),
     "report": $(json_str "$([[ -f "$OUT_DIR/interim/report.parquet" ]] && echo "$OUT_DIR/interim/report.parquet")")
@@ -572,6 +603,8 @@ FILE_STABLE_SECS="${FILE_STABLE_SECS:-120}"
 INTERIM_UPDATES="${INTERIM_UPDATES:-true}"
 INTERIM_MIN_FILES="${INTERIM_MIN_FILES:-3}"
 INTERIM_EVERY_N_FILES="${INTERIM_EVERY_N_FILES:-1}"
+PROCESS_BATCH_SIZE="${PROCESS_BATCH_SIZE:-5}"
+MEM_PER_CPU="${MEM_PER_CPU:-8g}"
 SLURM_PARTITION="${SLURM_PARTITION:-research}"
 LIB_FOR_RUNS=""   # set after empirical library generation
 
@@ -607,6 +640,7 @@ INTERIM_N_FILE="$STATE_DIR/interim_n"
 # only read by the UI's per-file status.
 INTERIM_REPORT_LIST="$STATE_DIR/interim_report_files.txt"
 STABLE_LIST="$STATE_DIR/stable_files.txt"
+INTERIM_LOG_DIR="$STATE_DIR/interim_logs"
 STAGE_DIR="$STATE_DIR/staged"
 STAGE_MAP="$STATE_DIR/staged_map.tsv"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
@@ -620,6 +654,11 @@ write_status running
 
 on_exit() {
     local rc=$?
+    # An interim report job uses this job's staged copies, and its report is
+    # of no use once this job has stopped (or made the final report).
+    if declare -F cancel_interim >/dev/null; then
+        cancel_interim
+    fi
     if declare -F clear_staged_copies >/dev/null; then
         clear_staged_copies
     fi
@@ -1097,9 +1136,9 @@ set_phase_after_params() {
 #   once:   (on_done/, run when the pipeline reaches DONE) a script that
 #           succeeds moves to <dir>/done/; one that fails stays, so it runs
 #           again if the pipeline is resumed.
-#   always: (on_interim/, run after every interim report) scripts stay and run
-#           every time; a failure is logged and otherwise ignored. They must
-#           return quickly: queue a job, or do nothing if one is still queued.
+#   always: scripts stay and run every time; a failure is logged and otherwise
+#           ignored. (The on_interim/ scripts work this way, but are run by
+#           the interim report's own job, interim_quant.sh.)
 run_hooks() {
     local d="$1" mode="$2" f
     for f in "$d"/*.sh; do
@@ -1124,49 +1163,113 @@ run_hooks() {
 # Interim cross-run quantitation: refresh OUT_DIR/interim/ from the .quant
 # files of every run processed so far (no MBR, no raw-file search), then run
 # the on_interim/ follow-ups, so results can be reviewed while acquisition
-# continues. Called in PROCESSING only when no stable file is waiting to be
-# processed. Skipped while there are fewer than INTERIM_MIN_FILES processed
-# runs or fewer than INTERIM_EVERY_N_FILES new ones since the last interim
-# report, and when the final step is due anyway. A failure is logged and never
-# stops the pipeline.
+# continues. The report is made by a Slurm job of its own (interim_quant.sh)
+# with half this job's CPUs, so per-run searching carries on meanwhile; one
+# such job at a time, and the next one takes every run processed by then.
+#
+# Called in PROCESSING after each batch and at each poll. Skipped while an
+# interim job is queued or running, while there are fewer than
+# INTERIM_MIN_FILES processed runs or fewer than INTERIM_EVERY_N_FILES new ones
+# since the last interim job, and once every expected run is processed (the
+# final report is next). A failure is logged and never stops the pipeline.
+INTERIM_LOGGED_JOB=""
 maybe_run_interim() {
     [[ "$INTERIM_UPDATES" == "true" ]] || return 0
-    [[ -f "$TRIGGER_FILE" ]] && return 0
-    [[ -n "$n_stable" && $n_stable -ge $TOTAL_FILES_EXPECTED ]] && return 0
+    local n last state
+    state=$(interim_state)
+    [[ "$state" == queued || "$state" == running ]] && return 0
+    log_interim_result "$state"
 
-    local n last
+    [[ -f "$TRIGGER_FILE" ]] && return 0
     n=$(count_lines "$PROCESSED_LIST")
     n=${n:-0}
-    last=$(cat "$INTERIM_N_FILE" 2>/dev/null || true)
-    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    [[ $n -ge $TOTAL_FILES_EXPECTED ]] && return 0
+    last=$(count_lines "$INTERIM_LIST")
+    last=${last:-0}
     [[ $n -ge $INTERIM_MIN_FILES ]] || return 0
     [[ $(( n - last )) -ge $INTERIM_EVERY_N_FILES ]] || return 0
-
-    cp "$PROCESSED_LIST" "$INTERIM_LIST"
-    log "Interim quantitation ($n files, no MBR)..."
-    INTERIM_STATE="running"
-    set_step "Interim quantitation ($n files)"
-    # Staged copies are kept until the final step (or exit), so each colliding
-    # file is copied once rather than at every interim report; stage_in skips
-    # copies that are already in place.
-    stage_in "$INTERIM_LIST"
-    if bash "$SCRIPT_DIR/final_quant.sh" "$INTERIM_LIST" "$ENV_FILE" interim; then
-        echo "$n" > "$INTERIM_N_FILE"
-        now_iso > "$STATE_DIR/interim_updated_at"
-        cp "$INTERIM_LIST" "$INTERIM_REPORT_LIST.tmp" && mv -f "$INTERIM_REPORT_LIST.tmp" "$INTERIM_REPORT_LIST"
-        INTERIM_STATE="idle"
-        write_status running
-        log "Interim report updated: $OUT_DIR/interim/report.parquet ($n files)"
-        run_hooks "$STATE_DIR/on_interim" always
-    else
-        rm -rf "$OUT_DIR/interim/.new"
-        # Count it as done, so a run that breaks the interim step is not
-        # retried at every poll; the next new file tries again.
-        echo "$n" > "$INTERIM_N_FILE"
-        INTERIM_STATE="failed"
-        log "WARNING: interim quantitation failed ($n files); per-run processing continues"
-    fi
+    submit_interim "$n"
     return 0
+}
+
+# Log once how the last interim job ended ($1: its state).
+log_interim_result() {
+    local j
+    j=$(interim_job_id)
+    [[ -n "$j" && "$j" != "$INTERIM_LOGGED_JOB" ]] || return 0
+    INTERIM_LOGGED_JOB="$j"
+    case "$1" in
+        idle)      log "Interim report updated by job $j: $OUT_DIR/interim/report.parquet ($(cat "$INTERIM_N_FILE" 2>/dev/null) files)" ;;
+        failed)    log "WARNING: interim report job $j failed; per-run processing continues (log: $INTERIM_LOG_DIR/interim_$j.log)" ;;
+        cancelled) log "Interim report job $j was cancelled" ;;
+    esac
+}
+
+# Queue an interim report job for the $1 runs processed so far.
+submit_interim() {
+    local n="$1" cpus threads out tmp
+    cp "$PROCESSED_LIST" "$INTERIM_LIST"
+    # The job reads this job's staged copies, kept until the final step (or
+    # exit), so each colliding file is copied once rather than at every
+    # interim report; stage_in skips copies that are already in place.
+    stage_in "$INTERIM_LIST"
+    cpus=$(( ${SLURM_CPUS_PER_TASK:-2} / 2 ))
+    [[ $cpus -ge 1 ]] || cpus=1
+    threads=$(( THREADS / 2 ))
+    [[ $threads -ge 1 ]] || threads=1
+    mkdir -p "$INTERIM_LOG_DIR"
+    # This job's Slurm variables would otherwise be inherited by the new job.
+    if out=$( for _v in $(compgen -e); do
+                  case "$_v" in (SLURM_*|SBATCH_*) unset "$_v" ;; esac
+              done
+              sbatch --parsable \
+                  --job-name=autodiann-interim \
+                  --partition="$SLURM_PARTITION" \
+                  --cpus-per-task="$cpus" \
+                  --mem-per-cpu="$MEM_PER_CPU" \
+                  --time=1-00:00:00 \
+                  --output="$INTERIM_LOG_DIR/interim_%j.log" \
+                  --error="$INTERIM_LOG_DIR/interim_%j.log" \
+                  --export="ALL,AUTODIANN_SCRIPT_DIR=$SCRIPT_DIR,AUTODIANN_ENV_FILE=$ENV_FILE,AUTODIANN_THREADS=$threads" \
+                  "$SCRIPT_DIR/interim_quant.sh" "$STATE_DIR" 2>&1 ); then
+        out="${out%%;*}"
+        tmp="$INTERIM_STATUS.tmp.$$"
+        printf '{"state": "queued", "job_id": "%s", "files": %d, "started_at": "", "finished_at": ""}\n' \
+            "$out" "$n" > "$tmp" && mv -f "$tmp" "$INTERIM_STATUS"
+        log "Interim report ($n files, no MBR) queued as job $out ($cpus CPUs)"
+    else
+        # Not retried until another run is processed (INTERIM_LIST now
+        # counts these runs), so a broken sbatch is not hammered every poll.
+        tmp="$INTERIM_STATUS.tmp.$$"
+        printf '{"state": "failed", "job_id": "", "files": %d, "started_at": "", "finished_at": "%s"}\n' \
+            "$n" "$(now_iso)" > "$tmp" && mv -f "$tmp" "$INTERIM_STATUS"
+        log "WARNING: could not queue the interim report job: $out"
+    fi
+    write_status running
+}
+
+# Cancel a queued or running interim report job (when this job stops).
+cancel_interim() {
+    local j
+    case "$(grep -oP '"state": *"\K[a-z]+' "$INTERIM_STATUS" 2>/dev/null || true)" in
+        queued|running) ;;
+        *) return 0 ;;
+    esac
+    j=$(interim_job_id)
+    [[ -n "$j" ]] && scancel "$j" 2>/dev/null && log "Cancelled interim report job $j"
+    # A job that had not started never records it (a running one does, from
+    # its TERM trap).
+    sed -i 's/"state": "queued"/"state": "cancelled"/' "$INTERIM_STATUS" 2>/dev/null
+    return 0
+}
+
+# Files $@ oldest first by the raw file's modification time, so a backlog is
+# searched in acquisition order and interim reports grow in that order.
+oldest_first() {
+    local f
+    for f in "$@"; do
+        printf '%s\t%s\n' "$(stat -Lc %Y "$(source_of "$f")" 2>/dev/null || echo 0)" "$f"
+    done | sort -s -n -k1,1 | cut -f2-
 }
 
 # ---------------------------------------------------------------------------
@@ -1205,7 +1308,9 @@ mkdir -p "$OUT_DIR"
 # them; drop any left by an interrupted step now (on_exit does so on any exit).
 clear_staged_copies
 
-# An interim report interrupted mid-write leaves its outputs in interim/.new/.
+# An interim report job left by an earlier job that died without cleaning up
+# is stopped; one interrupted mid-write leaves its outputs in interim/.new/.
+cancel_interim
 rm -rf "$OUT_DIR/interim/.new"
 
 # ---- RERUN_FROM_SCRATCH override -------------------------------------------
@@ -1227,7 +1332,9 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
           "$OUT_DIR/preprocess_report.parquet" \
           "$OUT_DIR/runs/report.parquet"
     rm -rf "$OUT_DIR/interim"
-    rm -f "$INTERIM_LIST" "$INTERIM_N_FILE" "$STATE_DIR/interim_updated_at" "$INTERIM_REPORT_LIST"
+    rm -f "$INTERIM_LIST" "$INTERIM_N_FILE" "$STATE_DIR/interim_updated_at" "$INTERIM_REPORT_LIST" \
+          "$INTERIM_STATUS"
+    rm -rf "$INTERIM_LOG_DIR"
 
     # Parameter and empirical-library logs, file lists
     rm -f "$STATE_DIR/opt_params.log" "$STATE_DIR/opt_files.txt" \
@@ -1494,33 +1601,47 @@ while true; do
     PROCESSING)
         mapfile -t stable_files < <(get_stable_files)
 
-        # Collect all stable files not yet processed and run them in one
-        # DIA-NN call so the library is loaded only once.
+        n_stable="${#stable_files[@]}"
+
+        # Stable files not yet processed, searched in batches of at most
+        # PROCESS_BATCH_SIZE (0: all at once), oldest first. One DIA-NN call
+        # per batch loads the library once for the batch; smaller batches let
+        # interim reports follow a backlog (e.g. a folder of finished runs).
         mapfile -t to_process < <(
             for f in "${stable_files[@]}"; do
                 grep -qxF "$f" "$PROCESSED_LIST" || echo "$f"
             done
         )
-        if [[ ${#to_process[@]} -gt 0 ]]; then
+        n_waiting=${#to_process[@]}
+        if [[ $n_waiting -gt 0 ]]; then
+            if [[ $PROCESS_BATCH_SIZE -gt 0 && $n_waiting -gt $PROCESS_BATCH_SIZE ]]; then
+                mapfile -t to_process < <(oldest_first "${to_process[@]}" | head -n "$PROCESS_BATCH_SIZE")
+            fi
             PROC_BATCH="$STATE_DIR/process_batch.txt"
             printf '%s\n' "${to_process[@]}" > "$PROC_BATCH"
-            log "Processing: ${#to_process[@]} file(s)."
-            set_step "Processing ${#to_process[@]} file(s)"
+            if [[ $n_waiting -gt ${#to_process[@]} ]]; then
+                log "Processing: ${#to_process[@]} of $n_waiting waiting file(s)."
+                set_step "Processing ${#to_process[@]} file(s), $(( n_waiting - ${#to_process[@]} )) more waiting"
+            else
+                log "Processing: ${#to_process[@]} file(s)."
+                set_step "Processing ${#to_process[@]} file(s)"
+            fi
             stage_in "$PROC_BATCH"
             bash "$SCRIPT_DIR/process_run.sh" "$PROC_BATCH"
             # With interim updates the batch's staged copies stay for the
             # interim and final steps (removed by the final step or on exit).
             [[ "$INTERIM_UPDATES" == "true" ]] || stage_out "$PROC_BATCH"
             printf '%s\n' "${to_process[@]}" >> "$PROCESSED_LIST"
-            # Scan again straight away: files that arrived during the batch
-            # are processed before any interim report is made.
+            # Queue an interim report of everything processed so far (its own
+            # job, so the next batch starts straight away), then scan again.
+            maybe_run_interim
             continue
         fi
 
-        n_stable="${#stable_files[@]}"
         log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."
 
-        # Caught up: refresh the interim report if enough new runs are in.
+        # Caught up: refresh the interim report if new runs are in and the
+        # last interim job has finished.
         maybe_run_interim
 
         if [[ -f "$TRIGGER_FILE" ]]; then

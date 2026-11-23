@@ -296,6 +296,8 @@ st() {
     fi
     echo "''' + SEP + r'''"
     ls -1 "$o/final" 2>/dev/null | head -n 50
+    echo "''' + SEP + r'''"
+    cat "$o/.autodiann_state/interim_status.json" 2>/dev/null
 }
 squeue -h -u "${USER:-$(whoami)}" -o '%i|%T|%M|%l|%N|%r' 2>/dev/null
 echo "#rc=$?"
@@ -312,10 +314,11 @@ echo "#rc=$?"
                                "nodes": f[4], "reason": f[5]}
         results = []
         for block in blocks:
-            p = [s.strip("\n") for s in block.split(SEP + "\n")] + [""] * 5
+            p = [s.strip("\n") for s in block.split(SEP + "\n")] + [""] * 6
             results.append({"status": _json_or(p[0]), "phase": p[1].strip(),
                             "job_id": p[2].strip(), "sacct": p[3].strip(),
-                            "final_files": [x for x in p[4].splitlines() if x]})
+                            "final_files": [x for x in p[4].splitlines() if x],
+                            "interim_job": _json_or(p[5].strip(), {}) or {}})
         return queue_ok, queue, results
 
     def read_log(self, out_dir, log_path, offset, limit=256 * 1024):

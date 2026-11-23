@@ -64,8 +64,10 @@ function runFilesPanel(runId, analysisId, rid, onData) {
     else lines.push(h("div", {}, h("b", {}, "Run: "), r.state || "unknown", r.phase ? ` (${r.phase.toLowerCase()})` : ""));
     const i = r.interim || {};
     lines.push(h("div", {}, h("b", {}, "Interim report: "), data.interim_report
-      ? `${i.files || "?"} files${i.updated_at ? `, ${fmtAgo(i.updated_at)}` : ""}${i.state === "failed" ? " (last update failed)" : ""}`
-      : i.state === "running" ? "being made" : "not made yet"));
+      ? `${i.files || "?"} files${i.updated_at ? `, ${fmtAgo(i.updated_at)}` : ""}` +
+        (i.state === "running" ? `; updating${i.pending_files ? ` to ${i.pending_files}` : ""}`
+          : i.state === "queued" ? "; update queued" : i.state === "failed" ? " (last update failed)" : "")
+      : i.state === "running" ? "being made" : i.state === "queued" ? "queued" : "not made yet"));
     if (a) lines.push(h("div", {}, h("b", {}, "Analysis: "), a.state || "not run yet"));
     put(el, head,
       h("div", { class: "fs-status small" }, lines),

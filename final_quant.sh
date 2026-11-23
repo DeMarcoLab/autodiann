@@ -1,7 +1,8 @@
 #!/bin/bash
 # final_quant.sh — full cross-run quantitation matrices, optionally with
 # match-between-runs (MBR).
-# Called directly by autodiann.sh; not submitted as a separate Slurm job.
+# Called directly by autodiann.sh for the final report, and by the interim
+# report's own Slurm job (interim_quant.sh) for interim reports.
 # Reads configuration from $AUTODIANN_ENV_FILE (set by autodiann.sh).
 # MBR is enabled when USE_MBR="true", or when USE_MBR is blank and
 # USE_EMPIRICAL_FOR_RUNS="false" (i.e. the in silico library is used).
@@ -20,6 +21,8 @@ _env_file="${2:-${AUTODIANN_ENV_FILE:-}}"
 : "${_env_file:?AUTODIANN_ENV_FILE not set — run via autodiann.sh, or export AUTODIANN_ENV_FILE=/path/to/.autodiann_state/diann_env.sh}"
 # shellcheck source=/dev/null
 source "$_env_file"
+# An interim report runs as a smaller job of its own (interim_quant.sh).
+THREADS="${AUTODIANN_THREADS:-$THREADS}"
 
 # ml is a shell function and is not inherited by bash subprocesses; re-init.
 if ! command -v ml &>/dev/null; then

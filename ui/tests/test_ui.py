@@ -127,6 +127,19 @@ class SummarizeTest(unittest.TestCase):
         raw["status"]["use_empirical"] = False
         self.assertIs(summarize(raw, True, {})["use_empirical"], False)
 
+    def test_interim_job_state(self):
+        # The interim job's own file is newer than status.json's block.
+        raw = self.raw("running")
+        raw["status"]["interim"] = {"state": "idle", "files": 4}
+        raw["interim_job"] = {"state": "running", "job_id": "9", "files": 7}
+        i = summarize(raw, True, {"5": {"state": "RUNNING"}, "9": {"state": "RUNNING"}})["interim"]
+        self.assertEqual((i["state"], i["files"], i["pending_files"]), ("running", 4, 7))
+        # Recorded as running, but gone from the queue: killed.
+        self.assertEqual(summarize(raw, True, {"5": {"state": "RUNNING"}})["interim"]["state"], "failed")
+        self.assertEqual(summarize(raw, False, {})["interim"]["state"], "running")
+        raw["interim_job"] = {"state": "idle", "job_id": "9", "files": 7}
+        self.assertEqual(summarize(raw, True, {})["interim"]["state"], "idle")
+
     def test_finished_states(self):
         self.assertEqual(summarize(self.raw("done"), True, {})["state"], "done")
         self.assertEqual(summarize(self.raw(None, phase="DONE"), True, {})["state"], "done")
