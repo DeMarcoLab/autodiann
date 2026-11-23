@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import conffile, focus, inspect, pio, update
+from . import conffile, focus, inspect, pio, runfiles, update
 from .remote import Remote
 from .session import default_transport
 from .ssh import LocalShell, NotConnected, RemoteError
@@ -504,6 +504,30 @@ def get_run(app, body, query, run_id):
     return app.refresh([r])[0]
 
 
+@route("GET", "/api/runs/([0-9a-f]+)/files")
+def run_files(app, body, query, run_id):
+    """Per-raw-file status of a run (runfiles), with its live analysis's
+    (query analysis=<id>, default the run's live analysis)."""
+    r = app.store.run(run_id)
+    run = app.refresh([r])[0]
+    aid = (query.get("analysis") or [""])[0] or r.get("live_analysis") or ""
+    a = next((x for x in app.store.analyses(r["profile"]) if x["id"] == aid), None) if aid else None
+    lists = runfiles.read(app.remote(r["profile"]).conn, r["out_dir"], a["out_dir"] if a else "")
+    astate, arunning = runfiles.analysis_job(lists) if a else ("", False)
+    sm = run.get("summary") or {}
+    res = runfiles.classify(lists, sm, arunning)
+    has = lists.get("has", [])
+    res.update({
+        "run": {"active": bool(sm.get("active")), "state": sm.get("state", ""),
+                "phase": sm.get("phase", ""), "step": sm.get("step", ""),
+                "expected": (sm.get("files") or {}).get("expected"),
+                "interim": sm.get("interim") or {}},
+        "analysis": {"id": a["id"], "name": a["name"], "state": astate} if a else None,
+        "interim_report": "interim_report" in has, "final_report": "final_report" in has,
+    })
+    return res
+
+
 @route("DELETE", "/api/runs/([0-9a-f]+)")
 def forget_run(app, body, query, run_id):
     app.store.delete_run(run_id)
@@ -657,7 +681,8 @@ def _pio_job(app, params, run):
         raise ValueError("The cluster environment is not ready: " + "; ".join(env["problems"]))
     return prem, {"name": params["name"], "out_dir": params["out_dir"],
                   "proteomeio_dir": env["proteomeio_dir"], "env_path": env["env_path"],
-                  "args": args, "resources": pio.slurm_resources(params.get("resources"))}
+                  "args": args, "resources": pio.slurm_resources(params.get("resources")),
+                  "inputs": pio.inputs_list(pio.report_of(params.get("config")))}
 
 
 def _pio_params(body):

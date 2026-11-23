@@ -23,7 +23,85 @@ async function getPioSpec(reload) {
   return S.pioSpec;
 }
 
-const fileUrl = (path, v) => `/api/file?${new URLSearchParams({ path, token: S.token, ...(v ? { v } : {}) })}`;
+// ---------------------------------------------------------------------------
+// Raw files of a live run: how far each has got (GET /api/runs/<id>/files)
+// ---------------------------------------------------------------------------
+// [short label, description]; "now" states share their target's colour and pulse.
+const FILE_STATE = {
+  collecting: ["Acquiring", "Still being written or copied (not stable yet)"],
+  stable: ["Waiting for DIA-NN", "Complete; waiting for DIA-NN's next batch"],
+  searching: ["DIA-NN searching now", "In the DIA-NN batch running now"],
+  processed: ["Searched", "Searched by DIA-NN; not in the interim report yet"],
+  reporting: ["Updating report now", "Being added to the interim report now"],
+  in_report: ["In interim report", "In the interim report; not analysed yet"],
+  analysing: ["Analysing now", "In the report the analysis job is working on now"],
+  analysed: ["Analysed", "Included in the analysis's last finished run"],
+};
+const FILE_STATE_ORDER = ["analysed", "analysing", "in_report", "reporting", "processed", "searching", "stable", "collecting"];
+
+// A narrow panel listing a run's raw files, colour-coded by state. Refreshes
+// itself (every 15 s while the run or analysis is going, else every minute);
+// onData(data) is called with each response.
+function runFilesPanel(runId, analysisId, rid, onData) {
+  const el = h("section", { class: "ws-col ws-files", "aria-label": "Raw files" });
+  let data = null, err = "", last = 0, busy = false;
+  const going = () => !!(data && (data.run.active || (data.analysis && ["queued", "running"].includes(data.analysis.state))));
+
+  function draw() {
+    const head = h("div", { class: "ws-col-head" }, h("span", {}, "Raw files"),
+      data ? h("span", { class: "muted small" }, `${data.files.length}${data.run.expected ? ` of ${data.run.expected}` : ""}`) : null);
+    if (!data) {
+      put(el, head, err ? h("div", { class: "callout bad small" }, err)
+        : h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Loading…"));
+      return;
+    }
+    const c = data.counts, r = data.run, a = data.analysis;
+    const legend = h("div", { class: "fs-legend" }, FILE_STATE_ORDER.filter((s) => c[s]).map((s) =>
+      h("div", { class: `fs-row fs-${s}`, title: FILE_STATE[s][1] }, h("span", { class: "fs-dot" }),
+        h("span", { class: "grow" }, FILE_STATE[s][0]), h("span", { class: "muted" }, String(c[s])))));
+    const lines = [];
+    if (r.active) lines.push(h("div", {}, h("b", {}, "DIA-NN: "), r.step || "between steps"));
+    else lines.push(h("div", {}, h("b", {}, "Run: "), r.state || "unknown", r.phase ? ` (${r.phase.toLowerCase()})` : ""));
+    const i = r.interim || {};
+    lines.push(h("div", {}, h("b", {}, "Interim report: "), data.interim_report
+      ? `${i.files || "?"} files${i.updated_at ? `, ${fmtAgo(i.updated_at)}` : ""}${i.state === "failed" ? " (last update failed)" : ""}`
+      : i.state === "running" ? "being made" : "not made yet"));
+    if (a) lines.push(h("div", {}, h("b", {}, "Analysis: "), a.state || "not run yet"));
+    put(el, head,
+      h("div", { class: "fs-status small" }, lines),
+      legend,
+      !data.files.length ? h("div", { class: "muted small" }, "No raw files seen yet.") : null,
+      h("ul", { class: "fs-list" }, data.files.map((f) =>
+        h("li", { class: `fs-row fs-${f.state}`, title: `${f.path}\n${FILE_STATE[f.state][1]}` },
+          h("span", { class: "fs-dot" }), h("span", { class: "fs-name mono" }, f.name)))),
+      data.stable_known ? null : h("div", { class: "muted small", style: "margin-top:8px" },
+        "This run's autodiann does not record which files are stable; unprocessed files are shown as waiting."),
+      err ? h("div", { class: "callout warn small", style: "margin-top:8px" }, err) : null);
+  }
+
+  async function load() {
+    if (busy || S.conn.status !== "connected") return;
+    busy = true;
+    try {
+      const q = analysisId ? `?${new URLSearchParams({ analysis: analysisId })}` : "";
+      data = await api("GET", `/api/runs/${runId}/files${q}`);
+      err = "";
+      if (onData) onData(data);
+    } catch (e) {
+      err = e.message;
+    } finally {
+      busy = false;
+      last = Date.now();
+    }
+    if (current(rid)) draw();
+  }
+  draw();
+  load();
+  every(15000, () => { if (current(rid) && (going() || Date.now() - last > 60000)) load(); });
+  return { el, load };
+}
+
+const fileUrl = (path, v) =>`/api/file?${new URLSearchParams({ path, token: S.token, ...(v ? { v } : {}) })}`;
 
 const NODE_STATE = {
   current: ["Current", "done"], stale: ["Stale", "terminated"], missing: ["Not run", ""],
@@ -398,6 +476,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     : st.channels.length >= 2 ? true : Object.values(st.config.nodes).some((n) => n.step === "channel_split") ? null : false;
   const rootId = () => tree().root;
   const report = () => (st.config.nodes[rootId()] || { params: {} }).params.report || "";
+  const readsInterim = () => /\/interim\/report\.parquet$/.test(report());
   const setReportParam = (v) => { st.config.nodes[rootId()].params.report = v; };
   const active = () => !!st.status.active;
   const nodeDir = (ss) => (ss && ss.dir ? `${st.out_dir}/${ss.dir}` : "");
@@ -565,7 +644,17 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   // flowCol scrolls itself; the other two columns hold a scroller (the
   // pull indicator sits on the column, over it).
   const tabs = h("div", { class: "ws-tabs seg" });
-  const grid = h("div", { class: "ws" }, flowCol, paramsCol, outCol);
+  // The run's raw files and how far each has got, for an analysis that
+  // follows a live run.
+  const files = st.run_id && ((a && a.kind === "live") || readsInterim())
+    ? runFilesPanel(st.run_id, st.id, rid, (d) => {
+      if (run) {
+        run.summary = { ...(run.summary || {}), active: d.run.active, state: d.run.state, interim: d.run.interim };
+        drawHead();
+      }
+      if (st.reportMissing && (readsInterim() ? d.interim_report : d.final_report)) loadRuns(!st.id);
+    }) : null;
+  const grid = h("div", { class: `ws${files ? " with-files" : ""}` }, files ? files.el : null, flowCol, paramsCol, outCol);
   const log = st.id ? logViewer((q) => `/api/pio/${st.id}/log?${q}`, rid) : null;
   const dl = st.id ? downloadsPanel({ analysis_id: st.id }, rid) : null;
   const jobLog = h("details", { class: "panel ws-joblog" }, h("summary", {}, "Job log"), log ? log.el : null);
@@ -629,14 +718,19 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   // A live analysis (queued with a run) follows the run's interim report.
   function liveNote() {
     if (!a || a.kind !== "live") {
-      return /\/interim\/report\.parquet$/.test(report()) ? h("div", { class: "callout warn small" },
-        "This analysis reads an interim report (no match-between-runs), which autodiann replaces as runs are processed.") : null;
+      return [
+        st.reportMissing ? h("div", { class: "callout info small" }, "There is no report at ", h("code", {}, report()), " yet",
+          readsInterim() ? "; autodiann makes the interim report once enough runs are processed, and this page picks it up by itself." : ".",
+          st.runsFromList ? " The run names come from autodiann's list of processed files meanwhile." : "") : null,
+        readsInterim() ? h("div", { class: "callout warn small" },
+          "This analysis reads an interim report (no match-between-runs), which autodiann replaces as runs are processed.") : null];
     }
     const sm = (run && run.summary) || {}, i = sm.interim || {}, f = sm.files || {};
     const going = sm.active || ["queued", "running"].includes(sm.state);
     return h("div", { class: "callout info small" },
       h("b", {}, "Live analysis. "),
-      i.files ? `Interim report of ${i.files}${f.expected ? ` of ${f.expected}` : ""} runs (no match-between-runs), updated ${fmtAgo(i.updated_at)}. ` : "Waiting for the run's first interim report. ",
+      i.files && !st.reportMissing ? `Interim report of ${i.files}${f.expected ? ` of ${f.expected}` : ""} runs (no match-between-runs), updated ${fmtAgo(i.updated_at)}. `
+        : "Waiting for the run's first interim report (made once enough runs are processed); you can set up the steps meanwhile. ",
       going ? "It reruns by itself after each interim update. Changes you save here carry over to the final analysis, which starts when the run finishes."
         : "The run is no longer going; this analysis is not updated any more.",
       run && run.auto_analysis ? [" ", h("a", { href: `#/analysis/${run.auto_analysis}` }, "Final analysis →")] : null);
@@ -1155,13 +1249,17 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     if (!report().startsWith("/")) return;
     const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
     if (!res || !current(rid)) return;
+    st.reportMissing = !!res.missing;
+    st.runsFromList = !!res.missing && res.runs.length > 0;
     st.channels = res.channels;
     st.runsNote = res.note || "";
     const mx = res.channels.length >= 2;
     const hasSplit = Object.values(st.config.nodes).some((n) => n.step === "channel_split");
-    if (mx && !hasSplit) adaptTemplate(true);
+    // Without the report it is not known yet whether it is multiplexed.
+    if (res.missing) { /* keep the workflow as it is */ }
+    else if (mx && !hasSplit) adaptTemplate(true);
     else if (!mx && hasSplit && !st.id && !st.saved) adaptTemplate(false);
-    if (fill) {
+    if (fill && res.runs.length) {
       // A new analysis gets samples tables from the report; an existing one
       // merges the report's runs into the tables it has.
       for (const n of Object.values(st.config.nodes)) {
@@ -1224,6 +1322,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         h("button", { class: "small", disabled: !report().startsWith("/") || null, onclick: async () => {
           const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
           if (!res || !current(rid)) return;
+          if (!res.runs.length) { toast("No report yet, and no processed runs to list", "warn"); return; }
           st.channels = res.channels;
           params.samples = res.runs.map((r) => ({ run: r, include: true, batch: "all", condition: "unknown", time: null }));
           changed(true);
@@ -1834,6 +1933,9 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   if (!current(rid)) return;
   log.poll();
   every(5000, () => { if (active()) { refresh(); if (jobLog.open) log.poll(); } });
-  every(60000, () => { if (!active()) { refresh(); if (jobLog.open) log.poll(); } });
+  every(60000, () => {
+    if (!active()) { refresh(); if (jobLog.open) log.poll(); }
+    if (st.reportMissing && !files) loadRuns(false);
+  });
   jobLog.addEventListener("toggle", () => { if (jobLog.open) log.poll(); });
 }

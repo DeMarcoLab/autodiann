@@ -602,6 +602,11 @@ SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
 TRIGGER_FILE="$STATE_DIR/trigger_final"
 INTERIM_LIST="$STATE_DIR/interim_files.txt"
 INTERIM_N_FILE="$STATE_DIR/interim_n"
+# The files in the current interim report (INTERIM_LIST is the list of the
+# report being made); STABLE_LIST the stable files at the last scan. Both are
+# only read by the UI's per-file status.
+INTERIM_REPORT_LIST="$STATE_DIR/interim_report_files.txt"
+STABLE_LIST="$STATE_DIR/stable_files.txt"
 STAGE_DIR="$STATE_DIR/staged"
 STAGE_MAP="$STATE_DIR/staged_map.tsv"
 touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
@@ -925,8 +930,9 @@ file_state() {
 get_stable_files() {
     local now f src state size changed prev_size
     now=$(( $(date +%s) - $(clock_lag) ))
-    local tmp
+    local tmp stable
     tmp=$(mktemp "$STATE_DIR/.snapshot.XXXXXX")
+    stable=$(mktemp "$STATE_DIR/.stable.XXXXXX")
 
     while IFS= read -r f; do
         # Staged entries are usually absent between steps; the size/times
@@ -943,10 +949,12 @@ get_stable_files() {
         if [[ ( -z "$prev_size" || "$size" == "$prev_size" ) \
               && $(( now - changed )) -ge $FILE_STABLE_SECS ]]; then
             echo "$f"
+            echo "$f" >> "$stable"
         fi
     done < <(get_valid_files)
 
     mv "$tmp" "$SIZE_SNAPSHOT"
+    mv "$stable" "$STABLE_LIST"
 }
 
 top_n_by_size() {
@@ -1145,6 +1153,7 @@ maybe_run_interim() {
     if bash "$SCRIPT_DIR/final_quant.sh" "$INTERIM_LIST" "$ENV_FILE" interim; then
         echo "$n" > "$INTERIM_N_FILE"
         now_iso > "$STATE_DIR/interim_updated_at"
+        cp "$INTERIM_LIST" "$INTERIM_REPORT_LIST.tmp" && mv -f "$INTERIM_REPORT_LIST.tmp" "$INTERIM_REPORT_LIST"
         INTERIM_STATE="idle"
         write_status running
         log "Interim report updated: $OUT_DIR/interim/report.parquet ($n files)"
@@ -1218,7 +1227,7 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
           "$OUT_DIR/preprocess_report.parquet" \
           "$OUT_DIR/runs/report.parquet"
     rm -rf "$OUT_DIR/interim"
-    rm -f "$INTERIM_LIST" "$INTERIM_N_FILE" "$STATE_DIR/interim_updated_at"
+    rm -f "$INTERIM_LIST" "$INTERIM_N_FILE" "$STATE_DIR/interim_updated_at" "$INTERIM_REPORT_LIST"
 
     # Parameter and empirical-library logs, file lists
     rm -f "$STATE_DIR/opt_params.log" "$STATE_DIR/opt_files.txt" \

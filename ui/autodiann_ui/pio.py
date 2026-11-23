@@ -67,15 +67,38 @@ def run_args(run):
     return args
 
 
+# Which raw files of an autodiann interim report a live analysis's job is
+# analysing / last analysed successfully (job_script).
+INPUTS_RUNNING = ".inputs_running.txt"
+INPUTS_DONE = ".inputs_done.txt"
+
+
+def inputs_list(report):
+    """autodiann's list of the raw files in report, when it is a run's interim
+    report (else "")."""
+    r = (report or "").rstrip("/")
+    if not r.endswith("/interim/report.parquet"):
+        return ""
+    return r[:-len("/interim/report.parquet")] + "/.autodiann_state/interim_report_files.txt"
+
+
 def job_script(spec):
     """Slurm batch script running process.py run in the conda env.
 
     spec: name, out_dir, proteomeio_dir, env_path, args (process.py run
-    options), resources. The job keeps OUT/.pio_status.json current
-    (queued/running/done/failed/terminated), like autodiann's status.json.
+    options), resources, and optionally inputs (autodiann's list of the raw
+    files in the report, see inputs_list). The job keeps OUT/.pio_status.json
+    current (queued/running/done/failed/terminated), like autodiann's
+    status.json, and with inputs copies the list to OUT/INPUTS_RUNNING when it
+    starts and to OUT/INPUTS_DONE when it succeeds (for the run's per-file
+    status).
     """
     r = slurm_resources(spec.get("resources"))
     out = spec["out_dir"].rstrip("/")
+    inputs = ""
+    if spec.get("inputs"):
+        inputs = (f'cp -f {quote(spec["inputs"])} "$OUT/{INPUTS_RUNNING}.tmp" 2>/dev/null '
+                  f'&& mv -f "$OUT/{INPUTS_RUNNING}.tmp" "$OUT/{INPUTS_RUNNING}"\n')
     cmd = " ".join(quote(a) for a in [
         f"{spec['proteomeio_dir'].rstrip('/')}/process.py", "run", out, *spec.get("args", [])])
     return f"""#!/bin/bash
@@ -97,6 +120,10 @@ pio_status() {{
 }}
 pio_exit() {{
     local rc=$?
+    if [ -f "$OUT/{INPUTS_RUNNING}" ]; then
+        if [ "$rc" -eq 0 ]; then mv -f "$OUT/{INPUTS_RUNNING}" "$OUT/{INPUTS_DONE}"
+        else rm -f "$OUT/{INPUTS_RUNNING}"; fi
+    fi
     if [ "$rc" -eq 0 ]; then pio_status done 0
     elif [ "$rc" -ge 128 ]; then pio_status terminated "$rc"
     else pio_status failed "$rc"; fi
@@ -104,7 +131,7 @@ pio_exit() {{
 trap pio_exit EXIT
 trap 'exit 143' TERM
 pio_status running null
-
+{inputs}
 # Use the env's python and R; activate it when conda is available so R's
 # environment variables (R_HOME etc.) are set too.
 export PATH="$ENV/bin:$PATH"
@@ -338,7 +365,8 @@ for p in {pk}; do [ -d "$ENV/lib/R/library/$p" ] && echo "$p"; done | tr '\\n' '
         the env cannot read parquet yet.
         """
         _, out, err = self.remote._run(self._resolve() + f'''
-"$ENV/bin/python" - {quote(report)} <<'PYEOF' 2>&1 || echo "#fail"
+if [ ! -f {quote(report)} ]; then echo "#missing"
+else "$ENV/bin/python" - {quote(report)} <<'PYEOF' 2>&1 || echo "#fail"
 import json, sys
 import pyarrow.parquet as pq
 f = pq.ParquetFile(sys.argv[1])
@@ -349,15 +377,21 @@ runs = sorted(set(t.column("Run").to_pylist()))
 chans = sorted({{c for c in t.column("Channel").to_pylist() if c}}) if "Channel" in cols else []
 print(json.dumps({{"runs": runs, "channels": chans, "source": "report"}}))
 PYEOF
+fi
 echo {SEP}
 f={quote(fallback_list)}
 [ -n "$f" ] && [ -f "$f" ] && sed -e 's#.*/##' -e 's/\\.[^.]*$//' "$f" | sort -u
 ''', timeout=120)
         first, _, fb = _text(out).partition(SEP + "\n")
+        runs = [x for x in fb.splitlines() if x.strip()]
+        if first.strip() == "#missing":
+            # Not an error: a live run's interim report appears only once
+            # enough runs are processed.
+            return {"runs": runs, "channels": [], "source": "autodiann" if runs else "none",
+                    "missing": True}
         data = _json_or(first.strip().splitlines()[-1] if first.strip() else "")
         if data:
             return data
-        runs = [x for x in fb.splitlines() if x.strip()]
         reason = first.strip().splitlines()[-2] if len(first.strip().splitlines()) > 1 else first.strip()
         if runs:
             return {"runs": runs, "channels": [], "source": "autodiann",

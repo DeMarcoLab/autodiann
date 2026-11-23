@@ -219,11 +219,12 @@ class JobScriptTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_job(self, extra_env=None, run=None):
+    def run_job(self, extra_env=None, run=None, inputs=""):
         qc = nodes_of(self.cfg, "qc_matrix")[0]
         spec = {"name": "My analysis!", "out_dir": str(self.out),
                 "proteomeio_dir": str(self.pio_dir), "env_path": str(self.env),
-                "args": pio.run_args(run or {"through": qc}), "resources": {"cpus": "4"}}
+                "args": pio.run_args(run or {"through": qc}), "resources": {"cpus": "4"},
+                "inputs": inputs}
         script = pio.job_script(spec)
         self.assertIn("#SBATCH --job-name=pio-My_analysis", script)
         self.assertIn("#SBATCH --cpus-per-task=4", script)
@@ -255,6 +256,22 @@ class JobScriptTest(unittest.TestCase):
         r, status = self.run_job()
         self.assertEqual((status["state"], status["exit_code"]), ("failed", 2))
         self.assertIn("Rscript not found", r.stderr)
+
+    def test_inputs_snapshot(self):
+        lst = self.tmp / "interim_report_files.txt"
+        lst.write_text("/raw/a.raw\n/raw/b.raw\n")
+        r, status = self.run_job(inputs=str(lst))
+        self.assertEqual(status["state"], "done", r.stderr)
+        self.assertEqual((self.out / pio.INPUTS_DONE).read_text(), lst.read_text())
+        self.assertFalse((self.out / pio.INPUTS_RUNNING).exists())
+        lst.write_text("/raw/a.raw\n/raw/b.raw\n/raw/c.raw\n")
+        r, status = self.run_job({"FAKE_FAIL": "1"}, inputs=str(lst))
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual((self.out / pio.INPUTS_DONE).read_text(), "/raw/a.raw\n/raw/b.raw\n")
+        self.assertFalse((self.out / pio.INPUTS_RUNNING).exists())
+        self.assertEqual(pio.inputs_list("/d/out/interim/report.parquet"),
+                         "/d/out/.autodiann_state/interim_report_files.txt")
+        self.assertEqual(pio.inputs_list("/d/out/final/report.parquet"), "")
 
     def test_bad_resources(self):
         with self.assertRaises(ValueError):
@@ -351,6 +368,10 @@ class PioEndToEndTest(unittest.TestCase):
         code, runs = self.api("POST", "/api/pio/runs", {"report": str(self.report)})
         self.assertEqual(code, 200, runs)
         self.assertEqual(runs["runs"], ["Buffer_1", "ctrl_1", "ctrl_2", "trt_1", "trt_2"])
+        # No interim report yet: not an error.
+        code, none = self.api("POST", "/api/pio/runs", {"report": str(self.tmp / "diann" / "interim" / "report.parquet")})
+        self.assertEqual(code, 200, none)
+        self.assertEqual((none["missing"], none["runs"]), (True, []))
 
         out = self.tmp / "diann" / "proteomeio" / "a1"
         samples = [{"run": r, "include": not r.startswith("Buffer"), "batch": "all",
