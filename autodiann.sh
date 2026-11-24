@@ -1207,7 +1207,9 @@ log_interim_result() {
     [[ -n "$j" && "$j" != "$INTERIM_LOGGED_JOB" ]] || return 0
     INTERIM_LOGGED_JOB="$j"
     case "$1" in
-        idle)      log "Interim report updated by job $j: $OUT_DIR/interim/report.parquet ($(cat "$INTERIM_N_FILE" 2>/dev/null) files)" ;;
+        idle)      log "Interim report updated by job $j: $OUT_DIR/interim/report.parquet ($(cat "$INTERIM_N_FILE" 2>/dev/null) files)"
+                   # A later success supersedes an earlier interim failure.
+                   [[ "$STATUS_WARNING" == *"interim report job"* ]] && STATUS_WARNING="" ;;
         failed)    log "WARNING: interim report job $j failed; per-run processing continues (log: $INTERIM_LOG_DIR/interim_$j.log)" ;;
         cancelled) log "Interim report job $j was cancelled" ;;
     esac
