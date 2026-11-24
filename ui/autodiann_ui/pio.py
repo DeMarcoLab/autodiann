@@ -237,6 +237,16 @@ def with_report(config, report):
     return cfg
 
 
+def read_local_status(out_dir):
+    """A local analysis's .pio_status.json ({} when missing or unreadable)."""
+    try:
+        with open(os.path.join(out_dir, ".pio_status.json")) as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def write_local_status(out_dir, state, note="", job_id=""):
     """Set a local analysis's .pio_status.json (written by this UI while it
     copies the report, before the job takes over)."""
@@ -588,7 +598,7 @@ PYEOF
         cfg = self.remote.read_file(f"{o}/{CONFIG_FILE}")
         return {"ui": _json_or(ui) if ui else None, "config": _json_or(cfg) if cfg else None}
 
-    def _write_and_check(self, out, files, then="", before=""):
+    def _write_and_check(self, out, files, then="", before="", timeout=60):
         """Run the shell in before (it may refuse with "#error ..."; exit 0),
         validate analysis.json with options.py, and only then write files to
         OUT and run the shell in then. Returns its output; raises on a problem."""
@@ -602,7 +612,7 @@ msg=$("$PY" "$PIO/options.py" check "$T" 2>&1) || {{ rm -rf "$T"; echo "#invalid
 for f in "$T"/* "$T"/.[!.]*; do [ -e "$f" ] && mv -f "$f" "$OUT/"; done; rmdir "$T"
 {then}
 echo "#ok"
-''')
+''', timeout=timeout)
         text = _text(out_b).strip()
         for line in text.splitlines():
             if line.startswith("#error"):
@@ -627,6 +637,22 @@ echo "#ok"
 j=$(job_of "$OUT")
 if job_alive "$j"; then echo "#error job $j is still running for this analysis"; exit 0; fi'''
 
+    def _stop_running(self, job_id=""):
+        """Shell: stop the analysis's queued or running job (a live analysis's
+        automatic update, replaced by a manual run; job_id when its status
+        file no longer names it) and wait until it is gone, so its exit trap
+        has written its status before the next job starts."""
+        kill = ('kill -TERM -- -"$j" 2>/dev/null || kill -TERM "$j" 2>/dev/null' if self.local
+                else 'scancel "$j" 2>/dev/null')
+        return self._alive + f'''
+j={quote(job_id) if job_id else '$(job_of "$OUT")'}
+if job_alive "$j"; then
+    {kill}
+    for _ in $(seq 1 90); do job_alive "$j" || break; sleep 1; done
+    if job_alive "$j"; then echo "#error job $j did not stop within 90 s; try again"; exit 0; fi
+    echo "stopped job $j"
+fi'''
+
     def _launch(self):
         return (_LAUNCH_LOCAL if self.local else _LAUNCH_SLURM) + '\necho "#job $id"\n'
 
@@ -637,22 +663,33 @@ if job_alive "$j"; then echo "#error job $j is still running for this analysis";
             raise RemoteError(f"submission failed: {text[-300:]}")
         return jobs[-1]
 
-    def submit(self, spec, ui, config, launch=True):
+    def submit(self, spec, ui, config, launch=True, replace=False):
         """Write the settings and the job for spec (job_script) and start it
         (sbatch, or locally a background process). launch=False writes
         everything but starts nothing (a local analysis copies its report
-        first, then calls launch)."""
+        first, then calls launch). replace: stop a job still queued or
+        running for the analysis (once the settings are found valid) instead
+        of refusing."""
         out = spec["out_dir"].rstrip("/")
         files = dict(self._files(ui, config), **{"proteomeio_job.sh": job_script(spec)})
-        # A queued or running job keeps the job script it was submitted with.
-        text = self._write_and_check(out, files, before=self._refuse_if_running(),
-                                     then=self._launch() if launch else "")
+        # A queued or running job keeps the job script it was submitted with
+        # (sbatch copies it; bash keeps the replaced file open).
+        if replace:
+            text = self._write_and_check(out, files, then=(
+                self._stop_running() + "\n" + self._launch()) if launch else "", timeout=180)
+        else:
+            text = self._write_and_check(out, files, before=self._refuse_if_running(),
+                                         then=self._launch() if launch else "")
         return self._job_id(text) if launch else ""
 
-    def launch(self, out_dir):
-        """Start the job already written to out_dir; returns its ID."""
-        _, out_b, err = self.remote._run(f"OUT={quote(out_dir.rstrip('/'))}\n"
-                                         + self._refuse_if_running() + "\n" + self._launch())
+    def launch(self, out_dir, replace=False, old_job=""):
+        """Start the job already written to out_dir; returns its ID. replace:
+        stop the one still running for it (old_job, else the one its status
+        file names) first (see submit)."""
+        _, out_b, err = self.remote._run(
+            f"OUT={quote(out_dir.rstrip('/'))}\n"
+            + (self._stop_running(old_job) if replace else self._refuse_if_running())
+            + "\n" + self._launch(), timeout=180 if replace else 60)
         text = _text(out_b).strip()
         for line in text.splitlines():
             if line.startswith("#error"):

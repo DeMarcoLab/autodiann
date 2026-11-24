@@ -857,23 +857,26 @@ def _fetch_report(app, a, state):
         shutil.rmtree(incoming, ignore_errors=True)
 
 
-def _start_local(app, a, run):
+def _start_local(app, a, run, replace=False):
     """Write a local analysis's settings and job, then (in the background)
-    copy its report from the cluster and start the job."""
+    copy its report from the cluster and start the job (with replace,
+    stopping the one still running for it, see PioRemote.submit)."""
     if a["id"] in app._fetching:
         raise ValueError("The report is still being copied for this analysis.")
     params = dict(a["params"], profile=a["profile"])
     out = params["out_dir"]
     prem, spec = _pio_job(app, params, run)
     prem.submit(spec, _pio_ui(params), pio.with_report(params["config"], pio.local_report(out)),
-                launch=False)
+                launch=False, replace=replace)
+    # The status file is about to say "fetching": the job to stop, from it now.
+    old_job = (pio.read_local_status(out).get("job_id") or "") if replace else ""
     state = app._fetching[a["id"]] = {"job": None, "cancel": False}
     pio.write_local_status(out, "fetching")
 
     def work():
         try:
             _fetch_report(app, a, state)
-            job_id = prem.launch(out)
+            job_id = prem.launch(out, replace=replace, old_job=old_job)
             app.store.update_analysis(a["id"], job_id=job_id)
         except InterruptedError:
             pio.write_local_status(out, "terminated", "Cancelled while copying the report.")
@@ -1006,14 +1009,17 @@ def pio_save(app, body, query):
 @route("POST", "/api/pio/submit")
 def pio_submit(app, body, query):
     """Save the settings and run stages: body.run = {stages, through, force}.
-    A local analysis copies its report first, in the background."""
+    A local analysis copies its report first, in the background.
+    body.replace: stop the analysis's job if one is still queued or running
+    (a live analysis's automatic update) rather than refusing."""
     params = _pio_params(body)
+    replace = bool(body.get("replace"))
     if _is_local(params):
         a = _put_analysis(app, params)
-        _start_local(app, a, body.get("run") or {})
+        _start_local(app, a, body.get("run") or {}, replace=replace)
         return _refresh_analysis(app, app.store.analysis(a["id"]))
     prem, spec = _pio_job(app, params, body.get("run") or {})
-    job_id = prem.submit(spec, _pio_ui(params), params["config"])
+    job_id = prem.submit(spec, _pio_ui(params), params["config"], replace=replace)
     return _refresh_analysis(app, _put_analysis(app, params, job_id))
 
 

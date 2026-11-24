@@ -504,6 +504,10 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   const readsInterim = () => /\/interim\/report\.parquet$/.test(report());
   const setReportParam = (v) => { st.config.nodes[rootId()].params.report = v; };
   const active = () => !!st.status.active;
+  // A live analysis's job is mostly an automatic update (after each interim
+  // report); running by hand stops it and starts one with these settings.
+  const replaces = () => active() && !!a && a.kind === "live" && st.status.state !== "fetching";
+  const blocked = () => active() && !replaces();
   const nodeDir = (ss) => (ss && ss.dir ? `${st.out_dir}/${ss.dir}` : "");
   const pv = (id, k) => st.config.nodes[id].params[k];
   const isLocal = () => st.where === "local";
@@ -718,13 +722,14 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       h("div", { class: "row" },
         h("button", { onclick: save, disabled: !anyDirty() || null, title: "Write the settings to the analysis folder without running anything" },
           anyDirty() && st.id ? "Save*" : "Save"),
-        h("button", { class: "primary", disabled: active() || null, onclick: (e) => submit({}, e.target),
-          title: "Run every step that is not current (hidden branches excepted); current steps are kept" }, "Run all"),
+        h("button", { class: "primary", disabled: blocked() || null, onclick: (e) => submit({}, e.target),
+          title: "Run every step that is not current (hidden branches excepted); current steps are kept"
+            + (replaces() ? ". Stops the running update job first." : "") }, "Run all"),
         s.active ? h("button", { class: "danger", onclick: cancel }, "Cancel job") : null,
         h("button", { class: "small", title: "More", onclick: (e) => {
           const r = e.target.getBoundingClientRect();
           contextMenu(r.left, r.bottom + 4, [
-            { label: "Rerun everything from the start", disabled: active(), onclick: () => confirm("Rerun every step? Current outputs are recomputed.") && submit({ force: true }) },
+            { label: "Rerun everything from the start", disabled: blocked(), onclick: () => confirm("Rerun every step? Current outputs are recomputed.") && submit({ force: true }) },
             st.id ? { label: "Download the analysis folder", onclick: () => dl.start(st.out_dir) } : null,
             st.id ? { label: "Delete outputs no step uses", disabled: active(), onclick: () => collectGarbage(false) } : null,
             (s.legacy || []).length ? { label: "Delete old stage outputs", danger: true, disabled: active(), onclick: () => collectGarbage(true) } : null,
@@ -762,7 +767,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       h("b", {}, "Live analysis. "),
       i.files && !st.reportMissing ? `Interim report of ${i.files}${f.expected ? ` of ${f.expected}` : ""} runs (no match-between-runs), updated ${fmtAgo(i.updated_at)}. `
         : "Waiting for the run's first interim report (made once enough runs are processed); you can set up the steps meanwhile. ",
-      going ? `It reruns by itself after each interim update${isLocal() ? " (on this computer, while autodiann-ui is running)" : ""}. Changes you save here carry over to the final analysis, which starts when the run finishes.`
+      going ? `It reruns by itself after each interim update${isLocal() ? " (on this computer, while autodiann-ui is running)" : ""}. You can also run steps by hand at any time (that stops an update still running). Changes you save here carry over to the final analysis, which starts when the run finishes.`
         : "The run is no longer going; this analysis is not updated any more.",
       run && run.auto_analysis ? [" ", h("a", { href: `#/analysis/${run.auto_analysis}` }, "Final analysis →")] : null);
   }
@@ -1042,8 +1047,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const sibs = isRoot ? [] : tree().T[n.parent].children.filter((c) => c !== id && st.config.nodes[c].step === n.step);
     const hidden = hiddenSet().has(id);
     contextMenu(x, y, [
-      { label: "Run this step", disabled: active() || !n.active, onclick: () => submit({ nodes: [id] }) },
-      { label: "Run everything up to here", disabled: active() || !n.active, onclick: () => submit({ through: id }) },
+      { label: "Run this step", disabled: blocked() || !n.active, onclick: () => submit({ nodes: [id] }) },
+      { label: "Run everything up to here", disabled: blocked() || !n.active, onclick: () => submit({ through: id }) },
       "-",
       ...addMenus(id),
       "-",
@@ -1064,7 +1069,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   function plotMenu(pid, x, y) {
     const n = tree().T[pid];
     contextMenu(x, y, [
-      { label: "Draw this plot", disabled: active() || !n.active, onclick: () => submit({ nodes: [pid] }) },
+      { label: "Draw this plot", disabled: blocked() || !n.active, onclick: () => submit({ nodes: [pid] }) },
       { label: n.skip ? "Turn on" : "Skip", onclick: () => { st.config.nodes[pid].skip = !n.skip; structureChanged(); } },
       { label: "Duplicate plot", title: "A second copy, e.g. with other axis limits", onclick: () => { const c = forkNode(pid, false); structureChanged(c); } },
       { label: "Delete plot", danger: true, onclick: () => { removeBranch(pid); structureChanged(n.parent); } },
@@ -1620,7 +1625,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const n = tree().T[id], s = CAT[n.step] || { title: n.step, fields: [], desc: "" };
     const state = nodeState(id);
     const isRoot = id === rootId();
-    const canRun = !active() && n.active && !n.missing.length;
+    const canRun = !blocked() && n.active && !n.missing.length;
     const orgdb = n.step === "enrich" && st.orgdbs && !st.orgdbs.includes(n.params.go_organism);
     // The samples table needs room: the parameters column widens for it.
     grid.classList.toggle("wide-params", n.step === "samples" || n.step === "rna_load");
@@ -1741,7 +1746,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
           : state === "n/a" ? "Not applicable to this report."
           : state === "invalid" ? "This step can't run here (see its parameters)."
           : !st.id ? "Save or run the analysis to see results here."
-          : h("div", {}, "Not run yet. ", h("button", { class: "small primary", disabled: active() || !n.active || null, onclick: (e) => submit({ nodes: [id] }, e.target) }, n.kind === "plot" ? "Draw it" : "Run this step"))));
+          : h("div", {}, "Not run yet. ", h("button", { class: "small primary", disabled: blocked() || !n.active || null, onclick: (e) => submit({ nodes: [id] }, e.target) }, n.kind === "plot" ? "Draw it" : "Run this step"))));
     }
     if (["quant", "correct"].includes(n.step) && ss.record) parts.push(proteinLookup(id));
     put(outMain, parts);
@@ -1931,8 +1936,10 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       || Object.keys(st.config.nodes).find((x) => st.config.nodes[x].step === "samples");
     if (de && sid && conditionsAt(sid).length < 2 && isMx() === false
       && !confirm("Fewer than two conditions are assigned, so there will be no differential abundance. Run anyway?")) return;
+    const replace = replaces();
+    if (replace && !confirm(`The automatic update ${isLocal() ? `(process ${st.status.job_id})` : `(Slurm job ${st.status.job_id})`} is still ${st.status.state}. Stop it and run with these settings? Later interim reports still start updates.`)) return;
     if (btn) btn.disabled = true;
-    const r = await attempt(() => api("POST", "/api/pio/submit", body({ run: runSpec })), "Run");
+    const r = await attempt(() => api("POST", "/api/pio/submit", body({ run: runSpec, replace })), "Run");
     if (btn) btn.disabled = false;
     if (r && current(rid)) {
       toast(isLocal() ? "Copying the report from the cluster, then running here" : `Submitted job ${r.job_id}`, "ok");

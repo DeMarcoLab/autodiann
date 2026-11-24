@@ -738,6 +738,34 @@ class LocalAnalysisTest(unittest.TestCase):
         self.assertEqual(a3["status"]["state"], "failed")
         self.assertIn("no report", a3["status"]["note"])
 
+    def test_replace_running_job(self):
+        """A manual run of a live analysis stops the update still running
+        (body.replace); without it, the run is refused."""
+        import time
+        code, specs = self.api("GET", "/api/pio/spec")
+        out = self.local_root / "busy"
+        out.mkdir(parents=True)
+        (out / "proteomeio_job_old.sh").write_text("sleep 60\n")
+        old = subprocess.Popen(["bash", "proteomeio_job_old.sh"], cwd=out, start_new_session=True)
+        self.addCleanup(lambda: old.poll() is None and old.kill())
+        (out / ".pio_status.json").write_text(json.dumps({"state": "running", "job_id": str(old.pid)}))
+        body = {"name": "busy", "out_dir": str(out), "where": "local",
+                "config": pio.default_config(specs["spec"], str(self.report))}
+        code, a = self.api("POST", "/api/pio/submit", body)
+        self.assertEqual(code, 502, a)
+        self.assertIn("still running", a["error"])
+        self.assertIsNone(old.poll())
+
+        code, a = self.api("POST", "/api/pio/submit", dict(body, replace=True))
+        self.assertEqual(code, 200, a)
+        a = self.wait_done(a["id"])
+        self.assertEqual(a["status"]["state"], "done", a["status"])
+        self.assertNotEqual(a["job_id"], str(old.pid))
+        end = time.time() + 5
+        while old.poll() is None and time.time() < end:
+            time.sleep(0.1)
+        self.assertIsNotNone(old.poll())
+
     def test_local_follow_ups(self):
         from autodiann_ui.server import _drive_local, _schedule_follow_ups
         run = self.store.add_run("t", str(self.tmp / "cluster" / "autodiann.conf"), str(self.run_out))
