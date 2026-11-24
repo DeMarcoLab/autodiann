@@ -316,6 +316,55 @@ def default_config(spec, report="", samples=None, multiplexed=False):
     return cfg
 
 
+# proteomeio organism -> (NCBI taxon, UniProt species mnemonic, scientific name,
+# file-name words incl. the UniProt reference proteome).
+_ORGANISMS = {
+    "hsapiens": ("9606", "HUMAN", "homo sapiens", {"human", "hsapiens", "homo", "up000005640"}),
+    "mmusculus": ("10090", "MOUSE", "mus musculus", {"mouse", "mmusculus", "musculus", "up000000589"}),
+    "rnorvegicus": ("10116", "RAT", "rattus norvegicus", {"rat", "rnorvegicus", "rattus", "up000002494"}),
+    "drerio": ("7955", "DANRE", "danio rerio", {"zebrafish", "drerio", "danio", "up000000437"}),
+    "dmelanogaster": ("7227", "DROME", "drosophila melanogaster",
+                      {"drosophila", "dmelanogaster", "melanogaster", "fly", "up000000803"}),
+    "celegans": ("6239", "CAEEL", "caenorhabditis elegans",
+                 {"celegans", "elegans", "caenorhabditis", "worm", "up000001940"}),
+}
+
+
+def guess_organism(fasta, headers=""):
+    """The proteomeio organism of a FASTA, from its first headers (UniProt
+    OX= / OS= / ID_SPECIES) or else its file name; "" if not recognised."""
+    votes = {}
+    for line in headers.splitlines():
+        if not line.startswith(">"):
+            continue
+        ox = re.search(r"\bOX=(\d+)", line)
+        os_ = re.search(r"\bOS=(.+?)(?:\s+[A-Z]{2}=|$)", line)
+        mn = re.search(r"^>\S*?_([A-Z0-9]{3,5})\b", line)
+        for org, (tax, mnem, sci, _) in _ORGANISMS.items():
+            if (ox and ox.group(1) == tax) or (mn and mn.group(1) == mnem) \
+                    or (os_ and os_.group(1).lower().startswith(sci)):
+                votes[org] = votes.get(org, 0) + 1
+                break
+    if votes:
+        return max(votes, key=lambda k: votes[k])
+    name = (fasta or "").rsplit("/", 1)[-1].lower()
+    words = set(re.split(r"[^a-z0-9]+", name))
+    joined = re.sub(r"[^a-z]+", " ", name)
+    for org, (_, _, sci, keys) in _ORGANISMS.items():
+        if words & keys or sci in joined:
+            return org
+    return ""
+
+
+def with_organism(config, organism):
+    """config with the enrichment steps set to organism (unchanged if "")."""
+    if organism:
+        for n in (config.get("nodes") or {}).values():
+            if n.get("step") == "enrich":
+                n.setdefault("params", {})["go_organism"] = organism
+    return config
+
+
 def is_v1(config):
     return bool(config) and "nodes" not in config
 

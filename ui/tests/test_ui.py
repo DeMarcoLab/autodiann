@@ -102,6 +102,27 @@ class ConfSchemaTest(unittest.TestCase):
                           ("ERROR", "PARAM_OPT_MIN_FILES")})
 
 
+class OrganismTest(unittest.TestCase):
+    def test_guess(self):
+        from autodiann_ui.pio import guess_organism as g, with_organism
+        heads = (">sp|P02768|ALBU_HUMAN Albumin OS=Homo sapiens OX=9606\n"
+                 ">sp|P07724|ALBU_MOUSE Albumin OS=Mus musculus OX=10090\n"
+                 ">sp|P02769|ALBU_BOVIN x\n>tr|Q8|Q8_HUMAN y\n")
+        self.assertEqual(g("/f/db.fasta", heads), "hsapiens")  # headers beat the name
+        self.assertEqual(g("/f/mouse.fasta", heads), "hsapiens")
+        self.assertEqual(g("~/fasta/SwissProt_Human_2024_01.fasta"), "hsapiens")
+        self.assertEqual(g("/f/UP000000589_10090.fasta"), "mmusculus")
+        self.assertEqual(g("/f/Danio_rerio.fa"), "drerio")
+        self.assertEqual(g("/f/yeast.fasta", ">sp|P1|X_YEAST z OX=559292"), "")
+        cfg = {"nodes": {"a": {"step": "enrich", "params": {"go_organism": "hsapiens"}},
+                         "b": {"step": "read", "params": {}}}}
+        with_organism(cfg, "")
+        self.assertEqual(cfg["nodes"]["a"]["params"]["go_organism"], "hsapiens")
+        with_organism(cfg, "celegans")
+        self.assertEqual(cfg["nodes"]["a"]["params"]["go_organism"], "celegans")
+        self.assertNotIn("go_organism", cfg["nodes"]["b"]["params"])
+
+
 class StoreAdoptTest(unittest.TestCase):
     def test_forgotten_run_added_again_keeps_its_analyses(self):
         with tempfile.TemporaryDirectory() as d:

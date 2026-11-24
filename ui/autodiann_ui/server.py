@@ -1108,10 +1108,41 @@ def pio_log(app, body, query, aid):
 
 # -- raw-data inspection ------------------------------------------------------------
 
+def _run_organism(app, run):
+    """The organism (proteomeio's go_organism) of a run's FASTA, "" if not
+    recognised; worked out once and kept with the run."""
+    if "organism" in run:
+        return run["organism"]
+    remote = app.remote(run["profile"])
+    text = remote.read_file(run["conf"])
+    if text is None:
+        return ""
+    fasta = conffile.parse(app.migrate(text)).get("FASTA") or ""
+    org = pio.guess_organism(fasta, remote.fasta_headers(fasta)) if fasta else ""
+    app.store.update_run(run["id"], organism=org)
+    return org
+
+
+def _run_organism_or_none(app, run):
+    """_run_organism, or "" when it cannot be worked out (queueing goes on
+    with the default organism)."""
+    try:
+        return _run_organism(app, run)
+    except Exception:
+        traceback.print_exc()
+        return ""
+
+
+@route("GET", "/api/runs/([0-9a-f]+)/organism")
+def run_organism(app, body, query, run_id):
+    return {"organism": _run_organism_or_none(app, app.store.run(run_id))}
+
+
 def _schedule_analysis(app, run, aname, report, live=False, clone_from=""):
     """Write a proteomeio analysis of report under the run's out_dir and have
     autodiann queue it (pio.PioRemote.schedule). Returns the stored analysis."""
-    config = pio.default_config(_pio_spec(app), report)
+    config = pio.with_organism(pio.default_config(_pio_spec(app), report),
+                               _run_organism_or_none(app, run))
     params = {"name": aname, "run_id": run["id"],
               "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
               "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
@@ -1133,7 +1164,8 @@ def _schedule_local_analysis(app, run, aname, report, live=False):
         raise ValueError("The local environment is not ready: " + "; ".join(env["problems"]))
     out = str(_local_root(app, run["profile"]) / safe_name(app.run_dict(run)["name"])
               / pio._safe(aname))
-    config = pio.default_config(_pio_spec(app), report)
+    config = pio.with_organism(pio.default_config(_pio_spec(app), report),
+                               _run_organism_or_none(app, run))
     params = {"name": aname, "run_id": run["id"], "out_dir": out, "where": "local",
               "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
     # Written without options.py check, as on the cluster: the report and so

@@ -139,6 +139,7 @@ class Store:
                 r = {"id": uuid.uuid4().hex[:10], "profile": profile,
                      "created_at": int(time.time()), "summary": None}
                 self.data["runs"].insert(0, r)
+            r.pop("organism", None)  # the config (FASTA) may have changed
             r.update({"conf": conf, "dir": conf.rsplit("/", 1)[0] or "/",
                       "out_dir": out_dir, "job_id": job_id or r.get("job_id", "")})
             self._adopt_analyses([r])

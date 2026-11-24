@@ -486,6 +486,14 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     flowSig: "", outSig: "",
   };
   st.saved = p && p.config && p.config.nodes ? stable(st.config) : null;
+  if (!a && st.run_id) {
+    // A new analysis of a run: GO enrichment for the organism of its FASTA.
+    const org = (await api("GET", `/api/runs/${st.run_id}/organism`).catch(() => ({}))).organism;
+    const f = ((CAT.enrich || {}).fields || []).find((x) => x.key === "go_organism");
+    if (org && f && (!f.choices || f.choices.includes(org)))
+      for (const n of Object.values(st.config.nodes)) if (n.step === "enrich") n.params.go_organism = org;
+    if (!current(rid)) return;
+  }
   const tree = () => st.tree;
   const recompute = () => { st.tree = treeOf(st.config, CAT, isMx()); };
   const statusOf = (id) => (st.status.nodes || []).find((x) => x.id === id) || null;

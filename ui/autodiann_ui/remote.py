@@ -162,6 +162,15 @@ p={quote(path)}
         parts = _text(out).split()
         return (int(parts[0]), int(parts[1])) if len(parts) == 2 and all(x.isdigit() for x in parts) else None
 
+    def fasta_headers(self, path, n=50):
+        """The first n header lines of a remote FASTA ("" if unreadable);
+        a leading ~ is the remote home."""
+        _, out, _ = self._run(f'''
+p={quote(path)}; case "$p" in "~"*) p="$HOME${{p#\\~}}";; esac
+[ -r "$p" ] && head -c 65536 "$p" | grep '^>' | head -n {int(n)}
+''')
+        return _text(out)
+
     def conf_values(self, path):
         rc, out, err = self._run(
             f"python3 {quote(self.dir + '/conf_schema.py')} values {quote(path)}")
