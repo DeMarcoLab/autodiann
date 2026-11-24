@@ -24,6 +24,7 @@ def main(argv=None):
 
     store = Store(args.state)
     app = App(store)
+    app.start_local_driver()
     server = make_server(app, args.port)
     url = f"http://127.0.0.1:{server.server_address[1]}/#token={store.data['token']}"
 

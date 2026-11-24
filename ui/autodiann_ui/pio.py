@@ -9,11 +9,19 @@ computation runs in Slurm jobs (job_script: process.py run, for every node
 that is not current or a chosen subset); the login node only writes the
 config, validates it with options.py (standard library only), submits the job
 and reads node status.
+
+A local analysis (PioRemote with local=True, over ssh.LocalShell) is the same
+folder on this computer: the same job script runs as a background process
+(its PID stands in for the Slurm job ID), on a copy of the report fetched
+from the cluster into input/ (local_report) with its mtime kept, so a changed
+report makes the nodes stale as it does on the cluster.
 """
 
 import base64
 import json
+import os
 import re
+import subprocess
 from shlex import quote
 
 from .remote import SEP, _json_or, _text, raise_remote, resolve_env
@@ -210,6 +218,93 @@ echo "queued proteomeio job $id"
 """
 
 
+# -- local analyses -------------------------------------------------------------------
+
+LOCAL_INPUT = "input"
+
+
+def local_report(out_dir):
+    """Where a local analysis keeps its copy of the cluster's report."""
+    return f"{out_dir.rstrip('/')}/{LOCAL_INPUT}/report.parquet"
+
+
+def with_report(config, report):
+    """A copy of config with every read node reading report."""
+    cfg = json.loads(json.dumps(config))
+    for n in (cfg.get("nodes") or {}).values():
+        if n.get("step") == "read":
+            n.setdefault("params", {})["report"] = report
+    return cfg
+
+
+def write_local_status(out_dir, state, note="", job_id=""):
+    """Set a local analysis's .pio_status.json (written by this UI while it
+    copies the report, before the job takes over)."""
+    path = os.path.join(out_dir, ".pio_status.json")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump({"state": state, "job_id": job_id, "exit_code": None,
+                   "updated_at": "", "note": note}, f)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+def local_job_alive(job_id):
+    """Whether the local job with this PID is still running (and is one)."""
+    if not re.fullmatch(r"\d+", str(job_id or "")):
+        return False
+    try:
+        r = subprocess.run(["ps", "-o", "command=", "-p", str(job_id)],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "proteomeio_job" in r.stdout
+
+
+def local_job_state(out_dir):
+    """(state, running) of a local analysis's job from its status file and
+    the process table (runfiles.analysis_job's local counterpart)."""
+    try:
+        with open(os.path.join(out_dir, ".pio_status.json")) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return "", False
+    state = st.get("state") or ""
+    if state in ("queued", "running"):
+        if local_job_alive(st.get("job_id")):
+            return "running", True
+        return ("queued", False) if not st.get("job_id") else ("lost", False)
+    return state, False
+
+
+# Shell: job_alive JOB succeeds while the job is queued or running.
+_ALIVE_SLURM = 'job_alive() { [ -n "$1" ] && [ -n "$(squeue -h -j "$1" -o %i 2>/dev/null)" ]; }'
+_ALIVE_LOCAL = ('job_alive() { [ -n "$1" ] && ps -o command= -p "$1" 2>/dev/null '
+                '| grep -q proteomeio_job; }')
+_JOB_OF = r'''job_of() { grep -o '"job_id": *"[0-9]*"' "$1/.pio_status.json" 2>/dev/null | grep -o '[0-9][0-9]*'; }'''
+_QUEUED = r'''printf '{"state": "queued", "job_id": "%s", "exit_code": null, "updated_at": "%s"}\n' \
+    "$id" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$OUT/.pio_status.json"'''
+# Shell: start $OUT/proteomeio_job.sh; sets $id (or prints #error and exits).
+_LAUNCH_SLURM = r'''cd "$OUT" && id=$(command sbatch --parsable proteomeio_job.sh 2>&1) || { echo "#error $id"; exit 0; }
+id=${id%%;*}
+''' + _QUEUED
+# Locally: a background process in a process group of its own (set -m), so
+# cancelling stops proteomeio's python and R too; its PID is the job ID
+# (SLURM_JOB_ID in the job, so the status file names it). caffeinate keeps a
+# Mac from sleeping while it runs. Marked queued first: the job overwrites
+# that with running as soon as it starts.
+_LAUNCH_LOCAL = r'''cd "$OUT" || { echo "#error cannot open $OUT"; exit 0; }
+id=""
+''' + _QUEUED + r'''
+C=""; command -v caffeinate >/dev/null 2>&1 && C="caffeinate -i"
+set -m
+nohup bash -c 'export SLURM_JOB_ID=$$; exec '"$C"' bash proteomeio_job.sh' \
+    > "$OUT/proteomeio_start.log" 2>&1 < /dev/null &
+id=$!
+set +m
+mv -f "$OUT/proteomeio_start.log" "$OUT/proteomeio_$id.log"'''
+
+
 def default_config(spec, report="", samples=None, multiplexed=False):
     """The default workflow (the spec's template) for a report."""
     cfg = json.loads(json.dumps(spec["templates"]["multiplexed" if multiplexed else "labelfree"]))
@@ -293,10 +388,12 @@ class PioRemote:
              "rnorvegicus": "org.Rn.eg.db", "drerio": "org.Dr.eg.db",
              "dmelanogaster": "org.Dm.eg.db", "celegans": "org.Ce.eg.db"}
 
-    def __init__(self, remote, proteomeio_dir, env):
+    def __init__(self, remote, proteomeio_dir, env, local=False):
         self.remote = remote
         self.pio_dir = proteomeio_dir
         self.env = env
+        self.local = local  # jobs run here as background processes, not Slurm jobs
+        self._alive = (_ALIVE_LOCAL if local else _ALIVE_SLURM) + "\n" + _JOB_OF + "\n"
 
     def _resolve(self):
         # Shell snippet: $PIO and $ENV as absolute paths ("" if not found), and
@@ -476,28 +573,42 @@ echo "#ok"
         """Write the analysis settings (checked) without running anything."""
         self._write_and_check(out_dir.rstrip("/"), self._files(ui, config))
 
-    def submit(self, spec, ui, config):
-        """Write the settings and the job for spec (job_script) and sbatch it."""
-        out = spec["out_dir"].rstrip("/")
-        files = dict(self._files(ui, config), **{"proteomeio_job.sh": job_script(spec)})
-        # A queued or running job keeps the job script it was submitted with.
-        text = self._write_and_check(out, files, before='''
-if [ -f "$OUT/.pio_status.json" ]; then
-    j=$(grep -o '"job_id": *"[0-9]*"' "$OUT/.pio_status.json" | grep -o '[0-9][0-9]*')
-    if [ -n "$j" ] && [ -n "$(squeue -h -j "$j" -o %i 2>/dev/null)" ]; then
-        echo "#error job $j is still running for this analysis"; exit 0
-    fi
-fi''', then='''
-cd "$OUT" && id=$(command sbatch --parsable proteomeio_job.sh 2>&1) || { echo "#error $id"; exit 0; }
-id=${id%%;*}
-printf '{"state": "queued", "job_id": "%s", "exit_code": null, "updated_at": "%s"}\\n' \\
-    "$id" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$OUT/.pio_status.json"
-echo "#job $id"
-''')
+    def _refuse_if_running(self):
+        return self._alive + '''
+j=$(job_of "$OUT")
+if job_alive "$j"; then echo "#error job $j is still running for this analysis"; exit 0; fi'''
+
+    def _launch(self):
+        return (_LAUNCH_LOCAL if self.local else _LAUNCH_SLURM) + '\necho "#job $id"\n'
+
+    @staticmethod
+    def _job_id(text):
         jobs = [ln[5:] for ln in text.splitlines() if ln.startswith("#job ")]
         if not jobs:
             raise RemoteError(f"submission failed: {text[-300:]}")
         return jobs[-1]
+
+    def submit(self, spec, ui, config, launch=True):
+        """Write the settings and the job for spec (job_script) and start it
+        (sbatch, or locally a background process). launch=False writes
+        everything but starts nothing (a local analysis copies its report
+        first, then calls launch)."""
+        out = spec["out_dir"].rstrip("/")
+        files = dict(self._files(ui, config), **{"proteomeio_job.sh": job_script(spec)})
+        # A queued or running job keeps the job script it was submitted with.
+        text = self._write_and_check(out, files, before=self._refuse_if_running(),
+                                     then=self._launch() if launch else "")
+        return self._job_id(text) if launch else ""
+
+    def launch(self, out_dir):
+        """Start the job already written to out_dir; returns its ID."""
+        _, out_b, err = self.remote._run(f"OUT={quote(out_dir.rstrip('/'))}\n"
+                                         + self._refuse_if_running() + "\n" + self._launch())
+        text = _text(out_b).strip()
+        for line in text.splitlines():
+            if line.startswith("#error"):
+                raise RemoteError(line[7:])
+        return self._job_id(text)
 
     def schedule(self, spec, ui, config, run_out_dir, live=False, clone_from=""):
         """Write the settings and job to out_dir and have autodiann submit it
@@ -533,6 +644,16 @@ echo ok
         state (options.py status). live: a live analysis (runs after each
         interim report rather than when the run finishes)."""
         o = quote(out_dir.rstrip("/"))
+        if self.local:
+            # The process table stands in for the queue (a running job only).
+            queue = (self._alive + 'if job_alive "$j"; then echo "$j|RUNNING|'
+                     '$(ps -o etime= -p "$j" | tr -d \' \')||this computer|"; fi; echo "#rc=0"')
+            acct = ""
+        else:
+            queue = '''squeue -h -u "${USER:-$(whoami)}" -o '%i|%T|%M|%l|%N|%r' 2>/dev/null; echo "#rc=$?"'''
+            acct = '''if [ -n "$j" ] && command -v sacct >/dev/null 2>&1; then
+    sacct -n -P -X -j "$j" -o State,ExitCode,Elapsed 2>/dev/null | head -n 1
+fi'''
         _, out, _ = self.remote._run(self._resolve() + f'''
 o={o}; j={quote(job_id or "")}
 cat "$o/.pio_status.json" 2>/dev/null || echo null
@@ -540,11 +661,9 @@ echo {SEP}
 s=$(grep -o '"job_id": *"[0-9]*"' "$o/.pio_status.json" 2>/dev/null | grep -o '[0-9][0-9]*'); j=${{s:-$j}}
 echo "$j"
 echo {SEP}
-squeue -h -u "${{USER:-$(whoami)}}" -o '%i|%T|%M|%l|%N|%r' 2>/dev/null; echo "#rc=$?"
+{queue}
 echo {SEP}
-if [ -n "$j" ] && command -v sacct >/dev/null 2>&1; then
-    sacct -n -P -X -j "$j" -o State,ExitCode,Elapsed 2>/dev/null | head -n 1
-fi
+{acct}
 echo {SEP}
 l="$o/proteomeio_$j.log"; [ -f "$l" ] || l=$(ls -1t "$o"/proteomeio_*.log 2>/dev/null | head -n 1)
 echo "$l"
@@ -564,15 +683,23 @@ else echo "no options.py in $PIO"; fi
         log_lines = p[4].strip().splitlines()
         state, note = st_file.get("state") or ("unknown" if job else "not submitted"), ""
         if state == "waiting":
-            note = ("Queued automatically when its autodiann run's first interim report is "
+            who = "Started on this computer by autodiann-ui (while it is open)" if self.local \
+                else "Queued automatically"
+            note = (f"{who} when its autodiann run's first interim report is "
                     "written, then again after each later one" if live else
-                    "Queued automatically when its autodiann run finishes")
+                    f"{who} when its autodiann run finishes")
+        elif state in ("failed", "terminated") and st_file.get("note"):
+            note = st_file["note"]  # e.g. the report could not be copied
         if q:
             state = "running" if q[0] in ("RUNNING", "COMPLETING") else "queued"
+        elif self.local and state == "queued" and not job:
+            pass  # marked queued just before the process starts
         elif state in ("queued", "running") and queue_ok:
             state = "lost"
-            note = (f"Job {job} left the queue without recording how it ended"
-                    + (f"; Slurm reports {sacct[0]}" if sacct else ""))
+            note = ((f"Process {job} ended without recording how (killed, or the computer "
+                     "restarted)") if self.local else
+                    (f"Job {job} left the queue without recording how it ended"
+                     + (f"; Slurm reports {sacct[0]}" if sacct else "")))
         active = state in ("queued", "running")
         st = _json_or(p[5].strip(), None)
         stage_error = ""
@@ -623,13 +750,11 @@ printf %s {data} | "$PY" "$PIO/options.py" migrate {quote(out_dir.rstrip("/"))} 
     def gc(self, out_dir, legacy=False):
         """Delete outputs no node refers to (options.py gc); refuses while a job runs."""
         o = quote(out_dir.rstrip("/"))
-        _, out, err = self.remote._run(self._resolve() + f'''
+        _, out, err = self.remote._run(self._resolve() + self._alive + f'''
 OUT={o}
-if [ -f "$OUT/.pio_status.json" ]; then
-    j=$(grep -o '"job_id": *"[0-9]*"' "$OUT/.pio_status.json" | grep -o '[0-9][0-9]*')
-    if [ -n "$j" ] && [ -n "$(squeue -h -j "$j" -o %i 2>/dev/null)" ]; then
-        echo "#error job $j is running for this analysis; delete outputs once it ends"; exit 0
-    fi
+j=$(job_of "$OUT")
+if job_alive "$j"; then
+    echo "#error job $j is running for this analysis; delete outputs once it ends"; exit 0
 fi
 "$PY" "$PIO/options.py" gc "$OUT" {"--legacy" if legacy else ""} 2>&1
 ''')
@@ -711,4 +836,12 @@ PYEOF
         return data
 
     def cancel(self, job_id):
-        return self.remote.cancel(job_id)
+        if not self.local:
+            return self.remote.cancel(job_id)
+        if not re.fullmatch(r"\d+", job_id or ""):
+            raise ValueError("no job ID to cancel")
+        # The whole process group (python, R); the job's trap records "terminated".
+        rc, out, _ = self.remote._run(self._alive + f'''
+job_alive {job_id} || {{ echo "process {job_id} is not running"; exit 1; }}
+kill -TERM -- -{job_id} 2>/dev/null || kill -TERM {job_id} 2>&1''')
+        return rc == 0, _text(out).strip()

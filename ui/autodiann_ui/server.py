@@ -8,6 +8,7 @@ users' pages nor DNS-rebinding sites can drive SSH commands through it.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -27,6 +28,7 @@ STATIC = Path(__file__).resolve().parent / "static"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript",
                  ".css": "text/css", ".svg": "image/svg+xml"}
 ACTIVE = ("queued", "running")
+DEFAULT_LOCAL_DIR = "~/autodiann-analyses"
 
 
 def _interim(block, job, queue_ok, queue):
@@ -128,6 +130,9 @@ class App:
         self._schemas = {}
         self._pio_specs = {}
         self._lock = threading.Lock()
+        # Local analyses copying their report: {analysis id: {"job", "cancel"}}.
+        self._fetching = {}
+        self._drive_lock = threading.Lock()
         self.downloads = {}
         self.url = ""  # the UI's address, set by __main__ (focus after a login)
         self.restart_argv = None  # how to re-exec this server, set by __main__
@@ -178,7 +183,28 @@ class App:
             s = summarize(raw, queue_ok, queue, r.get("job_id", ""))
             out.append(self.run_dict(self.store.update_run(
                 r["id"], summary=s, job_id=s["job_id"] or r.get("job_id", ""))))
+        with self._drive_lock:
+            for r in runs:
+                try:
+                    _drive_local(self, self.store.run(r["id"]))
+                except Exception:  # keep refreshing; the analysis page shows its state
+                    traceback.print_exc()
         return out
+
+    def start_local_driver(self, interval=60):
+        """Refresh runs with local follow-up analyses every interval seconds,
+        so those start while no page is polling (only while this UI runs)."""
+        def loop():
+            while True:
+                time.sleep(interval)
+                try:
+                    names = {r["profile"] for r in self.store.runs() if r.get("local_follow")}
+                    for name in names:
+                        if self.store.profile(name) and self.conn(name).status() == "connected":
+                            self.refresh([r for r in self.store.runs(name) if r.get("local_follow")])
+                except Exception:
+                    traceback.print_exc()
+        threading.Thread(target=loop, daemon=True).start()
 
     def conf_text(self, remote, conf_path, values, base_path=None):
         """Config text to write at conf_path: values rendered over base_path
@@ -235,6 +261,10 @@ def put_profile(app, body, query):
     p["proteomeio_dir"] = (body.get("proteomeio_dir") or "").strip()
     p["omics_env"] = (body.get("omics_env") or "").strip() or "omics"
     p["inspect_env"] = (body.get("inspect_env") or "").strip() or "alphaviz"
+    # Analyses run on this computer (on a copy of the report).
+    p["local_proteomeio_dir"] = (body.get("local_proteomeio_dir") or "").strip()
+    p["local_env"] = (body.get("local_env") or "").strip() or "omics"
+    p["local_analysis_dir"] = (body.get("local_analysis_dir") or "").strip() or DEFAULT_LOCAL_DIR
     if not p["autodiann_dir"].startswith(("/", "~")):
         raise ValueError("The autodiann directory must be an absolute path.")
     old = body.get("old_name") or None
@@ -453,7 +483,18 @@ def _schedule_follow_ups(app, run, follow, values):
     interim = f"{o}/interim/report.parquet"
     live = str(values.get("INTERIM_UPDATES", "true")).strip().lower() != "false"
     name = app.run_dict(run)["name"]
-    if follow.get("analysis"):
+    if follow.get("analysis") and follow.get("analysis_where") == "local":
+        # On this computer: this UI starts them (_drive_local), not autodiann.
+        try:
+            aname = f"{name}-{time.strftime('%Y-%m-%d')}"
+            la = _schedule_local_analysis(app, run, f"{aname}-live", interim, live=True) if live else None
+            a = _schedule_local_analysis(app, run, aname, report)
+            app.store.update_run(run["id"], auto_analysis=a["id"], local_follow=True,
+                                 live_analysis=la["id"] if la else "")
+            out["analysis"] = ""
+        except (ValueError, RemoteError) as e:
+            out["analysis"] = str(e)
+    elif follow.get("analysis"):
         try:
             aname = f"{name}-{time.strftime('%Y-%m-%d')}"
             la = _schedule_analysis(app, run, f"{aname}-live", interim, live=True) if live else None
@@ -528,8 +569,21 @@ def run_files(app, body, query, run_id):
     run = app.refresh([r])[0]
     aid = (query.get("analysis") or [""])[0] or r.get("live_analysis") or ""
     a = next((x for x in app.store.analyses(r["profile"]) if x["id"] == aid), None) if aid else None
-    lists = runfiles.read(app.remote(r["profile"]).conn, r["out_dir"], a["out_dir"] if a else "")
-    astate, arunning = runfiles.analysis_job(lists) if a else ("", False)
+    local = _is_local(a)
+    lists = runfiles.read(app.remote(r["profile"]).conn, r["out_dir"],
+                          a["out_dir"] if a and not local else "")
+    if local:
+        # The analysis's lists of analysed raw files are on this computer.
+        for key, name in (("analysed", pio.INPUTS_DONE), ("analysing", pio.INPUTS_RUNNING)):
+            try:
+                lists[key] = [x for x in (Path(a["out_dir"]) / name).read_text().splitlines() if x.strip()]
+            except OSError:
+                lists[key] = []
+        astate, arunning = pio.local_job_state(a["out_dir"])
+        if a["id"] in app._fetching:
+            astate = "queued"
+    else:
+        astate, arunning = runfiles.analysis_job(lists) if a else ("", False)
     sm = run.get("summary") or {}
     res = runfiles.classify(lists, sm, arunning)
     has = lists.get("has", [])
@@ -601,7 +655,8 @@ def download(app, body, query):
         raise ValueError("Remote path must be absolute.")
     dest_dir = Path(app.store.data["download_dir"]) / safe_name(folder)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    remote = app.remote(owner["profile"])
+    # A local analysis's files are on this computer already: a plain copy.
+    remote = Remote(LocalShell(), "/") if _is_local(owner) else app.remote(owner["profile"])
     total = remote.total_size(remote_path)
     job = remote.conn.download(remote_path, dest_dir)
     d = {"id": uuid.uuid4().hex[:10], "run_id": owner["id"], "remote": remote_path,
@@ -660,11 +715,44 @@ def _pio(app, name=None):
     return pio.PioRemote(app.remote(p["name"]), p["proteomeio_dir"], p.get("omics_env") or "omics")
 
 
+def _local_pio(app, name=None):
+    """PioRemote for analyses run on this computer (over the local shell)."""
+    p = app.profile(name)
+    if os.name == "nt":
+        raise ValueError("Running analyses on this computer needs macOS or Linux.")
+    if not p.get("local_proteomeio_dir"):
+        raise ValueError("Set the proteomeio directory on this computer in Settings "
+                         "to run analyses here.")
+    return pio.PioRemote(Remote(LocalShell(), "/"), str(Path(p["local_proteomeio_dir"]).expanduser()),
+                         p.get("local_env") or "omics", local=True)
+
+
+def _is_local(x):
+    return (x or {}).get("where") == "local"
+
+
+def _pio_for(app, where, name=None):
+    return _local_pio(app, name) if where == "local" else _pio(app, name)
+
+
+def _pio_of(app, a):
+    """PioRemote for a stored analysis (on the cluster or this computer)."""
+    return _pio_for(app, a.get("where"), a["profile"])
+
+
+def _local_root(app, name=None):
+    return Path(app.profile(name).get("local_analysis_dir") or DEFAULT_LOCAL_DIR).expanduser()
+
+
 def _pio_spec(app, reload=False):
-    """The stage spec of the active profile's proteomeio (cached)."""
-    name = app.profile()["name"]
+    """The stage spec of the active profile's proteomeio (cached): the
+    cluster's, or this computer's when only that is set up."""
+    p = app.profile()
+    name = p["name"]
     if reload or name not in app._pio_specs:
-        app._pio_specs[name] = _pio(app).spec()
+        prem = _local_pio(app) if not p.get("proteomeio_dir") and p.get("local_proteomeio_dir") \
+            else _pio(app)
+        app._pio_specs[name] = prem.spec()
     return app._pio_specs[name]
 
 
@@ -677,34 +765,131 @@ def _analysis_dict(a):
 
 
 def _refresh_analysis(app, a):
-    s = _pio(app, a["profile"]).status(a["out_dir"], a.get("job_id", ""),
-                                       live=a.get("kind") == "live")
+    # Looked at before the status file: the copying thread moves the file
+    # past "fetching" before it stops counting as fetching.
+    fetching = a["id"] in app._fetching
+    s = _pio_of(app, a).status(a["out_dir"], a.get("job_id", ""), live=a.get("kind") == "live")
+    if _is_local(a) and s["state"] == "fetching":
+        if fetching:
+            s.update(active=True, note="")
+        else:  # this UI stopped while copying
+            s.update(state="failed", active=False,
+                     note="Copying the report was interrupted; run the analysis again.")
     s["checked_at"] = int(time.time())
     return _analysis_dict(app.store.update_analysis(
         a["id"], status=s, job_id=s["job_id"] or a.get("job_id", "")))
 
 
 def _pio_ui(params):
-    """What the UI keeps next to the config (proteomeio_ui.json)."""
-    return {k: params.get(k) for k in ("name", "run_id", "resources")}
+    """What the UI keeps next to the config (proteomeio_ui.json). A local
+    analysis's config reads its copy of the report; source_report is the
+    cluster's."""
+    ui = {k: params.get(k) for k in ("name", "run_id", "resources")}
+    if _is_local(params):
+        ui.update(where="local", source_report=_report(params))
+    return ui
 
 
 def _pio_job(app, params, run):
     """(PioRemote, job spec) for saved analysis params; checks the env."""
     args = pio.run_args(run)
-    prem = _pio(app)
+    local = _is_local(params)
+    prem = _pio_for(app, params.get("where"), params.get("profile"))
     env = prem.check()
     if env["problems"]:
-        raise ValueError("The cluster environment is not ready: " + "; ".join(env["problems"]))
+        raise ValueError(f"The {'local' if local else 'cluster'} environment is not ready: "
+                         + "; ".join(env["problems"]))
+    report = _report(params)
+    inputs = pio.inputs_list(report)
+    if local and inputs:
+        inputs = f"{params['out_dir']}/{pio.LOCAL_INPUT}/{inputs.rsplit('/', 1)[-1]}"
     return prem, {"name": params["name"], "out_dir": params["out_dir"],
                   "proteomeio_dir": env["proteomeio_dir"], "env_path": env["env_path"],
                   "args": args, "resources": pio.slurm_resources(params.get("resources")),
-                  "inputs": pio.inputs_list(pio.report_of(params.get("config")))}
+                  "inputs": inputs}
+
+
+def _download_into(conn, remote_path, dest):
+    """Start copying one remote file into dest/.incoming (mtime kept), so the
+    copy in dest is replaced only once it is complete: (job, incoming)."""
+    incoming = dest / ".incoming"
+    shutil.rmtree(incoming, ignore_errors=True)
+    incoming.mkdir(parents=True)
+    job = conn.download(remote_path, incoming)
+    return job, incoming
+
+
+def _fetch_report(app, a, state):
+    """Copy a local analysis's report (and, for an interim report, autodiann's
+    list of the raw files in it) from the cluster into input/, unless the copy
+    there already has the cluster file's size and mtime."""
+    params = a["params"]
+    source = _report(params)
+    dest = Path(params["out_dir"]) / pio.LOCAL_INPUT
+    remote = app.remote(a["profile"])
+    stat = remote.stat(source)
+    if stat is None:
+        raise RemoteError(f"there is no report at {source} on the cluster")
+    wanted = [source]
+    local = dest / "report.parquet"
+    if local.is_file() and (local.stat().st_size, int(local.stat().st_mtime)) == stat:
+        wanted = []
+    inputs = pio.inputs_list(source)
+    if inputs:
+        wanted.append(inputs)
+    for path in wanted:
+        name = path.rsplit("/", 1)[-1]
+        job, incoming = _download_into(remote.conn, path, dest)
+        state["job"] = job
+        ok, err = job.wait()
+        state["job"] = None
+        if state["cancel"]:
+            shutil.rmtree(incoming, ignore_errors=True)
+            raise InterruptedError
+        got = incoming / name
+        if not ok or not got.is_file():
+            shutil.rmtree(incoming, ignore_errors=True)
+            if path == inputs:
+                (dest / name).unlink(missing_ok=True)  # per-file status only
+                continue
+            raise RemoteError(f"copying {path} failed: {err or 'no file arrived'}")
+        os.replace(got, dest / ("report.parquet" if path == source else name))
+        shutil.rmtree(incoming, ignore_errors=True)
+
+
+def _start_local(app, a, run):
+    """Write a local analysis's settings and job, then (in the background)
+    copy its report from the cluster and start the job."""
+    if a["id"] in app._fetching:
+        raise ValueError("The report is still being copied for this analysis.")
+    params = dict(a["params"], profile=a["profile"])
+    out = params["out_dir"]
+    prem, spec = _pio_job(app, params, run)
+    prem.submit(spec, _pio_ui(params), pio.with_report(params["config"], pio.local_report(out)),
+                launch=False)
+    state = app._fetching[a["id"]] = {"job": None, "cancel": False}
+    pio.write_local_status(out, "fetching")
+
+    def work():
+        try:
+            _fetch_report(app, a, state)
+            job_id = prem.launch(out)
+            app.store.update_analysis(a["id"], job_id=job_id)
+        except InterruptedError:
+            pio.write_local_status(out, "terminated", "Cancelled while copying the report.")
+        except Exception as e:  # recorded for the page; nothing else to tell
+            pio.write_local_status(out, "failed", f"Could not start: {e}")
+        finally:
+            app._fetching.pop(a["id"], None)
+    threading.Thread(target=work, daemon=True).start()
 
 
 def _pio_params(body):
     name = (body.get("name") or "").strip()
+    where = "local" if body.get("where") == "local" else "cluster"
     out_dir = (body.get("out_dir") or "").strip().rstrip("/")
+    if where == "local" and out_dir.startswith("~"):
+        out_dir = str(Path(out_dir).expanduser())
     config = body.get("config")
     if not name:
         raise ValueError("Give the analysis a name.")
@@ -717,12 +902,12 @@ def _pio_params(body):
     if not pio.report_of(config).startswith("/"):
         raise ValueError("The report must be an absolute path.")
     return {"name": name, "out_dir": out_dir, "run_id": body.get("run_id") or "",
-            "resources": body.get("resources") or {}, "config": config}
+            "resources": body.get("resources") or {}, "config": config, "where": where}
 
 
 def _put_analysis(app, params, job_id=None):
     fields = dict(name=params["name"], report=_report(params), run_id=params["run_id"],
-                  params=params)
+                  params=params, where=params.get("where") or "cluster")
     if job_id is not None:
         fields["job_id"] = job_id
     return app.store.put_analysis(app.profile()["name"], params["out_dir"], **fields)
@@ -730,8 +915,13 @@ def _put_analysis(app, params, job_id=None):
 
 @route("GET", "/api/pio/spec")
 def pio_spec(app, body, query):
+    p = app.profile()
     return {"spec": _pio_spec(app, bool(query.get("reload"))),
-            "resources": pio.DEFAULT_RESOURCES}
+            "resources": pio.DEFAULT_RESOURCES,
+            # Where a new analysis can run, and where a local one is written.
+            "where": {"cluster": bool(p.get("proteomeio_dir")),
+                      "local": bool(p.get("local_proteomeio_dir")) and os.name != "nt"},
+            "local_dir": str(_local_root(app))}
 
 
 @route("GET", "/api/pio")
@@ -748,7 +938,7 @@ def pio_refresh(app, body, query):
 
 @route("POST", "/api/pio/check")
 def pio_check(app, body, query):
-    return _pio(app).check()
+    return _pio_for(app, body.get("where")).check()
 
 
 @route("POST", "/api/pio/runs")
@@ -760,7 +950,12 @@ def pio_runs(app, body, query):
     if body.get("run_id"):
         r = app.store.run(body["run_id"])
         fallback = f"{r['out_dir']}/.autodiann_state/processed_files.txt"
-    return _pio(app).runs(report, fallback)
+    # The report is on the cluster, read there with the cluster's env. With
+    # no proteomeio set up there (local analyses only), that read fails and
+    # the names come from autodiann's list of processed files.
+    p = app.profile()
+    prem = _pio(app) if p.get("proteomeio_dir") else pio.PioRemote(app.remote(), "", "/nonexistent")
+    return prem.runs(report, fallback)
 
 
 @route("POST", "/api/pio/rna_columns")
@@ -776,9 +971,12 @@ def pio_load(app, body, query):
     """Open an analysis folder: its settings, converted from the module-based
     UI's format when that is all there is, as a saved analysis."""
     out_dir = (body.get("out_dir") or "").strip().rstrip("/")
+    where = "local" if body.get("where") == "local" else "cluster"
+    if where == "local":
+        out_dir = str(Path(out_dir).expanduser()) if out_dir else ""
     if not out_dir.startswith("/"):
         raise ValueError("Give the absolute path of the analysis folder.")
-    prem = _pio(app)
+    prem = _pio_for(app, where)
     saved = prem.load(out_dir)
     ui, config = saved["ui"] or {}, saved["config"]
     if config is None and ui.get("values") is not None:
@@ -787,23 +985,33 @@ def pio_load(app, body, query):
         raise ValueError(f"No saved analysis ({pio.CONFIG_FILE}) in {out_dir}")
     if pio.is_v1(config):
         config = prem.migrate(out_dir, config)
+    if where == "local" and ui.get("source_report"):
+        config = pio.with_report(config, ui["source_report"])  # the cluster's report
     params = {"name": ui.get("name") or out_dir.rsplit("/", 1)[-1], "out_dir": out_dir,
               "run_id": ui.get("run_id") or "", "resources": ui.get("resources") or {},
-              "config": config}
+              "config": config, "where": where}
     return _refresh_analysis(app, _put_analysis(app, params))
 
 
 @route("POST", "/api/pio/save")
 def pio_save(app, body, query):
     params = _pio_params(body)
-    _pio(app).save(params["out_dir"], _pio_ui(params), params["config"])
+    config = params["config"]
+    if _is_local(params):
+        config = pio.with_report(config, pio.local_report(params["out_dir"]))
+    _pio_for(app, params["where"]).save(params["out_dir"], _pio_ui(params), config)
     return _refresh_analysis(app, _put_analysis(app, params))
 
 
 @route("POST", "/api/pio/submit")
 def pio_submit(app, body, query):
-    """Save the settings and run stages: body.run = {stages, through, force}."""
+    """Save the settings and run stages: body.run = {stages, through, force}.
+    A local analysis copies its report first, in the background."""
     params = _pio_params(body)
+    if _is_local(params):
+        a = _put_analysis(app, params)
+        _start_local(app, a, body.get("run") or {})
+        return _refresh_analysis(app, app.store.analysis(a["id"]))
     prem, spec = _pio_job(app, params, body.get("run") or {})
     job_id = prem.submit(spec, _pio_ui(params), params["config"])
     return _refresh_analysis(app, _put_analysis(app, params, job_id))
@@ -819,7 +1027,7 @@ def pio_get(app, body, query, aid):
     if old is not None and pio.is_v1(old):
         # Saved as stages: convert to the tree (outputs of the old stages stay
         # in stages/ until deleted; the tree's nodes start as not run).
-        p = dict(p, config=_pio(app, a["profile"]).migrate(a["out_dir"], old), converted=True)
+        p = dict(p, config=_pio_of(app, a).migrate(a["out_dir"], old), converted=True)
         a = app.store.update_analysis(aid, params=p)
     return _analysis_dict(a) if query.get("cached") else _refresh_analysis(app, a)
 
@@ -827,9 +1035,16 @@ def pio_get(app, body, query, aid):
 @route("POST", "/api/pio/([0-9a-f]+)/cancel")
 def pio_cancel(app, body, query, aid):
     a = app.store.analysis(aid)
-    ok, out = _pio(app, a["profile"]).cancel(a.get("job_id", ""))
+    fetching = app._fetching.get(aid)
+    if fetching:  # still copying the report: stop the copy
+        fetching["cancel"] = True
+        proc = getattr(fetching.get("job"), "proc", None)
+        if proc is not None:
+            proc.terminate()
+        return _refresh_analysis(app, a)
+    ok, out = _pio_of(app, a).cancel(a.get("job_id", ""))
     if not ok:
-        raise RemoteError(out or "scancel failed")
+        raise RemoteError(out or "cancel failed")
     return _refresh_analysis(app, a)
 
 
@@ -844,7 +1059,7 @@ def pio_gc(app, body, query, aid):
     """Delete outputs no node of the saved config refers to (after a branch was
     deleted), and with body.legacy the version-1 stage outputs."""
     a = app.store.analysis(aid)
-    res = _pio(app, a["profile"]).gc(a["out_dir"], bool(body.get("legacy")))
+    res = _pio_of(app, a).gc(a["out_dir"], bool(body.get("legacy")))
     return dict(_refresh_analysis(app, a), removed=res.get("removed", []))
 
 
@@ -855,7 +1070,7 @@ def pio_node_log(app, body, query, aid):
     node = query.get("node", [""])[0]
     if not log:
         return {"text": ""}
-    return {"text": _pio(app, a["profile"]).node_log(a["out_dir"], log, node)}
+    return {"text": _pio_of(app, a).node_log(a["out_dir"], log, node)}
 
 
 @route("GET", "/api/pio/([0-9a-f]+)/protein")
@@ -879,7 +1094,7 @@ def pio_protein(app, body, query, aid):
         dirs[art] = row.get("dir", "") if row and row.get("state") in ("current", "stale") else ""
     if not dirs["quant"] or not dirs["qcmat"]:
         raise ValueError("Run the quantification first.")
-    return _pio(app, a["profile"]).protein(a["out_dir"], dirs, q)
+    return _pio_of(app, a).protein(a["out_dir"], dirs, q)
 
 
 @route("GET", "/api/pio/([0-9a-f]+)/log")
@@ -888,7 +1103,7 @@ def pio_log(app, body, query, aid):
     log = query.get("path", [""])[0] or ((a.get("status") or {}).get("log") or "")
     if not log:
         return {"path": "", "size": -1, "start": 0, "end": 0, "text": ""}
-    return app.remote(a["profile"]).read_log(a["out_dir"], log, int(query.get("offset", ["-1"])[0]))
+    return _pio_of(app, a).remote.read_log(a["out_dir"], log, int(query.get("offset", ["-1"])[0]))
 
 
 # -- raw-data inspection ------------------------------------------------------------
@@ -907,6 +1122,68 @@ def _schedule_analysis(app, run, aname, report, live=False, clone_from=""):
     return app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
                                   report=report, run_id=run["id"], job_id="", params=params,
                                   kind="live" if live else "final")
+
+
+def _schedule_local_analysis(app, run, aname, report, live=False):
+    """Write a proteomeio analysis of the run's report on this computer, for
+    _drive_local to start (state "waiting" until then). Returns it."""
+    prem = _local_pio(app, run["profile"])
+    env = prem.check()
+    if env["problems"]:
+        raise ValueError("The local environment is not ready: " + "; ".join(env["problems"]))
+    out = str(_local_root(app, run["profile"]) / safe_name(app.run_dict(run)["name"])
+              / pio._safe(aname))
+    config = pio.default_config(_pio_spec(app), report)
+    params = {"name": aname, "run_id": run["id"], "out_dir": out, "where": "local",
+              "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
+    # Written without options.py check, as on the cluster: the report and so
+    # the samples are not known yet.
+    Path(out).mkdir(parents=True, exist_ok=True)
+    for name, data in pio.PioRemote._files(_pio_ui(params),
+                                           pio.with_report(config, pio.local_report(out))).items():
+        (Path(out) / name).write_text(data)
+    pio.write_local_status(out, "waiting")
+    return app.store.put_analysis(run["profile"], out, name=aname, report=report, run_id=run["id"],
+                                  job_id="", params=params, where="local", fed="",
+                                  kind="live" if live else "final")
+
+
+def _drive_local(app, r):
+    """Start a run's local follow-up analyses, which the cluster cannot start
+    itself: the live one after each new interim report, the final one (with
+    the live one's tree, as edited meanwhile) once the run has finished.
+    Called with the run's fresh summary."""
+    if not r.get("local_follow"):
+        return
+    s = r.get("summary") or {}
+
+    def get(aid):
+        try:
+            return app.store.analysis(aid) if aid else None
+        except KeyError:
+            return None
+
+    def busy(a):
+        return a is not None and (a["id"] in app._fetching or pio.local_job_state(a["out_dir"])[1])
+
+    live, final = get(r.get("live_analysis")), get(r.get("auto_analysis"))
+    if s.get("state") == "done":
+        if "report.parquet" not in (s.get("final_files") or []) or busy(live):
+            return
+        app.store.update_run(r["id"], local_follow=False)
+        if final and _is_local(final):
+            params = dict(final["params"])
+            if live:
+                params["config"] = pio.with_report(live["params"]["config"], _report(params))
+            final = app.store.update_analysis(final["id"], params=params, fed="final")
+            _start_local(app, final, {"adapt": True})
+        return
+    i = s.get("interim") or {}
+    if live and _is_local(live) and i.get("updated_at") and i.get("state") not in ACTIVE:
+        sig = f"{i.get('updated_at')}|{i.get('files')}"
+        if sig != live.get("fed") and not busy(live):
+            app.store.update_analysis(live["id"], fed=sig)
+            _start_local(app, live, {"adapt": True})
 
 
 def _inspect(app, run):
@@ -1033,7 +1310,12 @@ def get_file(app, body, query):
     ext = Path(path).suffix.lower()
     if not path.startswith("/") or ext not in RAW_TYPES:
         raise ValueError("Only absolute paths to images or tables can be shown.")
-    return Raw(app.remote().read_bytes(path), RAW_TYPES[ext])
+    # Inside a local analysis's folder: read from this computer.
+    real = Path(os.path.realpath(path))
+    local = any(_is_local(a) and Path(os.path.realpath(a["out_dir"])) in real.parents
+                for a in app.store.analyses())
+    remote = Remote(LocalShell(), "/") if local else app.remote()
+    return Raw(remote.read_bytes(path), RAW_TYPES[ext])
 
 
 # -- HTTP -------------------------------------------------------------------------

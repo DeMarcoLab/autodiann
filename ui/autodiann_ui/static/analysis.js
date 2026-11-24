@@ -132,9 +132,10 @@ async function viewAnalyses(rid) {
   view.replaceChildren(
     h("div", { class: "page-head" },
       h("div", {}, h("h1", {}, "Analysis"),
-        h("div", { class: "sub muted" }, "proteomeio on DIA-NN reports: a tree of steps, run as Slurm jobs.")),
+        h("div", { class: "sub muted" }, "proteomeio on DIA-NN reports: a tree of steps, run as Slurm jobs or on this computer.")),
       h("div", { class: "row" },
         h("button", { onclick: openAnalysisFolder }, "Open analysis folder…"),
+        h("button", { onclick: openLocalAnalysisFolder, title: "An analysis that runs on this computer" }, "Open local folder…"),
         h("button", { class: "primary", onclick: () => (location.hash = "#/analysis/new") }, "New analysis"))),
     list);
   const draw = (items) => {
@@ -150,7 +151,8 @@ async function viewAnalyses(rid) {
       const st = a.status || {};
       return h("div", { class: "panel run-card", onclick: () => (location.hash = `#/analysis/${a.id}`) },
         h("div", { class: "grow" }, h("div", { class: "name ellipsis" }, a.name,
-          a.kind === "live" ? h("span", { class: "muted small", title: "Follows the run's interim report while it goes" }, " · live") : null),
+          a.kind === "live" ? h("span", { class: "muted small", title: "Follows the run's interim report while it goes" }, " · live") : null,
+          a.where === "local" ? h("span", { class: "muted small", title: "Runs on this computer, on a copy of the report" }, " · this computer") : null),
           h("div", { class: "muted small mono ellipsis", title: a.out_dir }, a.out_dir)),
         h("div", {}, badge(st.state)),
         h("div", { class: "grow small ellipsis" }, pioSummary(st)),
@@ -173,6 +175,13 @@ async function openAnalysisFolder() {
   const dir = await pickPath({ title: "Open an analysis folder (contains analysis.json)", mode: "dir" });
   if (!dir) return;
   const a = await attempt(() => api("POST", "/api/pio/load", { out_dir: dir }), "Open");
+  if (a) location.hash = `#/analysis/${a.id}`;
+}
+
+async function openLocalAnalysisFolder() {
+  const dir = (prompt("Path of the analysis folder on this computer (contains analysis.json):") || "").trim();
+  if (!dir) return;
+  const a = await attempt(() => api("POST", "/api/pio/load", { out_dir: dir, where: "local" }), "Open");
   if (a) location.hash = `#/analysis/${a.id}`;
 }
 
@@ -460,9 +469,12 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   const CAT = pioCatalog(spec);
   const p = a ? a.params || {} : null;
   const today = new Date().toISOString().slice(0, 10);
+  const can = specs.where || { cluster: true, local: false };
   const st = {
     id: a ? a.id : null,
     name: p ? p.name : `${run ? run.name : "analysis"}-${today}`,
+    // "cluster": Slurm jobs; "local": this computer, on a copy of the report.
+    where: a ? a.where || "cluster" : (!can.cluster && can.local ? "local" : "cluster"),
     out_dir: p ? p.out_dir : "",
     run_id: p ? p.run_id || "" : runId || "",
     resources: { ...specs.resources, ...(p ? p.resources : {}) },
@@ -486,9 +498,12 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   const active = () => !!st.status.active;
   const nodeDir = (ss) => (ss && ss.dir ? `${st.out_dir}/${ss.dir}` : "");
   const pv = (id, k) => st.config.nodes[id].params[k];
+  const isLocal = () => st.where === "local";
   const autoOut = () => {
+    const safe = st.name.replace(/[^A-Za-z0-9._-]+/g, "_");
+    if (isLocal()) return `${specs.local_dir}/${safe}`;
     const base = report().replace(/\/[^/]*$/, "").replace(/\/(final|interim)$/, "");
-    return base ? `${base}/proteomeio/${st.name.replace(/[^A-Za-z0-9._-]+/g, "_")}` : "";
+    return base ? `${base}/proteomeio/${safe}` : "";
   };
   if (!p && run) st.config.nodes[treeOf(st.config, CAT, null).root].params.report =
     `${run.out_dir}/${interim ? "interim" : "final"}/report.parquet`;
@@ -684,7 +699,9 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
           h("h1", {}, st.id ? st.name : "New analysis"), st.id ? badge(s.state) : null,
           running.length && s.active ? h("span", { class: "small muted" }, `running ${running.map((x) => tree().T[x] ? CAT[tree().T[x].step].title : x).join(", ")}`) : null),
         h("div", { class: "sub muted small" }, st.id
-          ? [s.job_id ? `Slurm job ${s.job_id}` : "No job yet",
+          ? [s.state === "fetching" ? "Copying the report from the cluster"
+            : s.job_id ? (isLocal() ? `Process ${s.job_id} on this computer` : `Slurm job ${s.job_id}`)
+            : isLocal() ? "Runs on this computer; no job yet" : "No job yet",
             sl.state ? ` · ${sl.state.toLowerCase()} ${sl.elapsed || ""}${sl.nodes ? ` on ${sl.nodes}` : ""}` : "",
             s.updated_at ? ` · updated ${fmtAgo(s.updated_at)}` : "",
             st.out_dir ? h("span", { class: "mono", title: st.out_dir }, ` · ${st.out_dir}`) : ""]
@@ -736,19 +753,19 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       h("b", {}, "Live analysis. "),
       i.files && !st.reportMissing ? `Interim report of ${i.files}${f.expected ? ` of ${f.expected}` : ""} runs (no match-between-runs), updated ${fmtAgo(i.updated_at)}. `
         : "Waiting for the run's first interim report (made once enough runs are processed); you can set up the steps meanwhile. ",
-      going ? "It reruns by itself after each interim update. Changes you save here carry over to the final analysis, which starts when the run finishes."
+      going ? `It reruns by itself after each interim update${isLocal() ? " (on this computer, while autodiann-ui is running)" : ""}. Changes you save here carry over to the final analysis, which starts when the run finishes.`
         : "The run is no longer going; this analysis is not updated any more.",
       run && run.auto_analysis ? [" ", h("a", { href: `#/analysis/${run.auto_analysis}` }, "Final analysis →")] : null);
   }
 
   // -- environment check ------------------------------------------------------------------
-  (async () => {
+  const checkEnv = async () => {
     try {
-      const env = await api("POST", "/api/pio/check");
+      const env = await api("POST", "/api/pio/check", { where: st.where });
       if (!current(rid)) return;
       st.orgdbs = env.orgdbs;
       envNote = env.problems.length
-        ? h("div", { class: "callout bad" }, h("b", {}, "The cluster environment can't run proteomeio yet:"),
+        ? h("div", { class: "callout bad" }, h("b", {}, `The ${isLocal() ? "local" : "cluster"} environment can't run proteomeio yet:`),
           h("ul", {}, env.problems.map((x) => h("li", {}, x))),
           h("div", { class: "small", style: "margin-top:6px" }, "Env: ", h("code", {}, env.env_path || "not found"),
             ". You can set everything up now and run once it's fixed."))
@@ -758,7 +775,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       envNote = h("div", { class: "callout bad" }, e.message);
       drawHead();
     }
-  })();
+  };
+  checkEnv();
 
   // -- flowchart ----------------------------------------------------------------------
   const fmtParam = (s, k, v) => {
@@ -1221,9 +1239,23 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const r = st.resources;
     const res = (k, label) => h("div", { class: "field" }, h("label", { class: "name", style: "font-family:inherit" }, label),
       h("input", { type: "text", class: "mono", value: r[k] ?? "", oninput: (e) => { r[k] = e.target.value.trim(); } }));
+    // Where it runs; fixed once saved (the outputs live there).
+    const whereSel = h("select", { disabled: st.id ? true : null, onchange: () => {
+      st.where = whereSel.value;
+      if (outIsAuto) outIn.value = st.out_dir = autoOut();
+      checkEnv();
+      drawParams();
+    } },
+      h("option", { value: "cluster", disabled: can.cluster || st.where === "cluster" ? null : true }, "On the cluster (Slurm jobs)"),
+      h("option", { value: "local", disabled: can.local || st.where === "local" ? null : true }, "On this computer"));
+    whereSel.value = st.where;
     return h("div", {},
       h("div", { class: "fields one" },
         h("div", { class: "field" }, h("label", { class: "name", style: "font-family:inherit" }, "Analysis name"), nameIn),
+        h("div", { class: "field" }, h("label", { class: "name", style: "font-family:inherit" }, "Run"), whereSel,
+          h("div", { class: "help" }, isLocal()
+            ? "Each run copies the report from the cluster into the output folder's input/ (only when it has changed), then runs proteomeio here."
+            : can.local ? "Or on this computer, on a copy of the report." : "Set a proteomeio directory on this computer in Settings to run here instead.")),
         h("div", { class: "field" }, h("label", { class: "name", style: "font-family:inherit" }, "From run"), runSel,
           h("div", { class: "help" }, "Fills in the run's final report.")),
         h("div", { class: "field wide" }, h("label", { class: "name", style: "font-family:inherit" }, "DIA-NN report"),
@@ -1232,13 +1264,13 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
             if (path) { reportIn.value = path; runSel.value = st.run_id = ""; setReport(path); loadRuns(true); }
           } }, "Browse…")),
           h("div", { class: "help" }, "Changing it makes every step stale.")),
-        h("div", { class: "field wide" }, h("label", { class: "name", style: "font-family:inherit" }, "Output folder"),
-          st.id ? outIn : h("div", { class: "inline" }, outIn, h("button", { onclick: async () => {
+        h("div", { class: "field wide" }, h("label", { class: "name", style: "font-family:inherit" }, isLocal() ? "Output folder on this computer" : "Output folder"),
+          st.id || isLocal() ? outIn : h("div", { class: "inline" }, outIn, h("button", { onclick: async () => {
             const path = await pickPath({ title: "Choose the output folder", mode: "dir", start: st.out_dir.replace(/\/[^/]*$/, "") || "~" });
             if (path) { outIn.value = path; st.out_dir = path; outIsAuto = false; }
           } }, "Browse…")),
           h("div", { class: "help" }, st.id ? "Fixed once saved: the outputs live here." : "Settings, outputs and job logs are written here."))),
-      h("details", { style: "margin-top:12px" }, h("summary", { class: "small muted", style: "cursor:pointer" }, "Slurm job resources"),
+      isLocal() ? null : h("details", { style: "margin-top:12px" }, h("summary", { class: "small muted", style: "cursor:pointer" }, "Slurm job resources"),
         h("div", { class: "fields one", style: "margin-top:10px" },
           res("partition", "Partition"), res("cpus", "CPUs"), res("mem", "Memory"), res("time", "Time limit")),
         h("div", { class: "help muted small" }, "Used by every job of this analysis.")),
@@ -1851,7 +1883,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   }
 
   // -- actions ---------------------------------------------------------------------------
-  const body = (extra) => ({ name: st.name, out_dir: st.out_dir, run_id: st.run_id, resources: st.resources, config: st.config, ...extra });
+  const body = (extra) => ({ name: st.name, out_dir: st.out_dir, run_id: st.run_id, resources: st.resources, config: st.config, where: st.where, ...extra });
 
   function adopt(r) {
     const first = !st.id;
@@ -1866,7 +1898,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   function preflight() {
     if (!st.name) { toast("Give the analysis a name", "bad"); return false; }
     if (!report().startsWith("/")) { toast("Choose the DIA-NN report", "bad"); return false; }
-    if (!st.out_dir.startsWith("/")) { toast("Choose the output folder", "bad"); return false; }
+    if (!/^[/~]/.test(st.out_dir) || (!isLocal() && !st.out_dir.startsWith("/"))) { toast("Choose the output folder", "bad"); return false; }
     return true;
   }
 
@@ -1894,20 +1926,22 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const r = await attempt(() => api("POST", "/api/pio/submit", body({ run: runSpec })), "Run");
     if (btn) btn.disabled = false;
     if (r && current(rid)) {
-      toast(`Submitted job ${r.job_id}`, "ok");
+      toast(isLocal() ? "Copying the report from the cluster, then running here" : `Submitted job ${r.job_id}`, "ok");
       adopt(r);
       if (log) log.reset();
     }
   }
 
   async function cancel() {
-    if (!confirm(`Cancel Slurm job ${st.status.job_id}? The step it is running keeps its previous outputs.`)) return;
+    const what = st.status.state === "fetching" ? "copying the report"
+      : isLocal() ? `process ${st.status.job_id}` : `Slurm job ${st.status.job_id}`;
+    if (!confirm(`Cancel ${what}? The step it is running keeps its previous outputs.`)) return;
     const r = await attempt(() => api("POST", `/api/pio/${st.id}/cancel`), "Cancel");
     if (r && current(rid)) { st.status = r.status || {}; refreshDraftState(); drawAll(); }
   }
 
   async function forget() {
-    if (!confirm("Remove this analysis from the list? Its files on the cluster are kept.")) return;
+    if (!confirm(`Remove this analysis from the list? Its files ${isLocal() ? "on this computer" : "on the cluster"} are kept.`)) return;
     await attempt(() => api("DELETE", `/api/pio/${st.id}`));
     location.hash = "#/analysis";
   }

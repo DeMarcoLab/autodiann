@@ -637,6 +637,151 @@ class PioEndToEndTest(unittest.TestCase):
                                     "proteomeio_dir": str(self.pio_dir), "omics_env": str(self.env)}, "t")
 
 
+@unittest.skipUnless(OPTIONS.exists(), "proteomeio (with options.py) not next to autodiann")
+class LocalAnalysisTest(unittest.TestCase):
+    """Analyses run on this computer: the report is copied from the "cluster"
+    (the local shell here, so the copy is cp -p) into input/, and the job
+    runs as a real background process."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.py = python_with("pyarrow")
+        if not cls.py:
+            raise unittest.SkipTest("no python with pyarrow to fake the conda env")
+        cls.tmp = Path(tempfile.mkdtemp(prefix="adui-pio-local-"))
+        cls.env = make_fake_env(cls.tmp, cls.py)
+        cls.pio_dir = make_fake_proteomeio(cls.tmp)
+        cls.run_out = cls.tmp / "cluster" / "diann"
+        cls.report = cls.run_out / "final" / "report.parquet"
+        cls.report.parent.mkdir(parents=True)
+        subprocess.run([cls.py, "-c",
+                        "import pyarrow as pa, pyarrow.parquet as pq, sys; "
+                        "pq.write_table(pa.table({'Run': ['ctrl_1','ctrl_2','trt_1','trt_2'], "
+                        "'Channel': ['']*4}), sys.argv[1])", str(cls.report)], check=True)
+        os.utime(cls.report, (1700000000, 1700000000))
+        cls.local_root = cls.tmp / "local"
+        cls.store = Store(cls.tmp / "state.json")
+        cls.store.put_profile({"name": "t", "target": "localhost", "autodiann_dir": "/nonexistent",
+                               "proteomeio_dir": "", "omics_env": "omics",
+                               "local_proteomeio_dir": str(cls.pio_dir), "local_env": str(cls.env),
+                               "local_analysis_dir": str(cls.local_root)})
+        cls.app = App(cls.store, connection_factory=LocalShell)
+        cls.server = make_server(cls.app, 0)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    api = PioEndToEndTest.api
+
+    def wait_done(self, aid, timeout=60):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            code, a = self.api("GET", f"/api/pio/{aid}")
+            self.assertEqual(code, 200, a)
+            if a["status"]["state"] not in ("fetching", "queued", "running", "waiting"):
+                return a
+            time.sleep(0.3)
+        self.fail(f"analysis {aid} still {a['status']['state']}")
+
+    def test_local_flow(self):
+        code, specs = self.api("GET", "/api/pio/spec")  # from the local proteomeio
+        self.assertEqual(code, 200, specs)
+        self.assertEqual(specs["where"], {"cluster": False, "local": True})
+        self.assertEqual(specs["local_dir"], str(self.local_root))
+        code, env = self.api("POST", "/api/pio/check", {"where": "local"})
+        self.assertEqual(env["problems"], [])
+
+        out = self.local_root / "a1"
+        config = pio.default_config(specs["spec"], str(self.report))
+        body = {"name": "a1", "out_dir": str(out), "config": config, "where": "local"}
+        code, a = self.api("POST", "/api/pio/submit", body)
+        self.assertEqual(code, 200, a)
+        self.assertEqual(a["where"], "local")
+        a = self.wait_done(a["id"])
+        self.assertEqual(a["status"]["state"], "done", a["status"])
+        self.assertTrue(a["job_id"].isdigit())
+        self.assertTrue((out / f"proteomeio_{a['job_id']}.log").is_file())
+        # The copy keeps the cluster file's mtime (nodes are keyed on it).
+        copy = out / "input" / "report.parquet"
+        self.assertEqual(int(copy.stat().st_mtime), 1700000000)
+        self.assertEqual(pio.report_of(json.loads((out / "analysis.json").read_text())), str(copy))
+        ui = json.loads((out / pio.UI_FILE).read_text())
+        self.assertEqual((ui["where"], ui["source_report"]), ("local", str(self.report)))
+        self.assertEqual(pio.report_of(a["params"]["config"]), str(self.report))
+        states = {s["state"] for s in a["status"]["nodes"] if s["state"] not in ("skipped", "n/a")}
+        self.assertEqual(states, {"current"})
+
+        # Outputs are served from this computer.
+        node = next(s for s in a["status"]["nodes"] if s.get("dir"))
+        code, data = self.api("GET", f"/api/file?path={out}/{node['dir']}/runs.csv", raw=True)
+        self.assertEqual((code, data[:3]), (200, b"Run"))
+
+        # Rerun with the report unchanged: not copied again.
+        ino = copy.stat().st_ino
+        code, a2 = self.api("POST", "/api/pio/submit", dict(body, run={"force": True}))
+        self.assertEqual(code, 200, a2)
+        self.assertEqual(self.wait_done(a["id"])["status"]["state"], "done")
+        self.assertEqual(copy.stat().st_ino, ino)
+
+        # A missing report fails with a note, and nothing runs.
+        missing = dict(body, name="a2", out_dir=str(self.local_root / "a2"),
+                       config=pio.with_report(config, str(self.tmp / "nope.parquet")))
+        code, a3 = self.api("POST", "/api/pio/submit", missing)
+        self.assertEqual(code, 200, a3)
+        a3 = self.wait_done(a3["id"])
+        self.assertEqual(a3["status"]["state"], "failed")
+        self.assertIn("no report", a3["status"]["note"])
+
+    def test_local_follow_ups(self):
+        from autodiann_ui.server import _drive_local, _schedule_follow_ups
+        run = self.store.add_run("t", str(self.tmp / "cluster" / "autodiann.conf"), str(self.run_out))
+        res = _schedule_follow_ups(self.app, run, {"analysis": True, "analysis_where": "local"}, {})
+        self.assertEqual(res, {"analysis": ""})
+        rec = self.store.run(run["id"])
+        self.assertTrue(rec["local_follow"])
+        live, final = (self.store.analysis(rec[k]) for k in ("live_analysis", "auto_analysis"))
+        self.assertEqual((live["where"], live["kind"], final["kind"]), ("local", "live", "final"))
+        self.assertTrue(live["out_dir"].startswith(str(self.local_root / "cluster")))
+        code, got = self.api("GET", f"/api/pio/{live['id']}")
+        self.assertEqual(got["status"]["state"], "waiting")
+        self.assertIn("this computer", got["status"]["note"])
+
+        # A new interim report starts the live analysis, once.
+        interim = self.run_out / "interim" / "report.parquet"
+        interim.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(self.report, interim)
+        summary = {"state": "running", "active": True, "final_files": [],
+                   "interim": {"updated_at": "2026-01-01T10:00:00", "files": 4, "state": "done"}}
+        self.store.update_run(run["id"], summary=summary)
+        _drive_local(self.app, self.store.run(run["id"]))
+        self.assertEqual(self.wait_done(live["id"])["status"]["state"], "done")
+        fed = self.store.analysis(live["id"])["fed"]
+        _drive_local(self.app, self.store.run(run["id"]))  # same report: nothing new
+        self.assertNotIn(live["id"], self.app._fetching)
+        self.assertEqual(self.store.analysis(live["id"])["fed"], fed)
+
+        # The reviewer edits the live tree; the final analysis takes it over.
+        lp = self.store.analysis(live["id"])["params"]
+        rf = nodes_of(lp["config"], "run_filter")[0]
+        lp["config"]["nodes"][rf]["params"]["min_proteins_per_run"] = "123"
+        self.store.update_analysis(live["id"], params=lp)
+        self.store.update_run(run["id"], summary=dict(summary, state="done", active=False,
+                                                       final_files=["report.parquet"]))
+        _drive_local(self.app, self.store.run(run["id"]))
+        f = self.wait_done(final["id"])
+        self.assertEqual(f["status"]["state"], "done", f["status"])
+        cfg = json.loads((Path(final["out_dir"]) / "analysis.json").read_text())
+        self.assertEqual(cfg["nodes"][rf]["params"]["min_proteins_per_run"], "123")
+        self.assertEqual(pio.report_of(f["params"]["config"]), str(self.report))
+        self.assertFalse(self.store.run(run["id"])["local_follow"])
+
+
 @unittest.skipUnless(OPTIONS.exists(), "proteomeio not next to autodiann")
 class ProteomeioCliTest(unittest.TestCase):
     """The real proteomeio command line accepts what the UI writes."""

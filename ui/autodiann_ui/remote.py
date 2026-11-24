@@ -39,11 +39,23 @@ def script(body):
 def resolve_env(env):
     """Shell snippet setting $ENV to a conda env's absolute path ("" if not
     found). env is a path or an env name."""
+    # conda may not be on PATH in a non-login shell (a local analysis on a
+    # Mac): try $CONDA_EXE and the usual install folders too.
     return f'''
 e={quote(env)}; case "$e" in "~"*) e="$HOME${{e#\\~}}";; esac
+ENV=""
 if [ -d "$e" ]; then ENV=$e
 elif [ -d "$HOME/.conda/envs/$e" ]; then ENV=$HOME/.conda/envs/$e
-else ENV=$(conda env list 2>/dev/null | awk -v n="$e" '$1==n {{print $NF}}'); fi
+else
+    ENV=$( {{ conda env list 2>/dev/null || "${{CONDA_EXE:-false}}" env list 2>/dev/null; }} \\
+        | awk -v n="$e" '$1==n {{print $NF}}')
+    if [ -z "$ENV" ]; then
+        for r in "$HOME/miniforge3" "$HOME/mambaforge" "$HOME/miniconda3" "$HOME/anaconda3" \\
+                 /opt/homebrew/Caskroom/miniforge/base /opt/miniconda3 /opt/anaconda3; do
+            [ -d "$r/envs/$e" ] && {{ ENV=$r/envs/$e; break; }}
+        done
+    fi
+fi
 '''
 
 
@@ -140,6 +152,15 @@ cat {p}
         if rc != 0:
             raise_remote(f"could not read {path}", out, err)
         return out
+
+    def stat(self, path):
+        """(size, integer mtime) of a remote file, or None if it does not exist."""
+        _, out, _ = self._run(f'''
+p={quote(path)}
+[ -f "$p" ] && python3 -c 'import os, sys; s = os.stat(sys.argv[1]); print(s.st_size, int(s.st_mtime))' "$p"
+''')
+        parts = _text(out).split()
+        return (int(parts[0]), int(parts[1])) if len(parts) == 2 and all(x.isdigit() for x in parts) else None
 
     def conf_values(self, path):
         rc, out, err = self._run(

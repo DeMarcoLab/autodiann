@@ -127,7 +127,7 @@ label.check { display: inline-flex; align-items: center; gap: 6px; cursor: point
   display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
   background: var(--idle-bg); color: var(--idle); white-space: nowrap;
 }
-.badge.running, .badge.queued { background: var(--info-bg); color: var(--info); }
+.badge.running, .badge.queued, .badge.fetching { background: var(--info-bg); color: var(--info); }
 .badge.done { background: var(--ok-bg); color: var(--ok); }
 .badge.failed, .badge.lost { background: var(--bad-bg); color: var(--bad); }
 .badge.terminated { background: var(--warn-bg); color: var(--warn); }

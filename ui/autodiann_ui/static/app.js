@@ -255,6 +255,7 @@ const STATE_LABEL = {
   "running": "Running", "queued": "Queued", "done": "Done", "failed": "Failed",
   "terminated": "Stopped", "lost": "Lost", "stopped": "Stopped",
   "not submitted": "Not submitted", "waiting": "Waiting for run",
+  "fetching": "Copying report",
 };
 
 function badge(state) {
@@ -921,14 +922,28 @@ async function viewEditor({ runId }, rid) {
     };
 
     // Jobs autodiann queues itself when the pipeline finishes.
-    const follow = { analysis: false, inspect: false };
-    const followBox = (key, label, help) => h("label", { class: "check", style: "align-items:flex-start;margin-bottom:8px" },
-      h("input", { type: "checkbox", onchange: (e) => (follow[key] = e.target.checked) }),
-      h("span", {}, label, h("div", { class: "help" }, help)));
+    const follow = { analysis: false, inspect: false, analysis_where: "cluster" };
+    const followBox = (key, label, help, extra) => h("div", { style: "margin-bottom:8px" },
+      h("label", { class: "check", style: "align-items:flex-start" },
+        h("input", { type: "checkbox", onchange: (e) => (follow[key] = e.target.checked) }),
+        h("span", {}, label, h("div", { class: "help" }, help))),
+      extra || null);
+    // Where the analysis runs: a Slurm job, or this computer on a copy of the report.
+    const prof = (S.state.profiles || []).find((x) => x.name === S.state.active) || {};
+    const whereHelp = h("div", { class: "help" });
+    const whereSel = h("select", { style: "margin-top:6px", onchange: () => { follow.analysis_where = whereSel.value; drawWhere(); } },
+      h("option", { value: "cluster", disabled: prof.proteomeio_dir ? null : true }, "on the cluster (Slurm job)"),
+      h("option", { value: "local", disabled: prof.local_proteomeio_dir ? null : true }, "on this computer"));
+    const drawWhere = () => whereHelp.replaceChildren(follow.analysis_where === "local"
+      ? "autodiann-ui copies report.parquet here after each interim update and when the run finishes, then runs proteomeio. It does so only while autodiann-ui is running (and connected)."
+      : "Submitted by the autodiann job itself, so this window doesn't need to stay open.");
+    if (!prof.proteomeio_dir && prof.local_proteomeio_dir) whereSel.value = follow.analysis_where = "local";
+    drawWhere();
     const followPanel = h("div", { class: "panel section" }, h("h2", {}, "When the run finishes"),
-      h("div", { class: "desc muted small" }, "Submitted by the autodiann job itself once the pipeline is done, so this window doesn't need to stay open. Applies when you submit."),
+      h("div", { class: "desc muted small" }, "Started once the pipeline is done (and, with interim updates, a live analysis meanwhile). Applies when you submit."),
       followBox("analysis", "Queue a proteomeio analysis",
-        "Default settings, every processed run, no conditions (so no differential abundance). It appears under Analysis; edit it to assign conditions and run it again."),
+        "Default settings, every processed run, no conditions (so no differential abundance). It appears under Analysis; edit it to assign conditions and run it again.",
+        h("div", { style: "margin-left:26px" }, h("span", { class: "small" }, "Run it "), whereSel, whereHelp)),
       followBox("inspect", "Build the raw-data inspection index",
         "Converts the raw files and indexes the final report, as Prepare on the Inspect page does."));
 
@@ -2003,11 +2018,15 @@ async function viewSettings(rid) {
     const pioDir = h("input", { type: "text", class: "mono", value: p ? p.proteomeio_dir || "" : "", placeholder: "/path/to/proteomeio on the cluster (optional)" });
     const pioEnv = h("input", { type: "text", class: "mono", value: p ? p.omics_env || "omics" : "omics" });
     const inspEnv = h("input", { type: "text", class: "mono", value: p ? p.inspect_env || "alphaviz" : "alphaviz" });
+    const locPio = h("input", { type: "text", class: "mono", value: p ? p.local_proteomeio_dir || "" : "", placeholder: "/path/to/proteomeio on this computer (optional)" });
+    const locEnv = h("input", { type: "text", class: "mono", value: p ? p.local_env || "omics" : "omics" });
+    const locDir = h("input", { type: "text", class: "mono", value: p ? p.local_analysis_dir || "~/autodiann-analyses" : "~/autodiann-analyses" });
     const out = h("div");
     const save = async (test) => {
       const res = await attempt(() => api("POST", "/api/profiles", {
         name: name.value, target: target.value, autodiann_dir: dir.value, old_name: p ? p.name : null,
         proteomeio_dir: pioDir.value, omics_env: pioEnv.value, inspect_env: inspEnv.value,
+        local_proteomeio_dir: locPio.value, local_env: locEnv.value, local_analysis_dir: locDir.value,
       }), "Save");
       if (!res) return;
       S.state = res;
@@ -2048,7 +2067,13 @@ async function viewSettings(rid) {
         h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for proteomeio"), pioEnv,
           h("div", { class: "help" }, "Env name or path; needs python with pyarrow, R with limpa and clusterProfiler.")),
         h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for raw-data inspection"), inspEnv,
-          h("div", { class: "help" }, "Env name or path with alpharaw, h5py and pyarrow (and the .NET runtime for Thermo .raw)."))),
+          h("div", { class: "help" }, "Env name or path with alpharaw, h5py and pyarrow (and the .NET runtime for Thermo .raw).")),
+        h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on this computer"), locPio,
+          h("div", { class: "help" }, "Optional: lets analyses run here instead of as Slurm jobs, on a copy of report.parquet fetched from the cluster. Keep it at the same version as the cluster's.")),
+        h("div", { class: "field" }, h("label", { class: "name" }, "Local conda env for proteomeio"), locEnv,
+          h("div", { class: "help" }, "Env name or path on this computer (a path is surest); same packages as on the cluster.")),
+        h("div", { class: "field" }, h("label", { class: "name" }, "Local analyses folder"), locDir,
+          h("div", { class: "help" }, "Where analyses run here are written by default."))),
       h("datalist", { id: "ssh-hosts" }, st.ssh_hosts.map((x) => h("option", { value: x }))),
       h("div", { class: "row", style: "margin-top:14px" },
         h("button", { class: "primary", onclick: () => save(true) }, "Save & test connection"),
