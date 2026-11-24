@@ -666,7 +666,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   const tabs = h("div", { class: "ws-tabs seg" });
   // The run's raw files and how far each has got, for an analysis that
   // follows a live run.
-  const files = st.run_id && ((a && a.kind === "live") || readsInterim())
+  // (Not when the run is no longer in the Runs list.)
+  const files = st.run_id && run && ((a && a.kind === "live") || readsInterim())
     ? runFilesPanel(st.run_id, st.id, rid, (d) => {
       if (run) {
         run.summary = { ...(run.summary || {}), active: d.run.active, state: d.run.state, interim: d.run.interim };

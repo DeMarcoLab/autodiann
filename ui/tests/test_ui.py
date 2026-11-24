@@ -102,6 +102,28 @@ class ConfSchemaTest(unittest.TestCase):
                           ("ERROR", "PARAM_OPT_MIN_FILES")})
 
 
+class StoreAdoptTest(unittest.TestCase):
+    def test_forgotten_run_added_again_keeps_its_analyses(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = Store(Path(d) / "state.json")
+            r = s.add_run("p", "/x/autodiann.conf", "/x/out")
+            live = s.put_analysis("p", "/x/out/proteomeio/a-live", run_id=r["id"], kind="live",
+                                  report="/x/out/interim/report.parquet", params={"run_id": r["id"]})
+            other = s.put_analysis("p", "/y/proteomeio/b", run_id="gone", report="/y/r.parquet")
+            s.update_run(r["id"], live_analysis=live["id"])
+            s.delete_run(r["id"])
+            r2 = s.add_run("p", "/x/autodiann.conf", "/x/out")
+            self.assertNotEqual(r2["id"], r["id"])
+            self.assertEqual(s.analysis(live["id"])["run_id"], r2["id"])
+            self.assertEqual(s.analysis(live["id"])["params"]["run_id"], r2["id"])
+            self.assertEqual(r2["live_analysis"], live["id"])
+            self.assertEqual(s.analysis(other["id"])["run_id"], "gone")
+            # And on load, for state saved before this repair existed.
+            s.analysis(live["id"])["run_id"] = "old"
+            s.save()
+            self.assertEqual(Store(Path(d) / "state.json").analysis(live["id"])["run_id"], r2["id"])
+
+
 class SummarizeTest(unittest.TestCase):
     def raw(self, state=None, job="5", phase="", sacct=""):
         st = {"state": state, "phase": phase or "PROCESSING", "step": "x"} if state else None

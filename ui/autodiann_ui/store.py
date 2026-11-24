@@ -32,6 +32,35 @@ class Store:
             # Persisted so a bookmarked URL keeps working across restarts.
             self.data["token"] = secrets.token_urlsafe(24)
             self.save()
+        elif self._adopt_analyses():
+            self.save()
+
+    def _adopt_analyses(self, runs=None):
+        """Re-link analyses whose run is no longer listed (forgotten and added
+        again gets a new id) to the listed run whose out_dir holds them.
+        Returns whether anything changed; the caller saves."""
+        ids = {r["id"] for r in self.data["runs"]}
+        changed = False
+        for a in self.data["analyses"]:
+            if not a.get("run_id") or a["run_id"] in ids:
+                continue
+            paths = [a.get("out_dir") or "", a.get("report") or "",
+                     ((a.get("params") or {}).get("source_report") or "")]
+            r = next((r for r in (runs or self.data["runs"])
+                      if r["profile"] == a["profile"] and r.get("out_dir")
+                      and any(p.startswith(r["out_dir"].rstrip("/") + "/") for p in paths)), None)
+            if r is None:
+                continue
+            a["run_id"] = r["id"]
+            if isinstance(a.get("params"), dict) and a["params"].get("run_id"):
+                a["params"]["run_id"] = r["id"]
+            slot = {"live": "live_analysis", "final": "auto_analysis"}.get(a.get("kind"))
+            if slot and not r.get(slot):
+                r[slot] = a["id"]
+                if a.get("where") == "local":
+                    r["local_follow"] = True
+            changed = True
+        return changed
 
     def save(self):
         with self._lock:
@@ -112,6 +141,7 @@ class Store:
                 self.data["runs"].insert(0, r)
             r.update({"conf": conf, "dir": conf.rsplit("/", 1)[0] or "/",
                       "out_dir": out_dir, "job_id": job_id or r.get("job_id", "")})
+            self._adopt_analyses([r])
             self.save()
             return r
 
