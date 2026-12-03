@@ -143,12 +143,24 @@ def background(dest):
     return tiff
 
 
+def hdiutil(*args, tries=6):
+    """hdiutil, retried: right after a detach the image can still be held
+    ("Resource temporarily unavailable" / "Resource busy"), often on CI."""
+    for i in range(tries):
+        r = subprocess.run(["hdiutil", *args], stdout=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return
+        if i + 1 < tries:
+            print(f"hdiutil {args[0]} failed; retrying in {2 * (i + 1)} s")
+            time.sleep(2 * (i + 1))
+    raise subprocess.CalledProcessError(r.returncode, ["hdiutil", *args])
+
+
 def make_dmg(stage, dmg, volname, style=True):
     """Compress stage into dmg; with style, lay out its window first."""
     if not style:
-        subprocess.run(["hdiutil", "create", "-volname", volname, "-srcfolder", str(stage),
-                        "-ov", "-format", "UDZO", str(dmg)], check=True,
-                       stdout=subprocess.DEVNULL)
+        hdiutil("create", "-volname", volname, "-srcfolder", str(stage), "-ov",
+                "-format", "UDZO", str(dmg))
         return False
     mount = Path("/Volumes") / volname
     if mount.exists():
@@ -195,8 +207,8 @@ def make_dmg(stage, dmg, volname, style=True):
         else:
             subprocess.run(["hdiutil", "detach", str(mount), "-force", "-quiet"])
     dmg.unlink(missing_ok=True)
-    subprocess.run(["hdiutil", "convert", str(rw), "-format", "UDZO", "-imagekey",
-                    "zlib-level=9", "-o", str(dmg)], check=True, stdout=subprocess.DEVNULL)
+    hdiutil("convert", str(rw), "-format", "UDZO", "-imagekey", "zlib-level=9",
+            "-ov", "-o", str(dmg))
     rw.unlink()
     return styled
 
