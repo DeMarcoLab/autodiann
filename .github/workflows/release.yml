@@ -1,0 +1,117 @@
+# Builds the server bundle and the client installers, and attaches them to a
+# GitHub release. Runs on tags v* (e.g. v0.2.0, matching packaging/VERSION),
+# or by hand from the Actions tab (artifacts only, no release).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Check the tag matches packaging/VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "v$(cat packaging/VERSION)" = "${GITHUB_REF_NAME}"
+      - name: Tests
+        run: cd ui && python -m unittest discover -s tests
+      - name: Build the server bundle
+        # proteomeio is cloned at packaging/PROTEOMEIO_REF (normally main: the
+        # build takes its current commit and records it in manifest.json; put a
+        # SHA or tag there to freeze it). Built once here, so every client
+        # ships the same commit. While proteomeio is a private repository, set
+        # the PROTEOMEIO_TOKEN secret (read access).
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.PROTEOMEIO_TOKEN || github.token }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: python packaging/server/build_server.py
+      - uses: actions/upload-artifact@v4
+        with: { name: server, path: "dist/autodiann-server-*" }
+
+  macos:
+    needs: server
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-14 }
+          - { arch: x86_64, runner: macos-13 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: server, path: server }
+      - name: Build the app
+        env:
+          MAC_SIGN_ID: ${{ secrets.MAC_SIGN_ID }}
+          MAC_NOTARY_PROFILE: ${{ secrets.MAC_NOTARY_PROFILE }}
+        run: python3 packaging/client/build_mac.py --arch ${{ matrix.arch }} --server-bundle server/autodiann-server-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with: { name: "macos-${{ matrix.arch }}", path: "dist/Autodiann-*" }
+
+  linux:
+    needs: server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: server, path: server }
+      - run: python3 packaging/client/build_linux.py --server-bundle server/autodiann-server-*.tar.gz
+      - name: Smoke test
+        run: |
+          d=$(mktemp -d); tar -xzf dist/autodiann-*-linux-x86_64.tar.gz -C "$d"
+          "$d"/autodiann-*/autodiann --version
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: "dist/autodiann-*-linux-*" }
+
+  windows:
+    needs: server
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v4
+        with: { name: server, path: server }
+      - name: Build the installer
+        shell: bash
+        run: |
+          choco install innosetup --no-progress -y
+          python packaging/client/build_windows.py --server-bundle server/autodiann-server-*.tar.gz
+      - name: Smoke test
+        shell: bash
+        run: build/windows/app/python/python.exe -m autodiann_ui --version
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "dist/Autodiann-*" }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [server, macos, linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: true }
+      - name: Note the bundled commits
+        run: |
+          tar -xzOf out/autodiann-server-*.tar.gz --wildcards '*/manifest.json' > manifest.json
+          python3 - <<'PY' > notes.md
+          import json
+          m = json.load(open("manifest.json"))
+          for k in ("autodiann", "proteomeio"):
+              c = m[k]
+              ref = f" ({c['ref']})" if c.get("ref") else ""
+              print(f"- {k}: `{c['commit'][:10]}`{ref}{' (dirty)' if c['dirty'] else ''}")
+          PY
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          body_path: notes.md
+          generate_release_notes: true

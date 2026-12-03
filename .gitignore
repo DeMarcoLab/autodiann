@@ -1,0 +1,12 @@
+# SMTP credentials — keep off version control
+smtp_password
+*_smtp_password
+
+# Pipeline state and output directories are per-run, not committed
+
+# Packaging outputs
+/build/
+/dist/
+ui/autodiann_ui/server_bundle/
+__pycache__/
+.DS_Store
