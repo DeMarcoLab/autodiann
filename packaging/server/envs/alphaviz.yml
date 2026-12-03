@@ -1,0 +1,17 @@
+# Raw-data inspection (the Inspect tab): alpharaw reads Thermo .raw through
+# .NET. conda-forge's dotnet-runtime installs into $ENV/lib/dotnet, which the
+# inspection jobs use as DOTNET_ROOT (inspect._env_lines).
+name: alphaviz
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - numpy
+  - pandas
+  - pyarrow
+  - h5py
+  - dotnet-runtime=8
+  - pip
+  - pip:
+      - alpharaw

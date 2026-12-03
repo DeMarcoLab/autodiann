@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from shlex import quote
 
+from . import askpass
+
 from .remote import script
 from .ssh import NotConnected, RemoteError, check_output
 
@@ -138,34 +140,48 @@ class ShellSession:
                 self.key_login = bool(not self._command)
                 self.message = ""
                 return "connected"
-            if not interactive or not sys.stdin.isatty():
+            browser = askpass.use_browser() and not self._command
+            if not interactive or not (browser or askpass.terminal_ok()):
                 self.message = (f"Key-based login failed ({detail or 'no detail'}). "
                                 "Start autodiann-ui from a terminal to log in with a "
                                 "password, or set up an SSH key.")
                 return "disconnected"
-            print(f"\n=== autodiann-ui: log in to {self.target} below ===",
-                  file=sys.stderr, flush=True)
-            self.message = ("Complete the login in the terminal where autodiann-ui "
-                            "is running.")
-            self._connecting = threading.Thread(target=self._interactive, daemon=True)
+            if browser:
+                self.message = "Log in using the prompt shown on this page."
+            else:
+                print(f"\n=== autodiann-ui: log in to {self.target} below ===",
+                      file=sys.stderr, flush=True)
+                self.message = ("Complete the login in the terminal where autodiann-ui "
+                                "is running.")
+            self._connecting = threading.Thread(target=self._interactive, args=(browser,),
+                                                daemon=True)
             self._connecting.start()
             return "connecting"
 
-    def _interactive(self):
-        # ssh reads the password / MFA answer from the console, not stdin.
-        ok, detail = self._start(batch=False, wait=600)
+    def _interactive(self, browser=False):
+        # ssh reads the password / MFA answer from the console, not stdin,
+        # or (browser) from askpass.py, which asks the page.
+        ok, detail = self._start(batch=False, wait=600, browser=browser)
         if ok:
             self.message = ""
             print("=== autodiann-ui: connected ===", file=sys.stderr, flush=True)
         else:
             self.message = f"Login to {self.target} failed{': ' + detail if detail else ''}."
 
-    def _start(self, batch, wait):
+    def _start(self, batch, wait, browser=False):
         """Start the session and wait for the remote shell; (ok, detail)."""
         self.close()
-        err = tempfile.TemporaryFile() if batch else None
+        err = tempfile.TemporaryFile() if batch or browser else None
+        extra = {}
+        if browser:
+            # No console to prompt on: ssh asks through SSH_ASKPASS.
+            extra["env"] = askpass.ssh_env()
+            if os.name == "nt":
+                extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            else:
+                extra["start_new_session"] = True
         proc = subprocess.Popen(self._ssh_command(batch), stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=err)
+                                stdout=subprocess.PIPE, stderr=err, **extra)
         timer = threading.Timer(wait, proc.kill)
         timer.start()
         try:

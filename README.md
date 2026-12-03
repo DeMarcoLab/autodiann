@@ -31,6 +31,10 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `autooffload.ps1` | Windows equivalent (PowerShell) |
 | `ui/` | `autodiann-ui`: local web UI to configure, submit, monitor and download runs over SSH (see [ui/README.md](ui/README.md)) |
 
+## Install
+
+The easiest way is the **Autodiann app** from the [releases](https://github.com/DeMarcoLab/autodiann/releases). It is a desktop installer for macOS, Windows and Linux with the web UI, and it installs this pipeline, proteomeio and their conda environments on your cluster account over SSH. To install on the cluster by hand, unpack `autodiann-server-<version>.tar.gz` from the same page and run its `install.sh`. See [packaging/README.md](packaging/README.md). A plain checkout of this repository also works, as below.
+
 ## Quick start
 
 1. Copy `autodiann.conf` to your analysis directory and edit it (paths, file counts, Slurm resources).

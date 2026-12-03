@@ -159,14 +159,17 @@ python -u {cmd} --rscript "$RSCRIPT"
 """
 
 
-# Shell: rewrite the report of every read node of $OUT/analysis.json to $R.
-_SET_REPORT = r'''python3 - "$OUT/analysis.json" "$R" <<'PYEOF' || { echo "could not set the report in $OUT/analysis.json"; exit 1; }
+# Shell: rewrite the report of every read node of $OUT/analysis.json to $R,
+# and set the final analysis's parameters ($P, as JSON) the live one changes.
+_SET_REPORT = r'''python3 - "$OUT/analysis.json" "$R" "$P" <<'PYEOF' || { echo "could not set the report in $OUT/analysis.json"; exit 1; }
 import json, sys
-path, report = sys.argv[1:3]
+path, report, by_step = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 cfg = json.load(open(path))
 for n in cfg.get("nodes", {}).values():
     if n.get("step") == "read":
         n.setdefault("params", {})["report"] = report
+    if n.get("step") in by_step:
+        n.setdefault("params", {}).update(by_step[n["step"]])
 tmp = path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(cfg, f, indent=2)
@@ -188,14 +191,15 @@ def follow_up_script(out_dir, report, clone_from="", live=False):
 
     on_done (live=False): once the run has finished. With clone_from (the
     run's live analysis), its analysis.json, with whatever the reviewer
-    changed during acquisition, replaces this one's, pointed at report.
+    changed during acquisition, replaces this one's, pointed at report and
+    with FINAL_PARAMS (undoing LIVE_PARAMS).
     on_interim (live=True): after every interim report; does nothing while
     the previous update's job is still queued or running."""
     out = out_dir.rstrip("/")
     clone = ""
     if clone_from:
         clone = f'''
-L={quote(clone_from.rstrip("/"))}
+L={quote(clone_from.rstrip("/"))}; P={quote(json.dumps(FINAL_PARAMS))}
 if [ -f "$L/analysis.json" ]; then
     cp -f "$L/analysis.json" "$OUT/analysis.json.new" && mv -f "$OUT/analysis.json.new" "$OUT/analysis.json" \\
         || {{ echo "could not copy $L/analysis.json"; exit 1; }}
@@ -372,6 +376,23 @@ def with_organism(config, organism):
         for n in (config.get("nodes") or {}).values():
             if n.get("step") == "enrich":
                 n.setdefault("params", {})["go_organism"] = organism
+    return config
+
+
+# Parameters a live analysis sets differently from proteomeio's defaults, for
+# speed: it reruns after every interim report. GO term simplification
+# (clusterProfiler::simplify) can take most of an hour on a large DE list.
+# The final analysis, which takes over the live tree, sets them back.
+LIVE_PARAMS = {"enrich": {"simplify": False}}
+FINAL_PARAMS = {"enrich": {"simplify": True}}
+
+
+def with_params(config, by_step):
+    """config with the parameters in by_step ({step: {key: value}}) set on
+    every node of those steps."""
+    for n in (config.get("nodes") or {}).values():
+        if n.get("step") in by_step:
+            n.setdefault("params", {}).update(by_step[n["step"]])
     return config
 
 
@@ -801,6 +822,11 @@ else echo "no options.py in $PIO"; fi
             # A node still marked running by a job that has ended was cut off.
             if not active and n.get("state") == "running":
                 n["state"] = "interrupted"
+            # options.py reports running only when the job runs the saved
+            # settings; after an edit it would show stale while the job is
+            # still busy with the node (with the settings it started with).
+            elif active and attempt.get("state") == "running" and n.get("state") != "running":
+                n["state"], n["running_old"] = "running", True
         return {
             "state": state, "active": active, "note": note,
             "job_id": job, "exit_code": st_file.get("exit_code"),

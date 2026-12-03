@@ -8,6 +8,10 @@ A local web UI for autodiann. You configure a run, submit it to Slurm, watch its
 
 ## Install and start
 
+**As an app (recommended):** download the installer for your computer from the [releases](https://github.com/DeMarcoLab/autodiann/releases) (macOS `.dmg`, Windows `setup.exe`, Linux `.tar.gz`) and click the **Autodiann** icon. It brings its own Python and opens in your browser. The first time, it asks for your cluster (**Settings → Add a cluster**). If autodiann is not on the cluster yet, it offers to install it there in your account over SSH (see [packaging/README.md](../packaging/README.md)). Password and two-factor prompts appear as a dialog in the page. **Quit** (top right) stops it; your jobs keep running.
+
+**From a checkout:**
+
 ```bash
 # run without installing, from this directory
 python3 -m autodiann_ui
@@ -21,11 +25,13 @@ It prints a link and opens it in your browser. **Keep that terminal open.** If t
 
 On Windows, run the same commands in PowerShell or Command Prompt, using `py` in place of `python3` if that is how Python is installed (`py -m autodiann_ui`). If `ssh` is not found, install the OpenSSH client under Settings > System > Optional features. Start it from a console window rather than by double-clicking `pythonw`, because the login prompt needs a console.
 
-Options: `--port N` (default 8765; another port is picked if it is busy), `--no-browser`, `--state FILE`.
+Options: `--port N` (default 8765; another port is picked if it is busy), `--no-browser`, `--state FILE`, `--gui` (as the app icon does: login prompts in the page, output to `autodiann-ui.log` in the settings folder). Starting it again while it runs (same settings file) just reopens the page.
+
+A checkout has no server bundle, so it can't install autodiann on a cluster. To get one, run `python3 packaging/server/build_server.py --into ui/autodiann_ui/server_bundle`.
 
 ## First use
 
-1. **Settings → Add cluster.** Give the profile a name, the SSH host (as you would type after `ssh`, e.g. `semc-head` or `you@semc-head`), and the directory on the cluster that holds `autodiann.sh` and `conf_schema.py`. Then click **Save & test connection**. The test checks that autodiann, `sbatch` and `python3` are found.
+1. **Settings → Add cluster.** Give the profile a name, the SSH host (as you would type after `ssh`, e.g. `semc-head` or `you@semc-head`), and the directory on the cluster that holds `autodiann.sh` and `conf_schema.py`. Leave the directory empty if autodiann isn't there yet. Then click **Save & test connection**. The test checks that autodiann, `sbatch` and `python3` are found. If autodiann is missing, it offers **Install autodiann on this cluster**: the app's server bundle (autodiann, proteomeio, and the `omics` and `alphaviz` envs built with micromamba) goes into `~/autodiann-server`, and the profile's directories and envs are filled in. The same is available later under **Install server…** in the cluster list, and **Install it on this computer…** next to the local proteomeio setting installs proteomeio and its env for analyses run here.
 2. **Runs → New run.** Pick the analysis directory on the cluster, fill in the form, and click **Validate** or **Save & submit**. The form is built from the cluster's `autodiann.conf` template, so it always matches the installed autodiann version.
 3. On the run page you can follow the phase, progress, Slurm state and live log. From there you can **Finalize now** (`crossrun.sh`), **Cancel job**, **Resubmit**, and download files from `OUT_DIR` (by default into `~/Downloads/autodiann/<run>/`).
 
@@ -48,6 +54,20 @@ Runs [proteomeio](../../proteomeio) on a DIA-NN `report.parquet` as a **tree of 
 - **Start:** **Analyze with proteomeio** on a finished run's page, or **New analysis** for any report. The **Samples** step holds the samples table: tick runs, set condition, batch and subject (type them, or **Runs containing … → Set …**), add numeric covariate columns, and a pulse time for turnover. Once it has run, the table shows each run's identified peptides and protein groups and duplicate runs. The **Override** column keeps or drops a run whatever later filters say. A multiplexed report switches the workflow to the per-channel one.
 - **States:** *Current* (outputs match the saved settings), *Stale* (with the reason: which settings changed, or which input was rerun), *Not run*, *Running*, *Failed* (error and traceback), *Blocked* (reads a step that failed), *Problem* (a step it needs is missing above it), *Skipped*, *New* / *Edited* (not saved) and *Will rerun* (reads an edited step).
 - **Running:** **Run this step** reruns it (with its plots) and anything it reads that is not current; **Run up to here** runs what is not current up to that step; **Run all** everything not current except hidden branches. **Save** writes the settings without running. Settings are validated on the cluster (`options.py check`) before anything is written; one job runs at a time per analysis (it may cover several branches). A failed step keeps its previous outputs, and steps that do not read it still run.
+- **Selecting runs and protein groups:** in plots that draw one mark per run or protein group, the pointer names the mark under it. You can select marks in three ways:
+  - Click one, or Shift-click to add and remove.
+  - Drag a rectangle to select everything inside it.
+  - In heatmaps, click or drag the row labels for rows, or the column labels for columns (Alt-click a cell for its column).
+
+  These plots are scatters (PCA, MDS, volcano, MA, …), heatmaps (sample correlation, shared identifications, missingness, top DE) and bar or box charts per run. Double-click or **⤢** enlarges a plot, and you can select in the enlarged view too. Tables of runs or proteins (**View**) have a checkbox column, and **Select the first N** for sorted tables. Clicking a PCA or MDS axis opens its loadings table, sorted by that axis.
+
+  One selection is shared by every plot and table, and it shows in all of them. The bar at the bottom of the output panel offers **Exclude** or **Analyse alone**, applied **in this branch** (the step is edited in place) or **in a new branch** (a fork labelled e.g. "Without 3 runs"):
+  - **Runs** take effect in the Samples step's table, as its ticks. With multiplexed reports, the whole MS run is affected.
+  - **Protein groups** go **after quantification / DE fit** or **before** it (a choice in the bar):
+    - **After** suits proteins that are real but not of interest. They go into the Feature cut step's **Always drop** or **Only these** lists, which you can edit there. They stay in the quantification and the DE fit, and are left out of what later steps show and test. If the cut was skipped, it is turned on with no automatic cut. If the branch has no Feature cut, one is added.
+    - **Before** suits contaminants and proteins that should not be there. They go into **Manual protein removal**, right after Remove contaminants, which takes them out of the data, so every later step runs without them. The step is turned on, or added if the analysis predates it.
+
+  The changed step is selected, and you run it as usual. Plots drawn by an older proteomeio show as stale until they are redrawn, and selecting needs the redrawn version.
 - **Quantification output** has a protein look-up: one protein's values per condition with standard errors, quantified and (below a covariate correction) corrected.
 - **Files:** the output folder holds `analysis.json` (the tree, also usable with `process.py run` directly), `proteomeio_ui.json` (name, Slurm resources), `proteomeio_job.sh`, the job logs and `nodes/<step>/<key>/` (each step's outputs and `stage.json`; two branches with identical steps share them). **More → Delete outputs no step uses** removes folders left by deleted branches. **Open analysis folder…** reopens one, including folders written by the earlier stage-based or module-based versions of this tab: their settings are converted to the workflow; their old outputs (`stages/`) are not reused and can be deleted from the page.
 - **On this computer instead:** set **proteomeio directory on this computer** and **Local conda env for proteomeio** in Settings (same packages as on the cluster, and keep proteomeio at the same version). Then choose **Run: On this computer** when you create an analysis, or **Run it on this computer** for an analysis queued with a run. Each run copies `report.parquet` from the cluster into the analysis folder's `input/` (only when the cluster's copy has changed; its mtime is kept, so steps go stale exactly as they do on the cluster), then runs the same job script as a background process. Its PID stands in for the Slurm job ID; **Cancel** stops it and its R/python children, and on a Mac `caffeinate` keeps the computer awake while it runs. Outputs go to **Local analyses folder** (default `~/autodiann-analyses`) and are shown from there. Queued with a run, the live analysis restarts after each interim update and the final analysis starts when the run finishes, but autodiann-ui drives these (it checks every minute), so they run only while it is open and connected. A Slurm-queued analysis does not have that limit. Not available on Windows.
@@ -77,6 +97,7 @@ Lookups for one run read only the spectra in the precursor's retention-time rang
 - The cluster pulls with its own git credentials, which are not needed once the repositories are public.
 - Updating autodiann while runs are active asks first: a running job keeps its `autodiann.sh` but uses the new versions of scripts it starts later.
 - After the UI's own checkout is updated, **Restart to use it** restarts autodiann-ui on the same port and reloads the page. The SSH login is kept. On Windows, restart it from its terminal instead.
+- A cluster that uses the installed server bundle (`…/current/autodiann`) isn't a git checkout. Updates instead compares its version with the one the app ships and offers **Upgrade server**, which re-runs the install. New app versions come from the releases page.
 - Only a checkout can be updated. A copy installed with `pipx install ./ui` (not editable) is not a checkout; reinstall it after pulling, or install with `pip install -e ./ui`.
 - The page warns when the cluster's autodiann and the UI are on different commits, and when an update changes requirements files, since the environment may then need updating.
 
@@ -90,6 +111,8 @@ Lookups for one run read only the spectra in the precursor's retention-time rang
 | `inspect.py`, `cluster/inspect_tool.py` | The Inspect tab: the conversion and index job scripts, cache status, and lookups. `inspect_tool.py` runs on the cluster (Python 3.8+, numpy and h5py for lookups) |
 | `remote.py` | The cluster-side operations, each one short bash script: read and write the config, `autodiann.sh --validate --json`, submit, read `status.json` together with one `squeue` call and `sacct`, read the log from a byte offset, `crossrun.sh`, `scancel`, list directories |
 | `conffile.py` | Writes form values into `autodiann.conf`. It rewrites only lines whose values changed and keeps your comments and any keys the form doesn't show. The previous version is kept as `autodiann.conf.bak` |
+| `askpass.py` | Login prompts in the page. Run as ssh's `SSH_ASKPASS` when there is no terminal (or with `--gui`): it posts each prompt to the local server, the page shows it, and the answer goes back to ssh |
+| `provision.py` | Installs the server bundle on the cluster: a chunked, resumable, checksummed upload over the connection, then `install.sh` started detached, with progress read from `install_status.json` |
 | `server.py` | Local JSON API on `127.0.0.1`. Requests need the access key from the printed link and a localhost `Host` header |
 | `static/` | The browser UI (plain HTML/CSS/JS, no build step): `app.js` (runs, editor, Inspect, settings, shared helpers) and `analysis.js` (the Analysis tab: workflow flowchart, parameter and output panels) |
 

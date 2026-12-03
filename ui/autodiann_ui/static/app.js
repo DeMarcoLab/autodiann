@@ -150,10 +150,16 @@ async function pollConn() {
 
   const banner = $("#banner");
   banner.replaceChildren();
+  showLoginPrompt(c);
   if (c.status === "connecting") {
     banner.append(h("div", { class: "callout warn" },
       h("b", {}, "Logging in to ", c.target, ". "),
-      "Complete the password / two-factor prompt in the terminal where autodiann-ui is running."));
+      c.browser_login
+        ? (c.prompt ? "Answer the login prompt." : "Waiting for the cluster…")
+        : "Complete the password / two-factor prompt in the terminal where autodiann-ui is running."));
+    // Prompts come one after another (password, then two-factor): look often.
+    clearTimeout(S.connTimer);
+    S.connTimer = setTimeout(pollConn, 1000);
   } else if (c.status === "disconnected") {
     banner.append(h("div", { class: "callout bad" },
       h("div", { class: "row between" },
@@ -163,6 +169,44 @@ async function pollConn() {
       c.message ? h("div", { class: "small", style: "margin-top:6px" }, c.message) : null));
   }
   if (was !== "connected" && c.status === "connected" && was !== "unknown") render();
+}
+
+// A password / two-factor / host-key prompt from ssh, shown as a dialog
+// (when autodiann-ui runs without a terminal; see askpass.py).
+function showLoginPrompt(c) {
+  const p = c.prompt;
+  if (S.loginPrompt && (!p || S.loginPrompt.id !== p.id)) {
+    S.loginPrompt.m.close();
+    S.loginPrompt = null;
+  }
+  if (!p || S.loginPrompt) return;
+  let sent = false;
+  const send = async (body) => {
+    if (sent) return;
+    sent = true;
+    S.loginPrompt = null;
+    m.close();
+    await attempt(() => api("POST", `/api/askpass/${p.id}/answer`, body), "Login");
+    pollConn();
+  };
+  const yesno = p.kind === "yesno";
+  const notice = p.kind === "notice";
+  const input = h("input", { type: "password", class: "mono", autocomplete: "off" });
+  const show = h("input", { type: "checkbox", onchange: () => { input.type = show.checked ? "text" : "password"; } });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") send({ answer: input.value }); });
+  const body = h("div", {},
+    h("pre", { class: "login-prompt" }, p.text.trim()),
+    yesno || notice ? null : h("div", {}, input,
+      h("label", { class: "check small", style: "margin-top:6px" }, show, "show what I type")),
+    yesno ? h("p", { class: "muted small" }, "First connection to this host: check the fingerprint with your cluster's admins if unsure.") : null);
+  const m = modal(`Log in to ${c.target}`, body, [
+    h("button", { onclick: () => send({ cancel: true }) }, notice ? "Close" : "Cancel"),
+    yesno ? h("button", { onclick: () => send({ answer: "no" }) }, "No") : null,
+    yesno ? h("button", { class: "primary", onclick: () => send({ answer: "yes" }) }, "Yes, connect")
+      : notice ? null : h("button", { class: "primary", onclick: () => send({ answer: input.value }) }, "Continue"),
+  ].filter(Boolean), () => send({ cancel: true }));
+  S.loginPrompt = { id: p.id, m };
+  setTimeout(() => input.focus(), 0);
 }
 
 async function connect() {
@@ -179,6 +223,7 @@ function showTokenHelp() {
 
 async function loadState() {
   S.state = await api("GET", "/api/state");
+  $("#quit").hidden = !S.state.can_quit;
   const sel = $("#profile");
   sel.replaceChildren(...S.state.profiles.map((p) =>
     h("option", { value: p.name }, p.name)));
@@ -193,6 +238,13 @@ $("#profile").addEventListener("change", async (e) => {
   await pollConn();
   location.hash = "#/";
   render();
+});
+$("#quit").addEventListener("click", async () => {
+  if (!confirm("Quit autodiann? Jobs on the cluster keep running; open it again from its icon.")) return;
+  if (!await attempt(() => api("POST", "/api/quit"), "Quit")) return;
+  document.body.replaceChildren(h("div", { class: "panel empty", style: "margin:40px auto;max-width:520px" },
+    h("h2", {}, "autodiann has quit"),
+    h("p", {}, "Jobs on the cluster keep running. Open autodiann again from its icon to keep monitoring them; you can close this tab.")));
 });
 $("#conn").addEventListener("click", () => {
   if (S.conn.status === "disconnected") connect();
@@ -1996,6 +2048,7 @@ async function viewSettings(rid) {
         h("td", { class: "act" },
           p.name !== st.active ? h("button", { class: "small", onclick: () => use(p.name) }, "Use") : null, " ",
           h("button", { class: "small", onclick: () => edit(p) }, "Edit"), " ",
+          p.name === st.active ? h("button", { class: "small", title: "Install or upgrade autodiann on this cluster", onclick: () => form.replaceChildren(serverInstallPanel(() => viewSettings(rid))) }, "Install server…") : null, " ",
           h("button", { class: "small danger", onclick: () => del(p.name) }, "Delete")))))
       : h("p", { class: "muted" }, "No cluster set up yet. Add one below."));
   };
@@ -2014,7 +2067,7 @@ async function viewSettings(rid) {
   const edit = (p) => {
     const name = h("input", { type: "text", value: p ? p.name : (st.profiles.length ? "" : "cluster"), placeholder: "e.g. semc" });
     const target = h("input", { type: "text", class: "mono", value: p ? p.target : "", placeholder: "user@login-node or an alias from ~/.ssh/config", list: "ssh-hosts" });
-    const dir = h("input", { type: "text", class: "mono", value: p ? p.autodiann_dir : "", placeholder: "/path/to/autodiann on the cluster" });
+    const dir = h("input", { type: "text", class: "mono", value: p ? p.autodiann_dir : "", placeholder: "empty: install it (~/autodiann-server)" });
     const pioDir = h("input", { type: "text", class: "mono", value: p ? p.proteomeio_dir || "" : "", placeholder: "/path/to/proteomeio on the cluster (optional)" });
     const pioEnv = h("input", { type: "text", class: "mono", value: p ? p.omics_env || "omics" : "omics" });
     const inspEnv = h("input", { type: "text", class: "mono", value: p ? p.inspect_env || "alphaviz" : "alphaviz" });
@@ -2037,7 +2090,9 @@ async function viewSettings(rid) {
       // Make it active so test checks this profile.
       if (S.state.active !== name.value) await api("POST", "/api/active", { name: name.value });
       await loadState();
-      out.replaceChildren(h("div", { class: "muted" }, h("span", { class: "spinner" }), " Connecting… if a password or two-factor prompt is needed, it appears in the terminal running autodiann-ui."));
+      out.replaceChildren(h("div", { class: "muted" }, h("span", { class: "spinner" }),
+        st.browser_login ? " Connecting… if a password or two-factor code is needed, a prompt appears here."
+          : " Connecting… if a password or two-factor prompt is needed, it appears in the terminal running autodiann-ui."));
       let c = await attempt(() => api("POST", "/api/connect"), "Connect");
       for (let i = 0; c && c.status === "connecting" && i < 300; i++) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -2050,9 +2105,11 @@ async function viewSettings(rid) {
       }
       const chk = await attempt(() => api("POST", "/api/check"), "Check");
       if (!chk) { out.replaceChildren(); return; }
+      const missing = chk.problems.some((x) => x.startsWith("autodiann.sh not found"));
       out.replaceChildren(chk.problems.length
         ? h("div", { class: "callout bad" }, h("b", {}, "Connected, but:"), h("ul", {}, chk.problems.map((x) => h("li", {}, x))))
-        : h("div", { class: "callout ok" }, `Connected as ${chk.user}. autodiann and Slurm found.`));
+        : h("div", { class: "callout ok" }, `Connected as ${chk.user}. autodiann and Slurm found.`),
+        missing ? serverInstallPanel(() => viewSettings(rid)) : null);
     };
     form.replaceChildren(h("div", { class: "panel" },
       h("h2", {}, p ? `Edit ${p.name}` : "Add a cluster"),
@@ -2061,7 +2118,8 @@ async function viewSettings(rid) {
         h("div", { class: "field" }, h("label", { class: "name" }, "SSH host"), target,
           h("div", { class: "help" }, "As you would type after ssh. Hosts from ~/.ssh/config are suggested.")),
         h("div", { class: "field wide" }, h("label", { class: "name" }, "autodiann directory on the cluster"), dir,
-          h("div", { class: "help" }, "The directory containing autodiann.sh and conf_schema.py.")),
+          h("div", { class: "help" }, "The directory containing autodiann.sh and conf_schema.py. Leave it empty if autodiann is not on the cluster yet: ",
+            "Save & test connection then offers to install it.")),
         h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on the cluster"), pioDir,
           h("div", { class: "help" }, "For the Analysis tab: the folder containing process.py.")),
         h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for proteomeio"), pioEnv,
@@ -2069,7 +2127,8 @@ async function viewSettings(rid) {
         h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for raw-data inspection"), inspEnv,
           h("div", { class: "help" }, "Env name or path with alpharaw, h5py and pyarrow (and the .NET runtime for Thermo .raw).")),
         h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on this computer"), locPio,
-          h("div", { class: "help" }, "Optional: lets analyses run here instead of as Slurm jobs, on a copy of report.parquet fetched from the cluster. Keep it at the same version as the cluster's.")),
+          h("div", { class: "help" }, "Optional: lets analyses run here instead of as Slurm jobs, on a copy of report.parquet fetched from the cluster. Keep it at the same version as the cluster's.",
+            p && p.name === st.active && st.local_env_supported ? [" ", h("button", { class: "link", onclick: () => out.replaceChildren(serverInstallPanel(() => viewSettings(rid), true)) }, "Install it on this computer…")] : null)),
         h("div", { class: "field" }, h("label", { class: "name" }, "Local conda env for proteomeio"), locEnv,
           h("div", { class: "help" }, "Env name or path on this computer (a path is surest); same packages as on the cluster.")),
         h("div", { class: "field" }, h("label", { class: "name" }, "Local analyses folder"), locDir,
@@ -2091,7 +2150,8 @@ async function viewSettings(rid) {
       list,
       h("p", { class: "muted small" },
         "autodiann-ui uses your normal ssh setup (~/.ssh/config, keys, agent). If the cluster asks for a password or two-factor code, ",
-        "the prompt appears in the terminal where autodiann-ui is running; you log in once per session.")),
+        st.browser_login ? "a login prompt appears in this page" : "the prompt appears in the terminal where autodiann-ui is running",
+        "; you log in once per session.")),
     form,
     h("div", { class: "panel" }, h("h2", {}, "Downloads"),
       h("div", { class: "row" }, h("div", { class: "grow" }, dlDir),
@@ -2103,6 +2163,99 @@ async function viewSettings(rid) {
   draw();
   if (!st.profiles.length) edit(null);
   else view.append(updatesPanel(rid));
+}
+
+function cmpVersion(a, b) {
+  const pa = String(a).split(".").map(Number), pb = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+// Install (or upgrade) the server bundle shipped with this app on the
+// active profile's cluster, then point the profile at it. onDone(): after
+// the profile was updated.
+// local: install proteomeio and its env on this computer instead.
+function serverInstallPanel(onDone, local = false) {
+  const base = local ? "/api/local-env" : "/api/server-install";
+  const el = h("div", { class: "panel" });
+  const prefix = h("input", { type: "text", class: "mono", disabled: local });
+  let timer = null;
+  let started = false;  // this panel started the install: apply it when done
+  let applied = false;
+  const stop = () => { clearTimeout(timer); timer = null; };
+
+  const draw = (st) => {
+    if (!el.isConnected && timer) { stop(); return; }
+    const b = st.bundled, job = st.job, r = st.remote || {};
+    const inst = r.installed, rs = r.status || {};
+    if (!prefix.value) prefix.value = r.prefix || st.default_prefix;
+    const busy = (job && job.phase === "uploading") || (rs.state === "running");
+    const kids = [h("h2", {}, local ? "Install proteomeio on this computer" : "Install autodiann on this cluster")];
+    if (!b) {
+      kids.push(h("div", { class: "callout warn" }, "This copy of autodiann has no server bundle (a developer checkout). ",
+        "Build one with ", h("span", { class: "mono" }, "python3 packaging/server/build_server.py --into ui/autodiann_ui/server_bundle"), "."));
+      el.replaceChildren(...kids);
+      return;
+    }
+    kids.push(local
+      ? h("p", { class: "muted small" }, "Installs proteomeio and its conda environment (python and R with limpa; about 3 GB, 10–30 minutes, needs internet) ",
+        "so analyses can run here. It matches the version this app installs on the cluster.")
+      : h("p", { class: "muted small" },
+        `Installs autodiann, proteomeio and their conda environments (built with micromamba; about 5 GB, 10–30 minutes) in your account on the cluster. `,
+        "No admin rights are needed, but the login node needs internet access. DIA-NN itself must already be on the cluster."));
+    kids.push(h("div", { class: "row" },
+      h("label", { class: "name" }, "Install folder"), h("div", { class: "grow" }, prefix),
+      h("button", { class: "primary", disabled: busy, onclick: start },
+        inst ? (inst.version === b.version ? `Reinstall ${b.version}` : `Upgrade ${inst.version} → ${b.version}`) : `Install ${local ? "proteomeio" : "autodiann"} ${b.version}`)));
+    if (inst) kids.push(h("div", { class: "muted small" }, `Installed there: ${inst.version}.`));
+    if (job && job.phase === "uploading") {
+      const pct = job.total ? Math.round(100 * job.sent / job.total) : 0;
+      kids.push(h("div", { class: "small" }, `Uploading ${fmtBytes(job.sent)} of ${fmtBytes(job.total)}…`),
+        h("div", { class: "progress" }, h("div", { style: `width:${pct}%` })));
+    }
+    if (job && job.phase === "error") kids.push(h("div", { class: "callout bad" }, job.error));
+    if (rs.state === "running") kids.push(h("div", { class: "small" }, h("span", { class: "spinner" }), ` ${rs.step || "Installing"}…`));
+    if (rs.state === "failed") kids.push(h("div", { class: "callout bad" }, `The install failed${rs.step ? ` at: ${rs.step}` : ""}. See the log below; fix the problem and install again.`));
+    if (rs.state === "done") kids.push(h("div", { class: "callout ok" }, `${local ? "proteomeio" : "autodiann"} ${rs.version} is installed in ${r.prefix}.`,
+      applied ? ` This cluster profile now uses it${local ? " for analyses on this computer" : ""}.` : ""));
+    if ((rs.warnings || []).length) kids.push(h("div", { class: "callout warn small" }, h("b", {}, "Check: "),
+      h("ul", {}, rs.warnings.map((w) => h("li", {}, w)))));
+    if (r.log && rs.state && rs.state !== "done") kids.push(h("pre", { class: "mono log-tail" }, r.log));
+    else if (r.log) kids.push(h("details", {}, h("summary", { class: "small" }, "Install log"), h("pre", { class: "mono log-tail" }, r.log)));
+    el.replaceChildren(...kids);
+  };
+
+  const load = async () => {
+    const q = prefix.value ? `?${new URLSearchParams({ prefix: prefix.value })}` : "";
+    const st = await attempt(() => api("GET", `${base}${q}`), "Install status");
+    if (!st) { stop(); return; }
+    draw(st);
+    const rs = (st.remote || {}).status || {};
+    if (started && rs.state === "done" && !applied && st.remote.prefix) {
+      applied = true;
+      const res = await attempt(() => api("POST", `${base}/apply`, { prefix: st.remote.prefix }), "Use install");
+      if (res) { S.state = res; S.schema = null; await loadState(); toast(local ? "proteomeio is installed on this computer" : "autodiann is installed and set up", "ok"); draw(st); if (onDone) onDone(); }
+    }
+    const going = (st.job && st.job.phase === "uploading") || rs.state === "running";
+    clearTimeout(timer);
+    timer = going && el.isConnected ? setTimeout(load, 2000) : null;
+  };
+
+  async function start() {
+    applied = false;
+    started = true;
+    const st = await attempt(() => api("POST", base, { prefix: prefix.value }), "Install");
+    if (!st) return;
+    draw(st);
+    timer = setTimeout(load, 1000);
+  }
+
+  el.append(h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Checking the cluster…"));
+  setTimeout(load, 0);  // once the panel is on the page
+  return el;
 }
 
 // Settings > Updates: git status / fast-forward pull of the cluster's
@@ -2164,7 +2317,16 @@ function updatesPanel(rid) {
     const all = pullable(ts);
     const a = st.autodiann, l = st.local;
     const mismatch = a && l && a.head && l.head && !a.error && !l.error && !sameSha(a.head.sha, l.head.sha);
+    const sv = st.server;
+    const svOld = sv && sv.installed && sv.bundled && sv.installed !== sv.bundled;
     body.replaceChildren(
+      sv ? h("table", { class: "files" }, h("tr", {},
+        h("td", {}, h("b", {}, "autodiann server (cluster)"), h("div", { class: "fname muted small" }, sv.prefix)),
+        h("td", {}, sv.installed ? h("span", { class: "mono" }, sv.installed) : "", sv.error ? h("div", { class: "callout bad small" }, sv.error) : null),
+        h("td", {}, svOld ? h("span", { class: "badge queued" }, `this app ships ${sv.bundled}`) : sv.installed ? h("span", { class: "badge done" }, "matches this app") : null),
+        h("td", { class: "act" }, svOld ? h("button", { class: "small", onclick: () => out.replaceChildren(serverInstallPanel(() => load(false))) },
+          cmpVersion(sv.installed, sv.bundled) < 0 ? "Upgrade server" : "Reinstall") : null))) : null,
+      h("p", { class: "muted small" }, `This app: autodiann ${st.client_version}. To update it, install the newest release.`),
       h("table", { class: "files" }, ts.map((t) => row(t, st[t]))),
       mismatch ? h("div", { class: "callout warn small", style: "margin-top:8px" },
         `The cluster's autodiann (${a.head.sha}) and this UI (${l.head.sha}) are on different commits; the UI writes scripts that expect a matching cluster copy.`) : null,
@@ -2226,12 +2388,14 @@ function updatesPanel(rid) {
 // Modal + remote path picker
 // ---------------------------------------------------------------------------
 
-function modal(title, body, buttons) {
+// onDismiss: called when closed with Escape or a click outside it.
+function modal(title, body, buttons, onDismiss) {
   const bg = h("div", { class: "modal-bg" });
   const close = () => { bg.remove(); document.removeEventListener("keydown", onKey); };
-  const onKey = (e) => { if (e.key === "Escape") close(); };
+  const dismiss = () => { close(); if (onDismiss) onDismiss(); };
+  const onKey = (e) => { if (e.key === "Escape") dismiss(); };
   document.addEventListener("keydown", onKey);
-  bg.addEventListener("mousedown", (e) => { if (e.target === bg) close(); });
+  bg.addEventListener("mousedown", (e) => { if (e.target === bg) dismiss(); });
   bg.append(h("div", { class: "modal" }, h("header", {}, title), h("div", { class: "body" }, body),
     h("footer", {}, buttons)));
   $("#modal-root").append(bg);

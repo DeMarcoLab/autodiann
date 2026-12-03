@@ -776,6 +776,10 @@ class LocalAnalysisTest(unittest.TestCase):
         live, final = (self.store.analysis(rec[k]) for k in ("live_analysis", "auto_analysis"))
         self.assertEqual((live["where"], live["kind"], final["kind"]), ("local", "live", "final"))
         self.assertTrue(live["out_dir"].startswith(str(self.local_root / "cluster")))
+        simplify = lambda a: [a["params"]["config"]["nodes"][x]["params"].get("simplify")  # noqa: E731
+                              for x in nodes_of(a["params"]["config"], "enrich")]
+        self.assertEqual(set(simplify(live)), {False})  # live: fast enrichment
+        self.assertNotIn(False, simplify(final))  # final: proteomeio's default (on)
         code, got = self.api("GET", f"/api/pio/{live['id']}")
         self.assertEqual(got["status"]["state"], "waiting")
         self.assertIn("this computer", got["status"]["note"])
@@ -806,6 +810,8 @@ class LocalAnalysisTest(unittest.TestCase):
         self.assertEqual(f["status"]["state"], "done", f["status"])
         cfg = json.loads((Path(final["out_dir"]) / "analysis.json").read_text())
         self.assertEqual(cfg["nodes"][rf]["params"]["min_proteins_per_run"], "123")
+        self.assertEqual({cfg["nodes"][x]["params"]["simplify"] for x in nodes_of(cfg, "enrich")},
+                         {True})  # the final analysis simplifies GO terms again
         self.assertEqual(pio.report_of(f["params"]["config"]), str(self.report))
         self.assertFalse(self.store.run(run["id"])["local_follow"])
 
@@ -832,5 +838,64 @@ class ProteomeioCliTest(unittest.TestCase):
             r = subprocess.run([py, str(proc), "status", str(tmp)], capture_output=True, text=True)
             self.assertEqual({s["state"] for s in json.loads(r.stdout)["nodes"]},
                              {"missing", "skipped"})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class StatusParseTest(unittest.TestCase):
+    """PioRemote.status turns the cluster's answer into node states."""
+
+    def status(self, queue, nodes):
+        from autodiann_ui.remote import SEP
+
+        class Fake:
+            def _run(self, script, timeout=None):
+                parts = ['{"state": "running", "job_id": "42"}', "42", queue, "",
+                         "/o/proteomeio_42.log", json.dumps({"nodes": nodes, "error": ""})]
+                return 0, (SEP + "\n").join(p + "\n" for p in parts).encode(), b""
+        return pio.PioRemote(Fake(), "/pio", "env").status("/o", "42")
+
+    def test_running_with_earlier_settings(self):
+        # The job runs enrich with the settings it started with; they were
+        # edited since, so options.py calls the node stale.
+        nodes = [{"id": "n1", "state": "current", "attempt": {"state": "done"}},
+                 {"id": "n15", "state": "stale", "attempt": {"state": "running", "key": "old"}}]
+        s = self.status("42|RUNNING|3:00|12:00:00|gpu20|None\n#rc=0", nodes)
+        self.assertTrue(s["active"])
+        by = {n["id"]: n for n in s["nodes"]}
+        self.assertEqual(by["n15"]["state"], "running")
+        self.assertTrue(by["n15"]["running_old"])
+        self.assertEqual(by["n1"]["state"], "current")
+        self.assertNotIn("running_old", by["n1"])
+
+    def test_ended_job_interrupts_running_node(self):
+        nodes = [{"id": "n15", "state": "running", "attempt": {"state": "running"}}]
+        s = self.status("#rc=0", nodes)
+        self.assertFalse(s["active"])
+        self.assertEqual(s["nodes"][0]["state"], "interrupted")
+
+
+class FollowUpCloneTest(unittest.TestCase):
+    """The final analysis's follow-up takes over the live tree, with the
+    final analysis's parameters (GO simplification back on)."""
+
+    def test_clone_sets_final_params(self):
+        tmp = Path(tempfile.mkdtemp(prefix="adui-clone-"))
+        try:
+            live, out = tmp / "live", tmp / "final"
+            live.mkdir(); out.mkdir()
+            (live / "analysis.json").write_text(json.dumps({"nodes": {
+                "n1": {"step": "read", "params": {"report": "/x/interim/report.parquet"}},
+                "n2": {"step": "enrich", "params": {"simplify": False, "go_organism": "mmusculus"}}}}))
+            report = tmp / "report.parquet"
+            report.write_text("x")
+            script = pio.follow_up_script(str(out), str(report), clone_from=str(live))
+            script = script.split("cd \"$OUT\"")[0]  # up to the sbatch
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            cfg = json.loads((out / "analysis.json").read_text())
+            self.assertEqual(cfg["nodes"]["n1"]["params"]["report"], str(report))
+            self.assertEqual(cfg["nodes"]["n2"]["params"],
+                             {"simplify": True, "go_organism": "mmusculus"})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

@@ -1,0 +1,46 @@
+# proteomeio's environment (the Analysis tab). Python and R in one env: the
+# jobs run proteomeio with this env's python and call its Rscript.
+# Pinned builds live in omics.conda-lock.yml (see packaging/README.md);
+# install.sh uses the lock when it exists and this file otherwise.
+name: omics
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.11
+  - numpy
+  - pandas
+  - pyarrow
+  - scipy
+  - scikit-learn
+  - statsmodels
+  - matplotlib
+  - seaborn
+  - adjusttext
+  - anndata
+  - scanpy
+  - harmonypy
+  - mygene
+  - pydeseq2
+  - r-base=4.4
+  - r-arrow          # limpa::readDIANN reads parquet
+  - r-readr
+  - r-biocmanager
+  - r-missforest
+  - r-softimpute
+  - bioconductor-limpa
+  - bioconductor-limma
+  - bioconductor-edger
+  - bioconductor-vsn
+  - bioconductor-mscoreutils
+  - bioconductor-annotationdbi
+  - bioconductor-clusterprofiler
+  - bioconductor-reactomepa
+  # Organism annotation, one per organism the Analysis tab offers (pio.ORGDB).
+  - bioconductor-org.hs.eg.db
+  - bioconductor-org.mm.eg.db
+  - bioconductor-org.rn.eg.db
+  - bioconductor-org.dr.eg.db
+  - bioconductor-org.dm.eg.db
+  - bioconductor-org.ce.eg.db

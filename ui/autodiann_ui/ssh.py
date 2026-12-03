@@ -17,6 +17,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import askpass
+
 BEGIN = b"__ADUI_BEGIN__\n"
 
 
@@ -41,6 +43,7 @@ class Connection:
         self.key_login = False  # key-based login worked: safe to auto-reconnect
         self._last_auto = 0.0
         self._login = None
+        self._login_err = None
         self._lock = threading.Lock()
         self._sessions = threading.BoundedSemaphore(4)
 
@@ -104,30 +107,48 @@ class Connection:
                 self.message = ""
                 return "connected"
 
-            if not interactive or not sys.stdin.isatty():
+            browser = askpass.use_browser()
+            if not interactive or not (browser or askpass.terminal_ok()):
                 self.message = (f"Key-based login failed ({detail or 'no detail'}). "
                                 f"Log in from a terminal with:  {self.manual_command()}")
                 return "disconnected"
 
-            # Password / MFA login: the prompt appears in the terminal that
-            # started autodiann-ui (ssh reads it from the controlling tty).
-            print(f"\n=== autodiann-ui: log in to {self.target} below ===",
-                  file=sys.stderr, flush=True)
-            self.message = ("Complete the login in the terminal where "
-                            "autodiann-ui is running.")
-            self._login = subprocess.Popen([*base, self.target])
+            if browser:
+                # Password / MFA login in the page: ssh runs askpass.py for
+                # each prompt (no controlling tty, so it cannot use one).
+                self.message = "Log in using the prompt shown on this page."
+                # stderr to a file: the backgrounded master keeps it open.
+                self._login_err = tempfile.TemporaryFile()
+                self._login = subprocess.Popen(
+                    [*base, self.target], env=askpass.ssh_env(), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=self._login_err, start_new_session=True)
+            else:
+                # The prompt appears in the terminal that started
+                # autodiann-ui (ssh reads it from the controlling tty).
+                print(f"\n=== autodiann-ui: log in to {self.target} below ===",
+                      file=sys.stderr, flush=True)
+                self.message = ("Complete the login in the terminal where "
+                                "autodiann-ui is running.")
+                self._login = subprocess.Popen([*base, self.target])
             threading.Thread(target=self._await_login, args=(self._login,),
                              daemon=True).start()
             return "connecting"
 
     def _await_login(self, proc):
         rc = proc.wait()
+        detail = ""
+        err, self._login_err = self._login_err, None
+        if err is not None:
+            err.seek(0)
+            detail = err.read().decode(errors="replace").strip()[-300:]
+            err.close()
         if rc == 0 and self.master_alive():
             self.opened_master = True
             self.message = ""
             print("=== autodiann-ui: connected ===", file=sys.stderr, flush=True)
         else:
-            self.message = f"Login to {self.target} failed (ssh exit status {rc})."
+            self.message = (f"Login to {self.target} failed (ssh exit status {rc})"
+                            + (f": {detail}" if detail else "."))
 
     def close(self):
         if self.opened_master:

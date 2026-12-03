@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autodiann-ui"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local web UI for running and monitoring autodiann on a Slurm cluster"
 requires-python = ">=3.8"
 dependencies = []
@@ -16,4 +16,4 @@ autodiann-ui = "autodiann_ui.__main__:main"
 packages = ["autodiann_ui"]
 
 [tool.setuptools.package-data]
-autodiann_ui = ["static/*", "cluster/*.py"]
+autodiann_ui = ["static/*", "cluster/*.py", "server_bundle/*.tar.gz"]

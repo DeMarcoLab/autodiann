@@ -229,6 +229,7 @@ table.files tr.dir td.name { cursor: pointer; }
 }
 .toast.bad { border-left-color: var(--bad); }
 .toast.ok { border-left-color: var(--ok); }
+.toast.warn { border-left-color: var(--warn); }
 
 .empty { text-align: center; padding: 40px 20px; color: var(--muted); }
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; }
@@ -448,6 +449,25 @@ textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
 .gallery img { cursor: zoom-in; }
 figure.flash { box-shadow: 0 0 0 3px var(--accent); transition: box-shadow .3s; }
 .lightbox-img { max-width: 100%; max-height: 72vh; background: #fff; border-radius: 6px; }
+/* selectable plots: a layer over the PNG (proteomeio hit maps) */
+.hitwrap { position: relative; display: block; line-height: 0; outline: none; }
+.lightbox-holder .hitwrap { display: inline-block; }
+.hitwrap .hitlayer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.hitwrap.live .hitlayer { pointer-events: auto; touch-action: none; }
+.hitwrap:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.hit-sel { fill: none; stroke: #ff7a00; stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+.hit-band { fill: rgba(255, 122, 0, .28); stroke: #ff7a00; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.hit-hover { fill: none; stroke: #111; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.hit-hover-band { fill: rgba(47, 111, 222, .14); stroke: rgba(47, 111, 222, .6); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.hit-axis { fill: rgba(47, 111, 222, .10); stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.hit-drag { fill: rgba(47, 111, 222, .12); stroke: var(--accent); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.hit-tip { position: absolute; z-index: 5; pointer-events: none; line-height: 1.3; font-size: 12px; white-space: nowrap;
+  background: rgba(20, 24, 30, .9); color: #fff; padding: 3px 7px; border-radius: 4px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+.pick-bar { position: sticky; bottom: 0; z-index: 4; background: var(--panel); border: 1px solid #ff7a00; border-radius: 6px;
+  padding: 8px 10px; margin: 10px 0 0; box-shadow: 0 -4px 12px rgba(0, 0, 0, .08); display: flex; flex-direction: column; gap: 6px; text-align: left; }
+.pick-bar[hidden] { display: none; }
+.pick-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.modal .pick-bar { position: static; margin-top: 10px; }
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .compare-col { min-width: 0; }
 .compare .gallery { grid-template-columns: 1fr; }
@@ -481,3 +501,10 @@ table.samples td { padding: 4px 6px; }
 .info-box[hidden] { display: none; }
 .gallery figcaption { display: flex; align-items: center; }
 .gallery figcaption .info-btn { flex: none; }
+
+/* SSH login prompt (askpass) and app controls */
+.login-prompt { white-space: pre-wrap; font-family: var(--mono, ui-monospace, monospace); font-size: 13px; margin: 0 0 10px; background: none; border: 0; padding: 0; }
+.topbar .quit { margin-left: 8px; }
+.progress { height: 6px; background: var(--idle-bg); border-radius: 3px; overflow: hidden; margin: 6px 0; }
+.progress > div { height: 100%; background: var(--accent, #3b82f6); transition: width .3s; }
+pre.log-tail { max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap; }

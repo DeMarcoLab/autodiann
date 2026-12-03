@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import conffile, focus, inspect, pio, runfiles, update
+from . import __version__, askpass, conffile, focus, inspect, pio, provision, runfiles, update
 from .remote import Remote
 from .session import default_transport
 from .ssh import LocalShell, NotConnected, RemoteError
@@ -136,6 +136,9 @@ class App:
         self.downloads = {}
         self.url = ""  # the UI's address, set by __main__ (focus after a login)
         self.restart_argv = None  # how to re-exec this server, set by __main__
+        self.quit = None  # stops this server, set by __main__
+        self.prompts = askpass.Prompts()  # SSH login prompts shown in the page
+        self.installs = {}  # server bundle installs: {profile name: InstallJob}
         self.code_version = _local_commit()
 
     # -- plumbing -----------------------------------------------------------------
@@ -250,14 +253,19 @@ def _conf_path(body):
 def get_state(app, body, query):
     return {"profiles": app.store.profiles(), "active": app.store.data["active"],
             "download_dir": app.store.data["download_dir"],
-            "ssh_hosts": ssh_config_hosts()}
+            "ssh_hosts": ssh_config_hosts(), "can_quit": bool(app.quit),
+            "browser_login": askpass.use_browser(), "version": __version__,
+            "local_env_supported": os.name != "nt"}
 
 
 @route("POST", "/api/profiles")
 def put_profile(app, body, query):
     p = {k: (body.get(k) or "").strip() for k in ("name", "target", "autodiann_dir")}
+    # Empty: where "Install autodiann on this cluster" puts it.
+    p["autodiann_dir"] = p["autodiann_dir"] or provision.profile_fields(
+        provision.DEFAULT_PREFIX)["autodiann_dir"]
     if not all(p.values()):
-        raise ValueError("Name, SSH host and autodiann directory are all required.")
+        raise ValueError("Name and SSH host are required.")
     p["proteomeio_dir"] = (body.get("proteomeio_dir") or "").strip()
     p["omics_env"] = (body.get("omics_env") or "").strip() or "omics"
     p["inspect_env"] = (body.get("inspect_env") or "").strip() or "alphaviz"
@@ -302,7 +310,8 @@ def _update_targets(app):
     """{target: (connection, directory)} for the active profile and this UI."""
     targets = {"local": (LocalShell(), update.LOCAL_DIR)}
     p = app.store.profile()
-    if p:
+    # An installed server bundle is upgraded with "Upgrade server", not git.
+    if p and not provision.prefix_of(p["autodiann_dir"]):
         targets["autodiann"] = (None, p["autodiann_dir"])
         if p.get("proteomeio_dir"):
             targets["proteomeio"] = (None, p["proteomeio_dir"])
@@ -341,6 +350,25 @@ def update_status(app, body, query):
     out = {t: _update_check(app, t, action) for t in _update_targets(app)}
     out["active"] = _active_jobs(app)
     out["can_restart"] = bool(app.restart_argv)
+    out["server"] = _server_version(app)
+    out["client_version"] = __version__
+    return out
+
+
+def _server_version(app):
+    """For a profile using an installed server bundle: its version and the
+    one this client ships; None otherwise."""
+    p = app.store.profile()
+    prefix = p and provision.prefix_of(p["autodiann_dir"])
+    if not prefix:
+        return None
+    b = provision.bundled()
+    out = {"prefix": prefix, "installed": "", "bundled": b["version"] if b else "", "error": ""}
+    try:
+        st = provision.status(app.conn(), prefix)
+        out["installed"] = (st["installed"] or {}).get("version", "")
+    except (NotConnected, RemoteError) as e:
+        out["error"] = str(e)
     return out
 
 
@@ -385,19 +413,158 @@ def get_connection(app, body, query):
     if not app.store.profile():
         return {"status": "no_profile", "message": "", "target": ""}
     c = app.conn()
-    return {"status": c.status(), "message": c.message, "target": c.target,
-            "manual": getattr(c, "manual_command", lambda: "")()}
+    status = c.status()
+    if status != "connecting":
+        app.prompts.cancel_all()  # ssh has finished: its askpass helpers too
+    return {"status": status, "message": c.message, "target": c.target,
+            "manual": getattr(c, "manual_command", lambda: "")(),
+            "browser_login": askpass.use_browser(),
+            "prompt": app.prompts.pending() if status == "connecting" else None}
 
 
 @route("POST", "/api/connect")
 def connect(app, body, query):
     c = app.conn()
     was = c.status()
-    if c.connect() == "connecting" and was != "connecting" and app.url:
+    if c.connect() == "connecting" and was != "connecting" and app.url \
+            and not askpass.use_browser():
         # A password / MFA prompt in the terminal: bring it forward, then
         # return to the browser once the login succeeds.
         focus.prompt_then_return(c, app.url)
     return get_connection(app, body, query)
+
+
+# -- SSH login prompts (askpass.py) ----------------------------------------------
+
+@route("POST", "/api/askpass")
+def askpass_post(app, body, query):
+    """From askpass.py, run by ssh: a prompt to show in the page."""
+    return {"id": app.prompts.add(str(body.get("text") or "Password:")[:2000],
+                                  str(body.get("kind") or ""))}
+
+
+@route("GET", "/api/askpass/([0-9a-f]+)")
+def askpass_wait(app, body, query, pid):
+    """From askpass.py: the answer, once given (long poll)."""
+    return app.prompts.wait(pid)
+
+
+@route("POST", "/api/askpass/([0-9a-f]+)/answer")
+def askpass_answer(app, body, query, pid):
+    """From the page: the answer, or {cancel: true}."""
+    app.prompts.answer(pid, body.get("answer"), bool(body.get("cancel")))
+    return {"ok": True}
+
+
+# -- app lifetime -------------------------------------------------------------------
+
+@route("GET", "/api/ping")
+def ping(app, body, query):
+    return {"app": "autodiann-ui", "version": __version__, "pid": os.getpid()}
+
+
+@route("POST", "/api/quit")
+def quit_app(app, body, query):
+    if not app.quit:
+        raise ValueError("Stop autodiann-ui from its terminal (Ctrl-C).")
+    threading.Thread(target=lambda: (time.sleep(0.3), app.quit()), daemon=True).start()
+    return {"ok": True}
+
+
+# -- installing the server bundle on the cluster -----------------------------------
+
+@route("GET", "/api/server-install")
+def server_install_status(app, body, query):
+    """The bundled server version, this profile's upload (if one is going)
+    and the cluster's install state at ?prefix=."""
+    p = app.profile()
+    b = provision.bundled()
+    job = app.installs.get(p["name"])
+    prefix = (query.get("prefix") or [""])[0] or (job and job.prefix) \
+        or provision.prefix_of(p["autodiann_dir"]) or provision.DEFAULT_PREFIX
+    out = {"bundled": {k: b[k] for k in ("version", "name", "size")} if b else None,
+           "default_prefix": provision.DEFAULT_PREFIX,
+           "job": job.to_dict() if job else None, "remote": None}
+    if job is None or job.phase == "started":
+        out["remote"] = provision.status(app.conn(), prefix)
+    return out
+
+
+@route("POST", "/api/server-install")
+def server_install(app, body, query):
+    """Upload the bundled server to body.prefix and start installing it."""
+    p = app.profile()
+    job = app.installs.get(p["name"])
+    if job is not None and job.phase == "uploading":
+        raise ValueError("An upload to this cluster is already going.")
+    if not provision.bundled():
+        raise ValueError("This copy of autodiann-ui has no server bundle. Build one with "
+                         "packaging/server/build_server.py --into ui/autodiann_ui/server_bundle.")
+    conn = app.conn()
+    if conn.status() != "connected":
+        raise NotConnected(conn.message or f"Not connected to {conn.target}")
+    prefix = (body.get("prefix") or "").strip() or provision.DEFAULT_PREFIX
+    app.installs[p["name"]] = provision.InstallJob(conn, prefix, env=body.get("env") or None
+                                                   if os.environ.get("AUTODIANN_UI_TESTING") else None)
+    return server_install_status(app, {}, {"prefix": [prefix]})
+
+
+@route("POST", "/api/server-install/apply")
+def server_install_apply(app, body, query):
+    """Point the active profile at the server installed at body.prefix
+    (absolute, as status reports it)."""
+    p = dict(app.profile())
+    prefix = (body.get("prefix") or "").strip()
+    if not prefix.startswith("/"):
+        raise ValueError("The install folder must be an absolute path.")
+    p.update(provision.profile_fields(prefix))
+    app.store.put_profile(p, p["name"])
+    app._schemas.pop(p["name"], None)
+    app._pio_specs.clear()
+    app.installs.pop(p["name"], None)
+    return get_state(app, body, query)
+
+
+# -- proteomeio on this computer ("Run on this computer") ---------------------------
+
+@route("GET", "/api/local-env")
+def local_env_status(app, body, query):
+    b = provision.bundled()
+    job = app.installs.get("\0local")
+    out = {"bundled": {k: b[k] for k in ("version", "name", "size")} if b else None,
+           "default_prefix": provision.LOCAL_PREFIX,
+           "job": job.to_dict() if job else None, "remote": None}
+    if job is None or job.phase == "started":
+        out["remote"] = provision.status(LocalShell(), provision.LOCAL_PREFIX)
+    return out
+
+
+@route("POST", "/api/local-env")
+def local_env_install(app, body, query):
+    """Install proteomeio and its omics env on this computer (macOS/Linux)."""
+    if os.name == "nt":
+        raise ValueError("Analyses on this computer are not available on Windows.")
+    job = app.installs.get("\0local")
+    if job is not None and job.phase == "uploading":
+        raise ValueError("An install is already going.")
+    if not provision.bundled():
+        raise ValueError("This copy of autodiann-ui has no server bundle to install from.")
+    app.installs["\0local"] = provision.InstallJob(LocalShell(), provision.LOCAL_PREFIX,
+                                                    args=["--envs", "omics", "--local"])
+    return local_env_status(app, {}, {})
+
+
+@route("POST", "/api/local-env/apply")
+def local_env_apply(app, body, query):
+    """Point the active profile's local analyses at the local install."""
+    prefix = (body.get("prefix") or "").strip()
+    if not prefix.startswith("/"):
+        raise ValueError("The install folder must be an absolute path.")
+    p = dict(app.profile())
+    p.update(provision.local_fields(prefix))
+    app.store.put_profile(p, p["name"])
+    app.installs.pop("\0local", None)
+    return get_state(app, body, query)
 
 
 @route("POST", "/api/check")
@@ -1149,6 +1316,8 @@ def _schedule_analysis(app, run, aname, report, live=False, clone_from=""):
     autodiann queue it (pio.PioRemote.schedule). Returns the stored analysis."""
     config = pio.with_organism(pio.default_config(_pio_spec(app), report),
                                _run_organism_or_none(app, run))
+    if live:
+        config = pio.with_params(config, pio.LIVE_PARAMS)
     params = {"name": aname, "run_id": run["id"],
               "out_dir": f"{run['out_dir'].rstrip('/')}/proteomeio/{pio._safe(aname)}",
               "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
@@ -1172,6 +1341,8 @@ def _schedule_local_analysis(app, run, aname, report, live=False):
               / pio._safe(aname))
     config = pio.with_organism(pio.default_config(_pio_spec(app), report),
                                _run_organism_or_none(app, run))
+    if live:
+        config = pio.with_params(config, pio.LIVE_PARAMS)
     params = {"name": aname, "run_id": run["id"], "out_dir": out, "where": "local",
               "resources": dict(pio.DEFAULT_RESOURCES), "config": config}
     # Written without options.py check, as on the cluster: the report and so
@@ -1212,7 +1383,8 @@ def _drive_local(app, r):
         if final and _is_local(final):
             params = dict(final["params"])
             if live:
-                params["config"] = pio.with_report(live["params"]["config"], _report(params))
+                params["config"] = pio.with_params(
+                    pio.with_report(live["params"]["config"], _report(params)), pio.FINAL_PARAMS)
             final = app.store.update_analysis(final["id"], params=params, fed="final")
             _start_local(app, final, {"adapt": True})
         return
