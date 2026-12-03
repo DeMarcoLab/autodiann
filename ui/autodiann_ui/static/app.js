@@ -2310,6 +2310,27 @@ function updatesPanel(rid) {
       h("td", { class: "act" }, r.behind && !r.ahead && !r.error ? h("button", { class: "small", disabled: busy, onclick: () => pull([t]) }, "Update") : null));
   };
 
+  // An installed copy of this app: its version against the newest release.
+  const appRow = (rel) => {
+    const v = st.client_version;
+    const newer = rel.version && cmpVersion(v, rel.version) < 0;
+    const link = (url, text) => h("a", { href: url, target: "_blank", rel: "noopener" }, text);
+    return h("table", { class: "files" }, h("tr", {},
+      h("td", {}, h("b", {}, "autodiann (this app)"), h("div", { class: "fname muted small" }, "installed from a release")),
+      h("td", {}, h("span", { class: "mono" }, v),
+        rel.version ? h("div", { class: "muted small" }, `newest release ${rel.version}${rel.date ? `, ${fmtTime(rel.date)}` : ""}`) : null),
+      h("td", {},
+        rel.error ? [h("span", { class: "badge failed" }, "not checked"), h("div", { class: "callout bad small" }, rel.error)]
+          : newer ? h("span", { class: "badge queued" }, `${rel.version} available`)
+          : h("span", { class: "badge done" }, "up to date"),
+        newer && rel.notes ? h("details", {}, h("summary", { class: "small" }, "What's new"), h("pre", { class: "small", style: "white-space:pre-wrap" }, rel.notes)) : null,
+        newer ? h("div", { class: "muted small" }, "Download it, quit this app and install the new one over it (your profiles and settings are kept). ",
+          "Then upgrade the cluster's server from this panel if it asks.") : null),
+      h("td", { class: "act" },
+        newer && rel.asset ? h("button", { class: "small primary", title: rel.asset.name, onclick: () => window.open(rel.asset.url, "_blank", "noopener") }, "Download")
+          : newer || rel.error ? link(rel.url, "Releases page") : null)));
+  };
+
   const draw = () => {
     const ts = ["autodiann", "proteomeio", "local"].filter((t) => st[t]);
     const pullable = (list) => list.filter((t) => st[t].behind && !st[t].ahead && !st[t].error);
@@ -2326,7 +2347,7 @@ function updatesPanel(rid) {
         h("td", {}, svOld ? h("span", { class: "badge queued" }, `this app ships ${sv.bundled}`) : sv.installed ? h("span", { class: "badge done" }, "matches this app") : null),
         h("td", { class: "act" }, svOld ? h("button", { class: "small", onclick: () => out.replaceChildren(serverInstallPanel(() => load(false))) },
           cmpVersion(sv.installed, sv.bundled) < 0 ? "Upgrade server" : "Reinstall") : null))) : null,
-      h("p", { class: "muted small" }, `This app: autodiann ${st.client_version}. To update it, install the newest release.`),
+      st.release ? appRow(st.release) : null,
       h("table", { class: "files" }, ts.map((t) => row(t, st[t]))),
       mismatch ? h("div", { class: "callout warn small", style: "margin-top:8px" },
         `The cluster's autodiann (${a.head.sha}) and this UI (${l.head.sha}) are on different commits; the UI writes scripts that expect a matching cluster copy.`) : null,
@@ -2379,8 +2400,8 @@ function updatesPanel(rid) {
 
   load(false);
   return h("div", { class: "panel" }, h("h2", {}, "Updates"),
-    h("p", { class: "muted small" }, "Pulls the latest code from GitHub (fast-forward only: local commits or conflicting edits are never overwritten). ",
-      "The cluster uses its own git credentials."),
+    h("p", { class: "muted small" }, "Checks GitHub for new versions. Git checkouts are fast-forwarded (local commits or conflicting edits are never overwritten); ",
+      "the cluster uses its own git credentials."),
     body, out);
 }
 

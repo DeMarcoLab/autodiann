@@ -97,7 +97,7 @@ Lookups for one run read only the spectra in the precursor's retention-time rang
 - The cluster pulls with its own git credentials, which are not needed once the repositories are public.
 - Updating autodiann while runs are active asks first: a running job keeps its `autodiann.sh` but uses the new versions of scripts it starts later.
 - After the UI's own checkout is updated, **Restart to use it** restarts autodiann-ui on the same port and reloads the page. The SSH login is kept. On Windows, restart it from its terminal instead.
-- A cluster that uses the installed server bundle (`…/current/autodiann`) isn't a git checkout. Updates instead compares its version with the one the app ships and offers **Upgrade server**, which re-runs the install. New app versions come from the releases page.
+- A cluster that uses the installed server bundle (`…/current/autodiann`) isn't a git checkout. Updates instead compares its version with the one the app ships and offers **Upgrade server**, which re-runs the install. In the installed app, Updates also compares the app's version with the newest GitHub release and offers a **Download** of this platform's installer. Install it over the old app; profiles and settings are kept. While the repository is private, this check goes through the `gh` CLI if it is installed and logged in. Without it, the panel links to the releases page.
 - Only a checkout can be updated. A copy installed with `pipx install ./ui` (not editable) is not a checkout; reinstall it after pulling, or install with `pip install -e ./ui`.
 - The page warns when the cluster's autodiann and the UI are on different commits, and when an update changes requirements files, since the environment may then need updating.
 

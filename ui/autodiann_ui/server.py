@@ -140,6 +140,7 @@ class App:
         self.prompts = askpass.Prompts()  # SSH login prompts shown in the page
         self.installs = {}  # server bundle installs: {profile name: InstallJob}
         self.code_version = _local_commit()
+        self._release = None  # the newest GitHub release, for an installed copy
 
     # -- plumbing -----------------------------------------------------------------
 
@@ -308,7 +309,8 @@ def put_settings(app, body, query):
 
 def _update_targets(app):
     """{target: (connection, directory)} for the active profile and this UI."""
-    targets = {"local": (LocalShell(), update.LOCAL_DIR)}
+    # An installed copy of this UI is updated from releases (see update_status).
+    targets = {"local": (LocalShell(), update.LOCAL_DIR)} if update.LOCAL_DIR else {}
     p = app.store.profile()
     # An installed server bundle is upgraded with "Upgrade server", not git.
     if p and not provision.prefix_of(p["autodiann_dir"]):
@@ -320,11 +322,6 @@ def _update_targets(app):
 
 def _update_check(app, target, action):
     conn, d = _update_targets(app)[target]
-    if d is None:
-        r = update.parse("error\tthis UI is an installed copy, not a git checkout: "
-                         "pull autodiann yourself and reinstall it (or install with pip install -e)")
-        r["dir"] = ""
-        return r
     try:
         r = update.check(conn or app.conn(), d, action)
     except (NotConnected, RemoteError) as e:
@@ -352,6 +349,12 @@ def update_status(app, body, query):
     out["can_restart"] = bool(app.restart_argv)
     out["server"] = _server_version(app)
     out["client_version"] = __version__
+    if update.LOCAL_DIR is None:
+        # An installed copy: compare with the newest release (checked once per
+        # session, and again with ?fetch=1).
+        if action == "fetch" or app._release is None:
+            app._release = update.latest_release()
+        out["release"] = app._release
     return out
 
 

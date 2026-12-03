@@ -134,3 +134,31 @@ class UpdateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseTest(unittest.TestCase):
+    REL = {"tag_name": "v0.3.0", "published_at": "2026-12-01T00:00:00Z",
+           "html_url": "https://github.com/x/y/releases/tag/v0.3.0", "body": "notes",
+           "assets": [{"name": f"Autodiann-0.3.0{s}", "browser_download_url": f"https://dl/{s}"}
+                      for s in ("-macos-arm64.dmg", "-macos-x86_64.dmg",
+                                "-windows-x64-setup.exe", "-linux-x86_64.tar.gz")]}
+
+    def test_asset_suffix(self):
+        self.assertEqual(update.asset_suffix("Darwin", "arm64"), "-macos-arm64.dmg")
+        self.assertEqual(update.asset_suffix("Darwin", "x86_64"), "-macos-x86_64.dmg")
+        self.assertEqual(update.asset_suffix("Windows", "AMD64"), "-windows-x64-setup.exe")
+        self.assertEqual(update.asset_suffix("Linux", "x86_64"), "-linux-x86_64.tar.gz")
+        self.assertEqual(update.asset_suffix("Linux", "aarch64"), "")
+
+    def test_latest_release(self):
+        r = update.latest_release(fetch=lambda t: self.REL)
+        self.assertEqual((r["version"], r["tag"], r["error"]), ("0.3.0", "v0.3.0", ""))
+        if update.asset_suffix():
+            self.assertTrue(r["asset"]["name"].endswith(update.asset_suffix()))
+
+    def test_error_is_reported(self):
+        def fail(t):
+            raise RuntimeError("could not reach GitHub: offline")
+        r = update.latest_release(fetch=fail)
+        self.assertEqual(r["error"], "could not reach GitHub: offline")
+        self.assertEqual(r["url"], update.RELEASES_URL)

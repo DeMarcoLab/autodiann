@@ -107,3 +107,75 @@ def check(conn, directory, action="status", timeout=90):
     r = parse(out.decode(errors="replace"))
     r["dir"] = str(directory)
     return r
+
+
+# -- installed copies: the newest GitHub release ------------------------------
+
+REPO = "DeMarcoLab/autodiann"
+RELEASES_URL = f"https://github.com/{REPO}/releases"
+
+
+def asset_suffix(system=None, machine=None):
+    """The end of this platform's installer name in a release, e.g.
+    '-macos-arm64.dmg'; '' when no installer is built for it."""
+    import platform
+    system = system or platform.system()
+    machine = (machine or platform.machine()).lower()
+    arch = {"aarch64": "arm64", "amd64": "x86_64", "x64": "x86_64"}.get(machine, machine)
+    if system == "Darwin":
+        return f"-macos-{arch}.dmg"
+    if system == "Windows":
+        return "-windows-x64-setup.exe"
+    if system == "Linux" and arch == "x86_64":
+        return "-linux-x86_64.tar.gz"
+    return ""
+
+
+def _release_json(timeout):
+    """The latest release from the GitHub API: anonymously (a public
+    repository), else through the gh CLI if it is logged in (a private one)."""
+    import json
+    import shutil
+    import subprocess
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                 headers={"Accept": "application/vnd.github+json",
+                                          "User-Agent": "autodiann-ui"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise RuntimeError(f"GitHub answered {e.code} {e.reason}")
+        first = "no release found (or the repository is private)"
+    except (urllib.error.URLError, OSError) as e:
+        raise RuntimeError(f"could not reach GitHub: {getattr(e, 'reason', e)}")
+    gh = shutil.which("gh")
+    if not gh:
+        raise RuntimeError(first + "; sign in at the releases page to check by hand")
+    r = subprocess.run([gh, "api", f"repos/{REPO}/releases/latest"],
+                       capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        raise RuntimeError(f"{first}; gh: {r.stderr.strip() or r.stdout.strip()}")
+    return json.loads(r.stdout)
+
+
+def latest_release(timeout=20, fetch=_release_json):
+    """{version, tag, date, url, notes, asset: {name, url} or None, error}."""
+    out = {"version": "", "tag": "", "date": "", "url": RELEASES_URL, "notes": "",
+           "asset": None, "error": ""}
+    try:
+        rel = fetch(timeout)
+    except Exception as e:  # noqa: BLE001 - shown in the panel
+        out["error"] = str(e)
+        return out
+    tag = rel.get("tag_name") or ""
+    out.update(tag=tag, version=tag[1:] if tag.startswith("v") else tag,
+               date=rel.get("published_at") or "", url=rel.get("html_url") or RELEASES_URL,
+               notes=(rel.get("body") or "")[:4000])
+    suffix = asset_suffix()
+    for a in rel.get("assets") or []:
+        if suffix and a.get("name", "").endswith(suffix):
+            out["asset"] = {"name": a["name"], "url": a.get("browser_download_url", "")}
+    return out
