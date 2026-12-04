@@ -136,6 +136,51 @@ class ProvisionTest(unittest.TestCase):
         self.assertIn("env omics is up to date", st["log"])
         self.assertEqual(os.path.realpath(f["omics_env"]), env_dir)
 
+    def test_install_as_slurm_job(self):
+        stubs = self.tmp / "slurm-stubs"
+        stubs.mkdir(exist_ok=True)
+        # sbatch runs the --wrap command in the background as "job 4242";
+        # squeue lists it while that process is alive.
+        (stubs / "sbatch").write_text('''#!/bin/bash
+echo "$@" > "$STUB_DIR/sbatch.args"
+for a in "$@"; do case "$a" in --wrap=*) w=${a#--wrap=} ;; --output=*) o=${a#--output=} ;; esac; done
+bash -c "$w" > "$o" 2>&1 < /dev/null &
+echo $! > "$STUB_DIR/job.pid"
+echo "4242;cluster"
+''')
+        (stubs / "squeue").write_text('''#!/bin/bash
+kill -0 "$(cat "$STUB_DIR/job.pid")" 2>/dev/null && echo RUNNING
+exit 0
+''')
+        for f in ("sbatch", "squeue"):
+            (stubs / f).chmod(0o755)
+        env = {"PATH": f"{stubs}:{os.environ['PATH']}", "STUB_DIR": str(stubs)}
+        with mock.patch.dict(os.environ, env):
+            conn = LocalShell()
+            b = provision.bundled(self.bundle_dir)
+            with self.assertRaises(ValueError):
+                provision.install(conn, str(self.tmp / "sl"), b, slurm={"mem": "lots"})
+            prefix = provision.install(conn, str(self.tmp / "sl"), b, env=self.env,
+                                       slurm={"partition": "short", "time": "1:00:00"})
+            args = (stubs / "sbatch.args").read_text()
+            for a in ("--partition=short", "--time=1:00:00", "--mem=16G", "--cpus-per-task=4"):
+                self.assertIn(a, args)
+            st = self.wait_done(conn, prefix)
+            self.assertEqual(st["status"]["state"], "done", st["log"])
+            self.assertEqual(st["slurm"]["job"], "4242")
+            self.assertEqual(st["installed"]["version"], "9.9.9")
+            # A job that ended without finishing is reported as failed.
+            Path(prefix, "install_status.json").write_text(
+                '{"state": "running", "step": "Building", "pid": 1}\n')
+            st = provision.status(conn, prefix)
+            self.assertEqual(st["status"]["state"], "failed")
+            self.assertIn("Slurm job 4242 ended", st["status"]["step"])
+            # A login-node install afterwards forgets the job.
+            provision.install(conn, prefix, b, env=self.env)
+            st = self.wait_done(conn, prefix)
+            self.assertEqual(st["status"]["state"], "done", st["log"])
+            self.assertIsNone(st["slurm"])
+
     def test_failed_install_reports(self):
         conn = LocalShell()
         b = provision.bundled(self.bundle_dir)

@@ -2200,6 +2200,20 @@ function serverInstallPanel(onDone, local = false) {
   const base = local ? "/api/local-env" : "/api/server-install";
   const el = h("div", { class: "panel" });
   const prefix = h("input", { type: "text", class: "mono", disabled: local });
+  // Run install.sh as a Slurm job (clusters that stop long processes on the
+  // login node); the choice and resources are remembered in this browser.
+  const SLURM_KEY = "autodiann-ui-install-slurm";
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(SLURM_KEY) || "{}"); } catch (e) { /* ignore */ }
+  const useSlurm = h("input", { type: "checkbox", checked: !!saved.on });
+  const res = {};
+  for (const k of ["partition", "cpus", "mem", "time"])
+    res[k] = h("input", { type: "text", class: "mono", size: k === "partition" ? 12 : 8, value: saved[k] || "" });
+  const resRow = h("div", { class: "row small" }, ...[["partition", "Partition"], ["cpus", "CPUs"], ["mem", "Memory"], ["time", "Time"]]
+    .flatMap(([k, label]) => [h("label", {}, label), res[k]]));
+  const showRes = () => { resRow.style.display = useSlurm.checked ? "" : "none"; };
+  useSlurm.addEventListener("change", showRes);
+  showRes();
   let timer = null;
   let started = false;  // this panel started the install: apply it when done
   let applied = false;
@@ -2210,6 +2224,7 @@ function serverInstallPanel(onDone, local = false) {
     const b = st.bundled, job = st.job, r = st.remote || {};
     const inst = r.installed, rs = r.status || {};
     if (!prefix.value) prefix.value = r.prefix || st.default_prefix;
+    for (const [k, v] of Object.entries(st.slurm_defaults || {})) if (res[k] && !res[k].value) res[k].value = v;
     const busy = (job && job.phase === "uploading") || (rs.state === "running");
     const kids = [h("h2", {}, local ? "Install proteomeio on this computer" : "Install autodiann on this cluster")];
     if (!b) {
@@ -2229,13 +2244,19 @@ function serverInstallPanel(onDone, local = false) {
       h("button", { class: "primary", disabled: busy, onclick: start },
         inst ? (inst.version === b.version ? `Reinstall ${b.version}` : `Upgrade ${inst.version} → ${b.version}`) : `Install ${local ? "proteomeio" : "autodiann"} ${b.version}`)));
     if (inst) kids.push(h("div", { class: "muted small" }, `Installed there: ${inst.version}.`));
+    if (!local) kids.push(h("label", { class: "small" }, useSlurm,
+      " Run the install as a Slurm job (if the login node stops long processes; the compute node needs internet access)"), resRow);
     if (job && job.phase === "uploading") {
       const pct = job.total ? Math.round(100 * job.sent / job.total) : 0;
       kids.push(h("div", { class: "small" }, `Uploading ${fmtBytes(job.sent)} of ${fmtBytes(job.total)}…`),
         h("div", { class: "progress" }, h("div", { style: `width:${pct}%` })));
     }
     if (job && job.phase === "error") kids.push(h("div", { class: "callout bad" }, job.error));
-    if (rs.state === "running") kids.push(h("div", { class: "small" }, h("span", { class: "spinner" }), ` ${rs.step || "Installing"}…`));
+    const sj = r.slurm;
+    if (rs.state === "running" && sj && sj.state === "PENDING") kids.push(h("div", { class: "small" }, h("span", { class: "spinner" }),
+      ` Waiting in the Slurm queue (job ${sj.job})…`));
+    else if (rs.state === "running") kids.push(h("div", { class: "small" }, h("span", { class: "spinner" }),
+      ` ${rs.step || "Installing"}${sj ? ` (Slurm job ${sj.job})` : ""}…`));
     // A failure left by an earlier app version: its installer is not the one
     // the button runs, so show it as history rather than the current state.
     const stale = rs.state === "failed" && !started && rs.version && rs.version !== b.version;
@@ -2270,7 +2291,13 @@ function serverInstallPanel(onDone, local = false) {
   async function start() {
     applied = false;
     started = true;
-    const st = await attempt(() => api("POST", base, { prefix: prefix.value }), "Install");
+    const req = { prefix: prefix.value };
+    if (!local) {
+      const r = Object.fromEntries(Object.entries(res).map(([k, el]) => [k, el.value.trim()]));
+      localStorage.setItem(SLURM_KEY, JSON.stringify({ on: useSlurm.checked, ...r }));
+      if (useSlurm.checked) req.slurm = r;
+    }
+    const st = await attempt(() => api("POST", base, req), "Install");
     if (!st) return;
     draw(st);
     timer = setTimeout(load, 1000);
@@ -2356,7 +2383,7 @@ function updatesPanel(rid) {
 
   const draw = () => {
     const ts = ["autodiann", "proteomeio", "local"].filter((t) => st[t]);
-    const pullable = (list) => list.filter((t) => st[t].behind && !st[t].ahead && !st[t].error);
+    const pullable = (list) => list.filter((t) => st[t] && st[t].behind && !st[t].ahead && !st[t].error);
     const cluster = pullable(["autodiann", "proteomeio"]);
     const all = pullable(ts);
     const a = st.autodiann, l = st.local;
@@ -2367,11 +2394,14 @@ function updatesPanel(rid) {
       sv ? h("table", { class: "files" }, h("tr", {},
         h("td", {}, h("b", {}, "autodiann server (cluster)"), h("div", { class: "fname muted small" }, sv.prefix)),
         h("td", {}, sv.installed ? h("span", { class: "mono" }, sv.installed) : "", sv.error ? h("div", { class: "callout bad small" }, sv.error) : null),
-        h("td", {}, svOld ? h("span", { class: "badge queued" }, `this app ships ${sv.bundled}`) : sv.installed ? h("span", { class: "badge done" }, "matches this app") : null),
-        h("td", { class: "act" }, svOld ? h("button", { class: "small", onclick: () => out.replaceChildren(serverInstallPanel(() => load(false))) },
-          cmpVersion(sv.installed, sv.bundled) < 0 ? "Upgrade server" : "Reinstall") : null))) : null,
+        h("td", {}, svOld ? h("span", { class: "badge queued" }, `this app ships ${sv.bundled}`)
+          : sv.installed ? h("span", { class: "badge done" }, "matches this app")
+          : !sv.error ? h("span", { class: "badge queued" }, "not installed yet") : null),
+        h("td", { class: "act" }, svOld || (!sv.installed && !sv.error && sv.bundled)
+          ? h("button", { class: "small", onclick: () => out.replaceChildren(serverInstallPanel(() => load(false))) },
+            !sv.installed ? "Install server" : cmpVersion(sv.installed, sv.bundled) < 0 ? "Upgrade server" : "Reinstall") : null))) : null,
       st.release ? appRow(st.release) : null,
-      h("table", { class: "files" }, ts.map((t) => row(t, st[t]))),
+      ts.length ? h("table", { class: "files" }, ts.map((t) => row(t, st[t]))) : null,
       mismatch ? h("div", { class: "callout warn small", style: "margin-top:8px" },
         `The cluster's autodiann (${a.head.sha}) and this UI (${l.head.sha}) are on different commits; the UI writes scripts that expect a matching cluster copy.`) : null,
       h("div", { class: "row", style: "margin-top:10px" },
@@ -2423,8 +2453,9 @@ function updatesPanel(rid) {
 
   load(false);
   return h("div", { class: "panel" }, h("h2", {}, "Updates"),
-    h("p", { class: "muted small" }, "Checks GitHub for new versions. Git checkouts are fast-forwarded (local commits or conflicting edits are never overwritten); ",
-      "the cluster uses its own git credentials."),
+    h("p", { class: "muted small" }, "Checks GitHub for new versions. An installed app is updated by downloading the new release; ",
+      "the cluster's server is then upgraded from here. Git checkouts (a developer setup) are fast-forwarded instead: ",
+      "local commits or conflicting edits are never overwritten, and the cluster uses its own git credentials."),
     body, out);
 }
 

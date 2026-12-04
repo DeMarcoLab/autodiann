@@ -501,6 +501,7 @@ def server_install_status(app, body, query):
         or provision.prefix_of(p["autodiann_dir"]) or provision.DEFAULT_PREFIX
     out = {"bundled": {k: b[k] for k in ("version", "name", "size")} if b else None,
            "default_prefix": provision.DEFAULT_PREFIX,
+           "slurm_defaults": provision.SLURM_RESOURCES,
            "job": job.to_dict() if job else None, "remote": None}
     if job is None or job.phase == "started":
         out["remote"] = provision.status(app.conn(), prefix)
@@ -521,8 +522,13 @@ def server_install(app, body, query):
     if conn.status() != "connected":
         raise NotConnected(conn.message or f"Not connected to {conn.target}")
     prefix = (body.get("prefix") or "").strip() or provision.DEFAULT_PREFIX
+    # body.slurm: {partition, cpus, mem, time} to run install.sh as a Slurm job.
+    slurm = body.get("slurm")
+    if slurm is not None:
+        slurm = pio.slurm_resources(slurm, provision.SLURM_RESOURCES)  # checked before uploading
     app.installs[p["name"]] = provision.InstallJob(conn, prefix, env=body.get("env") or None
-                                                   if os.environ.get("AUTODIANN_UI_TESTING") else None)
+                                                   if os.environ.get("AUTODIANN_UI_TESTING") else None,
+                                                   slurm=slurm)
     return server_install_status(app, {}, {"prefix": [prefix]})
 
 
