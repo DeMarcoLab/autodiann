@@ -188,6 +188,8 @@ table.files tr.dir td.name { cursor: pointer; }
 .fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px 20px; }
 .field.wide { grid-column: 1 / -1; }
 .field label.name { display: block; font-weight: 600; font-family: var(--mono); font-size: 12.5px; margin-bottom: 4px; }
+.field > summary.name { cursor: pointer; font-weight: 600; font-family: var(--mono); font-size: 12.5px; }
+.field > summary.name ~ .fields { margin-top: 12px; }
 .field.danger label.name { color: var(--bad); }
 .field .help { margin-top: 4px; font-size: 12px; color: var(--muted); white-space: pre-line; }
 .field .help details summary { cursor: pointer; list-style: none; }

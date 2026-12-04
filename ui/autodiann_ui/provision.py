@@ -74,6 +74,19 @@ def local_fields(prefix):
     return {"local_proteomeio_dir": f"{p}/current/proteomeio", "local_env": f"{p}/envs/omics"}
 
 
+def local_installed(prefix=LOCAL_PREFIX):
+    """The version installed on this computer at prefix by "Install it on
+    this computer" (its absolute prefix and version), or None."""
+    p = Path(prefix).expanduser()
+    try:
+        m = json.loads((p / "current" / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not (p / "current" / "proteomeio" / "process.py").is_file():
+        return None
+    return {"prefix": str(p), "version": m.get("version", "")}
+
+
 def prefix_of(autodiann_dir):
     """The install prefix if autodiann_dir is in an installed server bundle
     (PREFIX/current/autodiann), else None."""

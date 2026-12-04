@@ -2067,13 +2067,19 @@ async function viewSettings(rid) {
   const edit = (p) => {
     const name = h("input", { type: "text", value: p ? p.name : (st.profiles.length ? "" : "cluster"), placeholder: "e.g. semc" });
     const target = h("input", { type: "text", class: "mono", value: p ? p.target : "", placeholder: "user@login-node or an alias from ~/.ssh/config", list: "ssh-hosts" });
-    const dir = h("input", { type: "text", class: "mono", value: p ? p.autodiann_dir : "", placeholder: "empty: install it (~/autodiann-server)" });
-    const pioDir = h("input", { type: "text", class: "mono", value: p ? p.proteomeio_dir || "" : "", placeholder: "/path/to/proteomeio on the cluster (optional)" });
-    const pioEnv = h("input", { type: "text", class: "mono", value: p ? p.omics_env || "omics" : "omics" });
-    const inspEnv = h("input", { type: "text", class: "mono", value: p ? p.inspect_env || "alphaviz" : "alphaviz" });
-    const locPio = h("input", { type: "text", class: "mono", value: p ? p.local_proteomeio_dir || "" : "", placeholder: "/path/to/proteomeio on this computer (optional)" });
-    const locEnv = h("input", { type: "text", class: "mono", value: p ? p.local_env || "omics" : "omics" });
+    // Empty fields: the copies this app installs (filled in on save).
+    const dir = h("input", { type: "text", class: "mono", value: p ? p.autodiann_dir : "", placeholder: "empty: the copy this app installs (~/autodiann-server)" });
+    const pioDir = h("input", { type: "text", class: "mono", value: p ? p.proteomeio_dir || "" : "", placeholder: "empty: the one installed beside autodiann" });
+    const pioEnv = h("input", { type: "text", class: "mono", value: p ? p.omics_env || "" : "", placeholder: "empty: the installed env" });
+    const inspEnv = h("input", { type: "text", class: "mono", value: p ? p.inspect_env || "" : "", placeholder: "empty: the installed env" });
+    const locPio = h("input", { type: "text", class: "mono", value: p ? p.local_proteomeio_dir || "" : "", placeholder: "empty: the copy installed on this computer" });
+    const locEnv = h("input", { type: "text", class: "mono", value: p ? p.local_env || "" : "", placeholder: "empty: the installed env" });
     const locDir = h("input", { type: "text", class: "mono", value: p ? p.local_analysis_dir || "~/autodiann-analyses" : "~/autodiann-analyses" });
+    const ours = (d, tail) => !d || d.replace(/\/+$/, "").endsWith(tail);
+    const custom = !!p && !(ours(p.autodiann_dir, "/current/autodiann") && ours(p.proteomeio_dir, "/current/proteomeio")
+      && ours(p.local_proteomeio_dir, "/current/proteomeio"));
+    const li = st.local_install;
+    const liOld = li && st.bundled_version && cmpVersion(li.version, st.bundled_version) < 0;
     const out = h("div");
     const save = async (test) => {
       const res = await attempt(() => api("POST", "/api/profiles", {
@@ -2117,22 +2123,34 @@ async function viewSettings(rid) {
         h("div", { class: "field" }, h("label", { class: "name" }, "Name"), name),
         h("div", { class: "field" }, h("label", { class: "name" }, "SSH host"), target,
           h("div", { class: "help" }, "As you would type after ssh. Hosts from ~/.ssh/config are suggested.")),
-        h("div", { class: "field wide" }, h("label", { class: "name" }, "autodiann directory on the cluster"), dir,
-          h("div", { class: "help" }, "The directory containing autodiann.sh and conf_schema.py. Leave it empty if autodiann is not on the cluster yet: ",
-            "Save & test connection then offers to install it.")),
-        h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on the cluster"), pioDir,
-          h("div", { class: "help" }, "For the Analysis tab: the folder containing process.py.")),
-        h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for proteomeio"), pioEnv,
-          h("div", { class: "help" }, "Env name or path; needs python with pyarrow, R with limpa and clusterProfiler.")),
-        h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for raw-data inspection"), inspEnv,
-          h("div", { class: "help" }, "Env name or path with alpharaw, h5py and pyarrow (and the .NET runtime for Thermo .raw).")),
-        h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on this computer"), locPio,
-          h("div", { class: "help" }, "Optional: lets analyses run here instead of as Slurm jobs, on a copy of report.parquet fetched from the cluster. Keep it at the same version as the cluster's.",
-            p && p.name === st.active && st.local_env_supported ? [" ", h("button", { class: "link", onclick: () => out.replaceChildren(serverInstallPanel(() => viewSettings(rid), true)) }, "Install it on this computer…")] : null)),
-        h("div", { class: "field" }, h("label", { class: "name" }, "Local conda env for proteomeio"), locEnv,
-          h("div", { class: "help" }, "Env name or path on this computer (a path is surest); same packages as on the cluster.")),
-        h("div", { class: "field" }, h("label", { class: "name" }, "Local analyses folder"), locDir,
-          h("div", { class: "help" }, "Where analyses run here are written by default."))),
+        h("div", { class: "field wide" }, h("div", { class: "help" },
+          "autodiann, proteomeio and their conda environments come with this app. ",
+          "Save & test connection checks the cluster and, if they are not there yet, offers to install them in your account (no admin rights needed).")),
+        st.local_env_supported ? h("div", { class: "field wide" }, h("label", { class: "name" }, "Analyses on this computer"),
+          h("div", { class: "row" },
+            li ? h("span", { class: `badge ${liOld ? "queued" : "done"}` }, `proteomeio ${li.version} installed`) : h("span", { class: "badge" }, "not installed"),
+            h("button", { class: "small", onclick: () => out.replaceChildren(serverInstallPanel(() => viewSettings(rid), true)) },
+              !li ? "Install it on this computer…" : liOld ? `Upgrade to ${st.bundled_version}…` : "Reinstall…")),
+          h("div", { class: "help" }, "Optional: lets analyses run here instead of as Slurm jobs, on a copy of report.parquet fetched from the cluster. ",
+            "Installing builds proteomeio's environment here (about 3 GB, 10–30 minutes, needs internet).")) : null,
+        st.local_env_supported ? h("div", { class: "field" }, h("label", { class: "name" }, "Local analyses folder"), locDir,
+          h("div", { class: "help" }, "Where analyses run here are written by default.")) : null,
+        h("details", { class: "field wide", open: custom || null },
+          h("summary", { class: "name" }, "Advanced: use your own checkouts or conda envs"),
+          h("div", { class: "help" }, "Only for a developer setup. Leave these empty to use the copies this app installs."),
+          h("div", { class: "fields" },
+            h("div", { class: "field wide" }, h("label", { class: "name" }, "autodiann directory on the cluster"), dir,
+              h("div", { class: "help" }, "The directory containing autodiann.sh and conf_schema.py.")),
+            h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on the cluster"), pioDir,
+              h("div", { class: "help" }, "For the Analysis tab: the folder containing process.py.")),
+            h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for proteomeio"), pioEnv,
+              h("div", { class: "help" }, "Env name or path; needs python with pyarrow, R with limpa and clusterProfiler.")),
+            h("div", { class: "field" }, h("label", { class: "name" }, "Conda env for raw-data inspection"), inspEnv,
+              h("div", { class: "help" }, "Env name or path with alpharaw, h5py and pyarrow (and the .NET runtime for Thermo .raw).")),
+            st.local_env_supported ? h("div", { class: "field wide" }, h("label", { class: "name" }, "proteomeio directory on this computer"), locPio,
+              h("div", { class: "help" }, "Keep it at the same version as the cluster's.")) : null,
+            st.local_env_supported ? h("div", { class: "field" }, h("label", { class: "name" }, "Local conda env for proteomeio"), locEnv,
+              h("div", { class: "help" }, "Env name or path on this computer (a path is surest).")) : null))),
       h("datalist", { id: "ssh-hosts" }, st.ssh_hosts.map((x) => h("option", { value: x }))),
       h("div", { class: "row", style: "margin-top:14px" },
         h("button", { class: "primary", onclick: () => save(true) }, "Save & test connection"),

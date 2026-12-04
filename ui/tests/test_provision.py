@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -214,6 +215,33 @@ class ProvisionApiTest(unittest.TestCase):
         self.assertEqual(code, 200, st)
         self.assertEqual(self.store.profile("d")["autodiann_dir"],
                          "~/autodiann-server/current/autodiann")
+        # proteomeio and the envs are the ones installed beside it.
+        p = self.store.profile("d")
+        self.assertEqual(p["proteomeio_dir"], "~/autodiann-server/current/proteomeio")
+        self.assertEqual(p["omics_env"], "~/autodiann-server/envs/omics")
+        self.assertEqual(p["inspect_env"], "~/autodiann-server/envs/alphaviz")
+        # Own checkouts are kept.
+        self.api("POST", "/api/profiles", {"name": "e", "target": "h", "autodiann_dir": "/src/autodiann",
+                                           "proteomeio_dir": "/src/proteomeio"})
+        p = self.store.profile("e")
+        self.assertEqual((p["proteomeio_dir"], p["omics_env"]), ("/src/proteomeio", "omics"))
+
+    def test_local_install_is_used(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        (d / "current" / "proteomeio").mkdir(parents=True)
+        (d / "current" / "proteomeio" / "process.py").write_text("")
+        (d / "current" / "manifest.json").write_text('{"version": "1.2.3"}')
+        self.assertEqual(provision.local_installed(str(d)), {"prefix": str(d), "version": "1.2.3"})
+        self.assertIsNone(provision.local_installed(str(d / "nope")))
+        with mock.patch.object(provision, "LOCAL_PREFIX", str(d)), \
+                mock.patch.object(provision.local_installed, "__defaults__", (str(d),)):
+            self.api("POST", "/api/profiles", {"name": "f", "target": "h", "local_env": "omics"})
+            p = self.store.profile("f")
+            self.assertEqual(p["local_proteomeio_dir"], f"{d}/current/proteomeio")
+            self.assertEqual(p["local_env"], f"{d}/envs/omics")
+            _, st = self.api("GET", "/api/state")
+            self.assertEqual(st["local_install"]["version"], "1.2.3")
 
 
 if __name__ == "__main__":

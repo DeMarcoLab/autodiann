@@ -256,7 +256,9 @@ def get_state(app, body, query):
             "download_dir": app.store.data["download_dir"],
             "ssh_hosts": ssh_config_hosts(), "can_quit": bool(app.quit),
             "browser_login": askpass.use_browser(), "version": __version__,
-            "local_env_supported": os.name != "nt"}
+            "local_env_supported": os.name != "nt",
+            "local_install": provision.local_installed() if os.name != "nt" else None,
+            "bundled_version": (provision.bundled() or {}).get("version")}
 
 
 @route("POST", "/api/profiles")
@@ -267,12 +269,24 @@ def put_profile(app, body, query):
         provision.DEFAULT_PREFIX)["autodiann_dir"]
     if not all(p.values()):
         raise ValueError("Name and SSH host are required.")
-    p["proteomeio_dir"] = (body.get("proteomeio_dir") or "").strip()
-    p["omics_env"] = (body.get("omics_env") or "").strip() or "omics"
-    p["inspect_env"] = (body.get("inspect_env") or "").strip() or "alphaviz"
-    # Analyses run on this computer (on a copy of the report).
-    p["local_proteomeio_dir"] = (body.get("local_proteomeio_dir") or "").strip()
-    p["local_env"] = (body.get("local_env") or "").strip() or "omics"
+    for k in ("proteomeio_dir", "omics_env", "inspect_env", "local_proteomeio_dir", "local_env"):
+        p[k] = (body.get(k) or "").strip()
+    # autodiann installed by this app: proteomeio and the envs are beside it.
+    prefix = provision.prefix_of(p["autodiann_dir"])
+    if prefix:
+        for k, v in provision.profile_fields(prefix).items():
+            p[k] = p[k] or v
+    p["omics_env"] = p["omics_env"] or "omics"
+    p["inspect_env"] = p["inspect_env"] or "alphaviz"
+    # Analyses run on this computer (on a copy of the report): the copy
+    # installed here by this app, if there is one.
+    local = provision.local_installed() if os.name != "nt" else None
+    if local and not p["local_proteomeio_dir"]:
+        lf = provision.local_fields(local["prefix"])
+        p["local_proteomeio_dir"] = lf["local_proteomeio_dir"]
+        if p["local_env"] in ("", "omics"):  # the form's default: use the installed env
+            p["local_env"] = lf["local_env"]
+    p["local_env"] = p["local_env"] or "omics"
     p["local_analysis_dir"] = (body.get("local_analysis_dir") or "").strip() or DEFAULT_LOCAL_DIR
     if not p["autodiann_dir"].startswith(("/", "~")):
         raise ValueError("The autodiann directory must be an absolute path.")
@@ -559,13 +573,18 @@ def local_env_install(app, body, query):
 
 @route("POST", "/api/local-env/apply")
 def local_env_apply(app, body, query):
-    """Point the active profile's local analyses at the local install."""
+    """Point local analyses at the install on this computer: for the active
+    profile and every profile without another local proteomeio."""
     prefix = (body.get("prefix") or "").strip()
     if not prefix.startswith("/"):
         raise ValueError("The install folder must be an absolute path.")
-    p = dict(app.profile())
-    p.update(provision.local_fields(prefix))
-    app.store.put_profile(p, p["name"])
+    # It is this computer's, so every profile not set up otherwise uses it.
+    fields = provision.local_fields(prefix)
+    active = (app.store.profile() or {}).get("name")
+    for p in list(app.store.profiles()):
+        cur = (p.get("local_proteomeio_dir") or "").rstrip("/")
+        if p["name"] == active or not cur or cur == fields["local_proteomeio_dir"]:
+            app.store.put_profile({**p, **fields}, p["name"])
     app.installs.pop("\0local", None)
     return get_state(app, body, query)
 
