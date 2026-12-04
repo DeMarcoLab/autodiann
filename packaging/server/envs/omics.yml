@@ -23,7 +23,7 @@ dependencies:
   - harmonypy
   - mygene
   - pydeseq2
-  - r-base=4.4
+  - r-base=4.5       # bioconda builds limpa for Bioconductor 3.22 (R 4.5) only
   - r-arrow          # limpa::readDIANN reads parquet
   - r-readr
   - r-biocmanager
@@ -32,7 +32,7 @@ dependencies:
   - bioconductor-limpa
   - bioconductor-limma
   - bioconductor-edger
-  - bioconductor-vsn
+  - bioconductor-vsn   # skip-on: osx-arm64 (bioconda lacks affyio there; BiocManager installs it)
   - bioconductor-mscoreutils
   - bioconductor-annotationdbi
   - bioconductor-clusterprofiler

@@ -2236,12 +2236,17 @@ function serverInstallPanel(onDone, local = false) {
     }
     if (job && job.phase === "error") kids.push(h("div", { class: "callout bad" }, job.error));
     if (rs.state === "running") kids.push(h("div", { class: "small" }, h("span", { class: "spinner" }), ` ${rs.step || "Installing"}…`));
-    if (rs.state === "failed") kids.push(h("div", { class: "callout bad" }, `The install failed${rs.step ? ` at: ${rs.step}` : ""}. See the log below; fix the problem and install again.`));
+    // A failure left by an earlier app version: its installer is not the one
+    // the button runs, so show it as history rather than the current state.
+    const stale = rs.state === "failed" && !started && rs.version && rs.version !== b.version;
+    if (stale) kids.push(h("div", { class: "callout warn" }, `An earlier install of ${rs.version} failed${rs.step ? ` at: ${rs.step}` : ""}. `,
+      `This app installs ${b.version}; click the button above to try it.`));
+    else if (rs.state === "failed") kids.push(h("div", { class: "callout bad" }, `The install failed${rs.step ? ` at: ${rs.step}` : ""}. See the log below; fix the problem and install again.`));
     if (rs.state === "done") kids.push(h("div", { class: "callout ok" }, `${local ? "proteomeio" : "autodiann"} ${rs.version} is installed in ${r.prefix}.`,
       applied ? ` This cluster profile now uses it${local ? " for analyses on this computer" : ""}.` : ""));
     if ((rs.warnings || []).length) kids.push(h("div", { class: "callout warn small" }, h("b", {}, "Check: "),
       h("ul", {}, rs.warnings.map((w) => h("li", {}, w)))));
-    if (r.log && rs.state && rs.state !== "done") kids.push(h("pre", { class: "mono log-tail" }, r.log));
+    if (r.log && rs.state && rs.state !== "done" && !stale) kids.push(h("pre", { class: "mono log-tail" }, r.log));
     else if (r.log) kids.push(h("details", {}, h("summary", { class: "small" }, "Install log"), h("pre", { class: "mono log-tail" }, r.log)));
     el.replaceChildren(...kids);
   };

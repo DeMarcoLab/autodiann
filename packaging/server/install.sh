@@ -125,6 +125,14 @@ fi
 fi
 
 # -- micromamba ---------------------------------------------------------------
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) PLAT=linux-64 ;;
+    Linux-aarch64) PLAT=linux-aarch64 ;;
+    Linux-ppc64le) PLAT=linux-ppc64le ;;
+    Darwin-arm64) PLAT=osx-arm64 ;;
+    Darwin-x86_64) PLAT=osx-64 ;;
+    *) PLAT= ;;
+esac
 MM=${AUTODIANN_MICROMAMBA:-}
 if [ -n "$ENVS" ] && [ -z "$MM" ]; then
     step "Getting micromamba"
@@ -133,15 +141,8 @@ if [ -n "$ENVS" ] && [ -z "$MM" ]; then
         mkdir -p "$PREFIX/bin" && cp "$REL/bin/micromamba" "$MM"
     fi
     if [ ! -x "$MM" ]; then
-        case "$(uname -s)-$(uname -m)" in
-            Linux-x86_64) plat=linux-64 ;;
-            Linux-aarch64) plat=linux-aarch64 ;;
-            Linux-ppc64le) plat=linux-ppc64le ;;
-            Darwin-arm64) plat=osx-arm64 ;;
-            Darwin-x86_64) plat=osx-64 ;;
-            *) fail "no micromamba for $(uname -s) $(uname -m)" ;;
-        esac
-        url=https://micro.mamba.pm/api/micromamba/$plat/latest
+        [ -n "$PLAT" ] || fail "no micromamba for $(uname -s) $(uname -m)"
+        url=https://micro.mamba.pm/api/micromamba/$PLAT/latest
         mkdir -p "$PREFIX/bin"
         if command -v curl >/dev/null 2>&1; then
             curl -fsSL --retry 3 "$url" -o "$PREFIX/bin/micromamba.tar.bz2"
@@ -165,6 +166,13 @@ for name in $ENVS; do
     spec=$DEST/envs/$name.conda-lock.yml
     [ -f "$spec" ] || spec=$DEST/envs/$name.yml
     [ -f "$spec" ] || fail "no spec for env $name"
+    # Lines marked "skip-on: <platform>" are packages the channels lack for
+    # this platform; the R ones are installed with BiocManager below.
+    if [ -n "$PLAT" ] && grep -q "skip-on:.*\b$PLAT\b" "$spec"; then
+        grep -v "skip-on:.*\b$PLAT\b" "$spec" > "$PREFIX/envs/.$name.$PLAT.yml" \
+            || fail "writing the $PLAT spec for $name failed"
+        spec=$PREFIX/envs/.$name.$PLAT.yml
+    fi
     h=$(hashf "$spec")
     real=$PREFIX/envs/.$name-$h
     link=$PREFIX/envs/$name
@@ -174,10 +182,17 @@ for name in $ENVS; do
         step "Building the $name environment (this can take 10-30 minutes)"
         rm -rf "$real"
         "$MM" create -y -p "$real" -f "$spec" || fail "creating the $name env failed (see the log above)"
-        if [ "$name" = omics ] && [ ! -d "$real/lib/R/library/limpa" ]; then
-            echo "limpa is not in the conda channels; installing it with BiocManager"
-            "$real/bin/Rscript" -e 'BiocManager::install("limpa", update = FALSE, ask = FALSE)' \
-                || warn "installing limpa with BiocManager failed; the Analysis tab needs it"
+        if [ "$name" = omics ]; then
+            # R packages the conda channels lack here (limpa: the Analysis
+            # tab needs it; vsn: VSN normalisation only).
+            for pkg in limpa vsn; do
+                [ -d "$real/lib/R/library/$pkg" ] && continue
+                echo "$pkg is not in the conda channels here; installing it with BiocManager"
+                "$real/bin/Rscript" -e "BiocManager::install('$pkg', update = FALSE, ask = FALSE); \
+                    if (!requireNamespace('$pkg', quietly = TRUE)) quit(status = 1)" \
+                    || warn "installing $pkg with BiocManager failed; $( [ $pkg = limpa ] \
+                        && echo 'the Analysis tab needs it' || echo 'VSN normalisation needs it')"
+            done
         fi
         touch "$real/.adui_complete"
     fi
