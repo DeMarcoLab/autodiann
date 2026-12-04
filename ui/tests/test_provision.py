@@ -28,6 +28,8 @@ import build_server  # noqa: E402
 
 STUB_MAMBA = """#!/bin/bash
 # "create -y -p DIR -f SPEC": a fake env with the files the UI checks for.
+# Like micromamba, refuse a CONDARC that does not exist.
+if [ -n "$CONDARC" ] && [ ! -f "$CONDARC" ]; then echo "no $CONDARC" >&2; exit 1; fi
 if [ "$1" = create ]; then
     while [ $# -gt 0 ]; do [ "$1" = -p ] && d=$2; shift; done
     mkdir -p "$d/bin" "$d/lib/R/library/limpa"

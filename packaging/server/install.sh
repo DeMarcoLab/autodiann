@@ -156,6 +156,8 @@ if [ -n "$ENVS" ] && [ -z "$MM" ]; then
 fi
 export MAMBA_ROOT_PREFIX=$PREFIX/mamba
 export CONDARC=$PREFIX/mamba/.condarc  # ignore the user's conda channels
+# micromamba refuses a CONDARC that does not exist.
+mkdir -p "$MAMBA_ROOT_PREFIX" && touch "$CONDARC" || fail "creating $CONDARC failed"
 
 # -- conda envs ---------------------------------------------------------------
 mkdir -p "$PREFIX/envs"
