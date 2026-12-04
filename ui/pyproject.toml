@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autodiann-ui"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local web UI for running and monitoring autodiann on a Slurm cluster"
 requires-python = ">=3.8"
 dependencies = []
