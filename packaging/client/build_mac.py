@@ -143,17 +143,50 @@ def background(dest):
     return tiff
 
 
-def hdiutil(*args, tries=6):
+def hdiutil(*args, tries=8):
     """hdiutil, retried: right after a detach the image can still be held
-    ("Resource temporarily unavailable" / "Resource busy"), often on CI."""
+    ("Resource temporarily unavailable" / "Resource busy"), often on CI, where
+    XProtect scans new images. Waits up to about 2 minutes in all."""
     for i in range(tries):
         r = subprocess.run(["hdiutil", *args], stdout=subprocess.DEVNULL)
         if r.returncode == 0:
             return
         if i + 1 < tries:
-            print(f"hdiutil {args[0]} failed; retrying in {2 * (i + 1)} s")
-            time.sleep(2 * (i + 1))
+            wait = min(5 * (i + 1), 20)
+            print(f"hdiutil {args[0]} failed; retrying in {wait} s")
+            time.sleep(wait)
     raise subprocess.CalledProcessError(r.returncode, ["hdiutil", *args])
+
+
+def attached_devices(image):
+    """The /dev/disk devices that image is attached as (none once detached)."""
+    r = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True)
+    if r.returncode != 0:
+        return []
+    image = os.path.realpath(image)
+    devs = []
+    for img in plistlib.loads(r.stdout).get("images", []):
+        if os.path.realpath(img.get("image-path", "")) == image:
+            devs += [e["dev-entry"] for e in img.get("system-entities", [])
+                     if "dev-entry" in e]
+    return devs
+
+
+def detach(image, mount):
+    """Detach image (mounted at mount), forcing it if need be, and wait until
+    hdiutil no longer lists it as attached."""
+    for i in range(10):
+        if subprocess.run(["hdiutil", "detach", str(mount), "-quiet"]).returncode == 0:
+            break
+        time.sleep(1)
+    for i in range(10):
+        devs = attached_devices(image)
+        if not devs:
+            return
+        # The whole disk (shortest name, e.g. /dev/disk4, not /dev/disk4s1).
+        subprocess.run(["hdiutil", "detach", min(devs, key=len), "-force", "-quiet"])
+        time.sleep(2)
+    print(f"warning: {image} still looks attached")
 
 
 def make_dmg(stage, dmg, volname, style=True):
@@ -200,15 +233,20 @@ def make_dmg(stage, dmg, volname, style=True):
     except subprocess.TimeoutExpired:
         print("warning: Finder did not answer; the disk image is unstyled")
     finally:
-        for i in range(10):
-            if subprocess.run(["hdiutil", "detach", str(mount), "-quiet"]).returncode == 0:
-                break
-            time.sleep(1)
-        else:
-            subprocess.run(["hdiutil", "detach", str(mount), "-force", "-quiet"])
+        detach(rw, mount)
     dmg.unlink(missing_ok=True)
-    hdiutil("convert", str(rw), "-format", "UDZO", "-imagekey", "zlib-level=9",
-            "-ov", "-o", str(dmg))
+    try:
+        hdiutil("convert", str(rw), "-format", "UDZO", "-imagekey", "zlib-level=9",
+                "-ov", "-o", str(dmg))
+    except subprocess.CalledProcessError:
+        # The styled image stays busy: a working, unstyled image beats no
+        # release (the window layout is cosmetic).
+        print("warning: could not compress the styled disk image; building a plain one")
+        rw.unlink(missing_ok=True)
+        dmg.unlink(missing_ok=True)
+        shutil.rmtree(bgdir, ignore_errors=True)
+        (stage / ".VolumeIcon.icns").unlink(missing_ok=True)
+        return make_dmg(stage, dmg, volname, style=False)
     rw.unlink()
     return styled
 
