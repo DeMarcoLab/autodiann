@@ -49,6 +49,7 @@ OVERRIDES = {
     "OUT_DIR": {"type": "path", "path_kind": "dir", "required": True},
     "INSILICO_LIB_DIR": {"type": "path", "path_kind": "dir", "required": True},
     "USE_MBR": {"type": "enum", "choices": ["", "true", "false"]},
+    "INSTRUMENT": {"type": "enum", "choices": ["auto", "bruker", "thermo", "mzml"]},
     "RERUN_FINAL_ONLY": {"danger": True},
     "RERUN_FROM_SCRATCH": {"danger": True},
     "WHITELIST": {"type": "list"},

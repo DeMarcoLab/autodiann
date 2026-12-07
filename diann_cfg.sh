@@ -1,9 +1,11 @@
 #!/bin/bash
-# diann_cfg.sh — per-step DIA-NN option file (modifications + multiplexing)
+# diann_cfg.sh — per-step DIA-NN option file (modifications, multiplexing,
+# Synchro-PASEF)
 # Sourced by the DIA-NN step scripts after $AUTODIANN_ENV_FILE; not run directly.
 #
 # diann_cfg <step> [library]: write MOD_FLAGS, plus the multiplexing (SILAC /
-# plexDIA) flags when MULTIPLEX=true, to $OUT_DIR/.autodiann_state/diann-<step>.cfg
+# plexDIA) flags when MULTIPLEX=true and --quant-tims-sum for Synchro-PASEF
+# timsTOF data (search steps only), to $OUT_DIR/.autodiann_state/diann-<step>.cfg
 # and set the array DIANN_CFG_ARGS to (--cfg <file>); empty if there is nothing
 # to write. Pass it where MOD_FLAGS would go (DIA-NN applies options in order):
 #   ${DIANN_CFG_ARGS[@]+"${DIANN_CFG_ARGS[@]}"}
@@ -62,6 +64,11 @@ diann_cfg() {
                 echo "--decoy-channel $MULTIPLEX_DECOY_CHANNEL"
             fi
             _cfg_lines "${MULTIPLEX_EXTRA_FLAGS:-}"
+        fi
+        # Synchro-PASEF (Bruker timsTOF): DIA-NN asks for --quant-tims-sum.
+        if [[ "${SYNCHRO_PASEF:-false}" == "true" && -n "$lib" \
+              && "$(cat "$OUT_DIR/.autodiann_state/instrument" 2>/dev/null)" == "bruker" ]]; then
+            echo "--quant-tims-sum"
         fi
     } > "$cfg"
 

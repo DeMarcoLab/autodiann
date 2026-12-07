@@ -155,6 +155,10 @@ fi
 # shellcheck source=/dev/null
 source "$CONF"
 
+# Instrument settings are needed by --validate as well as the job.
+INSTRUMENT="${INSTRUMENT:-auto}"
+SYNCHRO_PASEF="${SYNCHRO_PASEF:-false}"
+
 # USE_INSILICO_FOR_RUNS (older configs) is the inverse of USE_EMPIRICAL_FOR_RUNS,
 # which wins when both are set.
 if [[ -z "${USE_EMPIRICAL_FOR_RUNS:-}" && -n "${USE_INSILICO_FOR_RUNS:-}" ]]; then
@@ -292,6 +296,9 @@ fi
 
 STATE_DIR="$OUT_DIR/.autodiann_state"
 STATUS_FILE="$STATE_DIR/status.json"
+# Instrument family of the analysis ("bruker" or "raw-mzml"), fixed by the
+# first raw file seen when INSTRUMENT=auto (see analysis_family).
+INSTRUMENT_FILE="$STATE_DIR/instrument"
 STATUS_JOB_ID="${SLURM_JOB_ID:-}"
 STATUS_STARTED=""   # when the Slurm job started
 STATUS_STEP=""      # what the pipeline is doing right now
@@ -354,6 +361,7 @@ write_status() {
   "conf": $(json_str "$CONF"),
   "use_empirical": $([[ "${USE_EMPIRICAL_FOR_RUNS:-false}" == "true" ]] && echo true || echo false),
   "out_dir": $(json_str "$OUT_DIR"),
+  "instrument": $(json_str "$(cat "$INSTRUMENT_FILE" 2>/dev/null)"),
   "log": $(json_str "${STATUS_JOB_ID:+$OUT_DIR/autodiann_$STATUS_JOB_ID.log}"),
   "started_at": $(json_str "$STATUS_STARTED"),
   "updated_at": $(json_str "$(now_iso)"),
@@ -395,12 +403,32 @@ set_step() { STATUS_STEP="$1"; write_status running; }
 # --validate
 # ---------------------------------------------------------------------------
 
-# True if raw file $1 has a supported extension and passes WHITELIST/BLACKLIST.
-file_is_valid() {
-    local name
-    name="$(basename "$1")"
-    [[ "$name" =~ \.(raw|mzML|mzml|d)$ ]] || return 1
+# Kind of raw data at path $1: thermo (a .raw file), bruker (a timsTOF .d
+# folder, which holds analysis.tdf), mzml, or unsupported (a .d folder from
+# another vendor, e.g. Agilent, which DIA-NN on Linux cannot read). Prints
+# nothing if $1 is not raw data. Extensions are matched in any case.
+raw_kind() {
+    # Patterns rather than ${b,,}: --validate also runs under Bash 3 (macOS).
+    case "${1##*/}" in
+        *.[dD])
+            if [[ -f "$1/analysis.tdf" ]]; then echo bruker
+            elif [[ -d "$1" ]]; then echo unsupported; fi ;;
+        *.[rR][aA][wW])         [[ -f "$1" ]] && echo thermo ;;
+        *.[mM][zZ][mM][lL])     [[ -f "$1" ]] && echo mzml ;;
+    esac
+    return 0
+}
 
+# Instrument family of raw-data kind $1: bruker, or raw-mzml (.raw and .mzML,
+# which may be mixed). One analysis takes one family: DIA-NN advises against
+# mixing timsTOF with other data, e.g. in one empirical library.
+family_of() {
+    if [[ "$1" == bruker ]]; then echo bruker; else echo raw-mzml; fi
+}
+
+# True if basename $1 passes WHITELIST/BLACKLIST.
+passes_lists() {
+    local name="$1" pat
     if [[ -n "${WHITELIST:-}" ]]; then
         for pat in $WHITELIST; do
             [[ "$name" == *"$pat"* ]] && return 0
@@ -417,11 +445,92 @@ file_is_valid() {
     return 0
 }
 
+# True if raw file $1 is supported raw data and passes WHITELIST/BLACKLIST.
+file_is_valid() {
+    case "$(raw_kind "$1")" in
+        thermo|bruker|mzml) passes_lists "$(basename "$1")" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Candidate raw data under directories $@, NUL-separated: .d folders (not
+# descended into), and .raw / .mzML files, in any case. A Waters .raw is a
+# folder and is not listed.
+find_raw() {
+    find "$@" \( -type d -iname "*.d" -print0 -prune \) \
+        -o \( -type f \( -iname "*.raw" -o -iname "*.mzml" \) -print0 \)
+}
+
 # Deepest existing directory on the path to $1.
 nearest_dir() {
     local d="$1"
     while [[ ! -d "$d" ]]; do d=$(dirname "$d"); done
     echo "$d"
+}
+
+# --validate checks on the raw data in directories $@: how many files each
+# kind, whether they can share one analysis, and settings each kind needs.
+validate_raw_data() {
+    local kind f n_thermo=0 n_bruker=0 n_mzml=0 n_bad=0 n lib settings lib_charge
+    # Each file once even if reached through overlapping RAW_DIR entries;
+    # WHITELIST/BLACKLIST applied.
+    while IFS=$'\t' read -r kind f; do
+        case "$kind" in
+            thermo) n_thermo=$(( n_thermo + 1 )) ;;
+            bruker) n_bruker=$(( n_bruker + 1 )) ;;
+            mzml) n_mzml=$(( n_mzml + 1 )) ;;
+            unsupported) n_bad=$(( n_bad + 1 )) ;;
+        esac
+    done < <( { find_raw "$@" 2>/dev/null || true; } \
+              | while IFS= read -r -d '' f; do
+                    kind=$(raw_kind "$f")
+                    if [[ -n "$kind" ]] && passes_lists "$(basename "$f")"; then
+                        printf '%s\t%s\n' "$kind" "$(readlink -f "$f")"
+                    fi
+                done | sort -u)
+
+    case "$INSTRUMENT" in
+        bruker) n=$n_bruker ;;
+        thermo|mzml) n=$(( n_thermo + n_mzml )) ;;
+        *) n=$(( n_thermo + n_bruker + n_mzml )) ;;
+    esac
+    conf_info raw_files_found "$n"
+    conf_info instruments "thermo .raw: $n_thermo, bruker .d: $n_bruker, mzML: $n_mzml"
+
+    if [[ $n_bad -gt 0 ]]; then
+        conf_warning RAW_DIR "$n_bad .d folder(s) are not Bruker timsTOF data (no analysis.tdf; e.g. Agilent) and are ignored: convert them to .mzML"
+    fi
+    if [[ $n_bruker -gt 0 && $(( n_thermo + n_mzml )) -gt 0 ]]; then
+        case "$INSTRUMENT" in
+            bruker) conf_warning INSTRUMENT "INSTRUMENT=bruker: $(( n_thermo + n_mzml )) .raw/.mzML file(s) in RAW_DIR are ignored" ;;
+            thermo|mzml) conf_warning INSTRUMENT "INSTRUMENT=$INSTRUMENT: $n_bruker Bruker .d folder(s) in RAW_DIR are ignored" ;;
+            *) conf_error RAW_DIR "RAW_DIR holds both Bruker .d ($n_bruker) and .raw/.mzML ($(( n_thermo + n_mzml ))) data; one analysis takes one kind. Split RAW_DIR, or set INSTRUMENT to say which to use" ;;
+        esac
+    fi
+
+    if [[ "$INSTRUMENT" == bruker || ( "$INSTRUMENT" == auto && $n_bruker -gt 0 ) ]]; then
+        lib="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
+        settings="$INSILICO_LIB_DIR/library-predict.settings"
+        if [[ "${GENERATE_INSILICO:-false}" == "true" ]]; then
+            if [[ "${MIN_PR_CHARGE:-1}" -lt 2 ]]; then
+                conf_info library_min_charge "2 (timsTOF; MIN_PR_CHARGE=${MIN_PR_CHARGE:-1} is raised for the in silico library)"
+            fi
+        elif [[ -f "$lib" ]]; then
+            lib_charge=$(sed -n 's/^min_pr_charge=//p' "$settings" 2>/dev/null | tail -n 1) || true
+            if [[ -z "$lib_charge" ]]; then
+                conf_warning INSILICO_LIB_DIR "for timsTOF data DIA-NN advises a predicted library with minimum precursor charge 2; the charge range of $lib is not recorded (set GENERATE_INSILICO=true to make one)"
+            elif [[ "$lib_charge" -lt 2 ]]; then
+                conf_warning INSILICO_LIB_DIR "$lib was generated with minimum precursor charge $lib_charge; for timsTOF data DIA-NN advises 2 (set GENERATE_INSILICO=true, or use another INSILICO_LIB_DIR)"
+            fi
+        fi
+    elif [[ "${SYNCHRO_PASEF:-false}" == "true" ]]; then
+        conf_warning SYNCHRO_PASEF "SYNCHRO_PASEF=true only applies to Bruker timsTOF data"
+    fi
+
+    if [[ ( "$INSTRUMENT" == mzml || ( "$INSTRUMENT" == auto && $n_mzml -gt 0 && $(( n_thermo + n_bruker )) -eq 0 ) ) \
+          && ( -z "${MZ_ERROR:-}" || -z "${MS1_ERROR:-}" ) ]]; then
+        conf_warning MZ_ERROR "converted .mzML files: if parameter optimisation cannot infer the mass accuracies, the run stops and asks for MZ_ERROR and MS1_ERROR (ppm; e.g. 20 and 20 for ZenoTOF, 15 and 15 for timsTOF)"
+    fi
 }
 
 # Checks that need the cluster (paths, Slurm) on top of the value checks in
@@ -473,15 +582,7 @@ validate_config() {
         fi
     done
     if [[ ${#roots[@]} -gt 0 ]]; then
-        # Files the pipeline would use (WHITELIST/BLACKLIST applied, each
-        # file once even if reached through overlapping RAW_DIR entries).
-        n=$( { find "${roots[@]}" \( -type d -name "*.d" -print0 -prune \) \
-                 -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print0 \) \
-                 2>/dev/null || true; } \
-             | while IFS= read -r -d '' f; do
-                   if file_is_valid "$f"; then readlink -f "$f"; fi
-               done | sort -u | wc -l)
-        conf_info raw_files_found "$(( n ))"
+        validate_raw_data "${roots[@]}"
     fi
 
     if [[ -n "$OUT_DIR" ]]; then
@@ -589,6 +690,7 @@ MIN_PR_MZ="${MIN_PR_MZ:-300}"
 MAX_PR_MZ="${MAX_PR_MZ:-1800}"
 MIN_PR_CHARGE="${MIN_PR_CHARGE:-1}"
 MAX_PR_CHARGE="${MAX_PR_CHARGE:-4}"
+LIB_MIN_PR_CHARGE="$MIN_PR_CHARGE"   # raised to 2 for timsTOF (see INIT)
 MIN_FR_MZ="${MIN_FR_MZ:-200}"
 MAX_FR_MZ="${MAX_FR_MZ:-1800}"
 MISSED_CLEAVAGES="${MISSED_CLEAVAGES:-2}"
@@ -717,6 +819,7 @@ MAX_PEP_LEN='$MAX_PEP_LEN'
 MIN_PR_MZ='$MIN_PR_MZ'
 MAX_PR_MZ='$MAX_PR_MZ'
 MIN_PR_CHARGE='$MIN_PR_CHARGE'
+LIB_MIN_PR_CHARGE='$LIB_MIN_PR_CHARGE'
 MAX_PR_CHARGE='$MAX_PR_CHARGE'
 MIN_FR_MZ='$MIN_FR_MZ'
 MAX_FR_MZ='$MAX_FR_MZ'
@@ -728,6 +831,8 @@ SCAN_WINDOW='$SCAN_WINDOW'
 MZ_ERROR='$MZ_ERROR'
 MS1_ERROR='$MS1_ERROR'
 THREADS='$THREADS'
+INSTRUMENT='$INSTRUMENT'
+SYNCHRO_PASEF='$SYNCHRO_PASEF'
 MULTIPLEX='$MULTIPLEX'
 MULTIPLEX_LABEL='$MULTIPLEX_LABEL'
 MULTIPLEX_SITES='$MULTIPLEX_SITES'
@@ -792,6 +897,55 @@ staged_name() {
     fi
 }
 
+# Instrument family of the analysis (bruker or raw-mzml; see family_of):
+# fixed by INSTRUMENT, otherwise by the oldest raw file in scan file $1 (lines:
+# resolved path<TAB>path as found), and recorded in $INSTRUMENT_FILE so that it
+# stays the same for the rest of the run. Prints nothing while INSTRUMENT=auto
+# and no raw file has been seen yet.
+analysis_family() {
+    local fam="" first f
+    case "$INSTRUMENT" in
+        bruker) fam=bruker ;;
+        thermo|mzml) fam=raw-mzml ;;
+        *)
+            fam=$(cat "$INSTRUMENT_FILE" 2>/dev/null || true)
+            if [[ -z "$fam" && -s "$1" ]]; then
+                first=$(cut -f2 "$1" | while IFS= read -r f; do
+                            printf '%s\t%s\n' "$(file_state "$f" | cut -d' ' -f2)" "$f"
+                        done | sort -n -k1,1 | awk -F'\t' 'NR == 1 { print $2 }')
+                fam=$(family_of "$(raw_kind "$first")")
+            fi ;;
+    esac
+    if [[ -n "$fam" && "$fam" != "$(cat "$INSTRUMENT_FILE" 2>/dev/null || true)" ]]; then
+        echo "$fam" > "$INSTRUMENT_FILE"
+    fi
+    echo "$fam"
+}
+
+# Drop from scan file $1 (as for analysis_family) the raw files of the other
+# instrument family, noting them on stderr whenever that set changes.
+keep_family() {
+    local fam n other="$STATE_DIR/other_instrument_files.txt"
+    fam=$(analysis_family "$1")
+    [[ -n "$fam" ]] || return 0
+    awk -F'\t' -v fam="$fam" -v drop="$1.other" '
+        { f = (tolower($2) ~ /\.d$/) ? "bruker" : "raw-mzml"
+          if (f == fam) print; else print $2 > drop }' "$1" > "$1.keep"
+    mv -f "$1.keep" "$1"
+    if [[ ! -s "$1.other" ]]; then
+        rm -f "$1.other" "$other"
+    elif cmp -s "$1.other" "$other"; then
+        rm -f "$1.other"
+    else
+        n=$(wc -l < "$1.other")
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: ignoring $(( n )) raw file(s) that are" \
+             "not $([[ "$fam" == bruker ]] && echo "Bruker .d" || echo ".raw/.mzML") data, like the" \
+             "rest of this analysis (one analysis takes Bruker .d or .raw/.mzML, not both;" \
+             "INSTRUMENT=$INSTRUMENT); list: $other" >&2
+        mv -f "$1.other" "$other"
+    fi
+}
+
 # Emit one path per valid raw file found across all RAW_DIRS.
 #
 # DIA-NN keys report run names (and, before 2.x, .quant files) on the basename
@@ -800,8 +954,10 @@ staged_name() {
 # are emitted as disambiguated paths under $STAGE_DIR instead of their real
 # paths; those paths hold a copy of the raw file only while a DIA-NN step is
 # using it (see stage_in / stage_out — symlinks are not an option, as DIA-NN's
-# Thermo reader cannot open .raw files through them). Files with a unique basename are emitted unchanged, so single-directory runs (and
-# existing state files) are unaffected.
+# Thermo reader cannot open .raw files through them). Files with a unique
+# basename are emitted unchanged, so single-directory runs (and existing state
+# files) are unaffected. Only files of the analysis's instrument family are
+# emitted (keep_family).
 get_valid_files() {
     local -a roots=() dupes=()
     local d f name flag scan ambiguous n_dupes=0
@@ -819,10 +975,9 @@ get_valid_files() {
     while IFS= read -r -d '' f; do
         file_is_valid "$f" || continue
         printf '%s\t%s\n' "$(readlink -f "$f" 2>/dev/null || echo "$f")" "$f"
-    done < <(find "${roots[@]}" \
-        \( -type d -name "*.d" -print0 -prune \) \
-        -o \( -type f \( -name "*.raw" -o -name "*.mzML" -o -name "*.mzml" \) -print0 \) \
-    | sort -z) | sort -u -t"$(printf '\t')" -k1,1 > "$scan"
+    done < <(find_raw "${roots[@]}" | sort -z) | sort -u -t"$(printf '\t')" -k1,1 > "$scan"
+
+    keep_family "$scan"
 
     # Mark each file U (basename unique across all raw dirs) or D (duplicated).
     while IFS="$(printf '\t')" read -r flag f; do
@@ -885,6 +1040,18 @@ source_of() {
     echo "${src:-$1}"
 }
 
+# "<size> <mtime>" of raw file $1, which a copy made with preserved timestamps
+# shares (its ctime differs, so file_state cannot be used); for a Bruker .d
+# folder, the total size and newest mtime of the files inside.
+copy_sig() {
+    if [[ -d "$1" ]]; then
+        find -L "$1" -type f -printf '%s %T@\n' | awk '
+            { s += $1; t = int($2); if (t > m) m = t } END { print s + 0, m + 0 }'
+    else
+        stat -Lc '%s %Y' "$1"
+    fi
+}
+
 # Materialise the staged entries of file list $1 as copies of their sources.
 # A copy whose size and mtime already match its source is kept. Copies go via
 # a temp name so an interrupted copy never looks complete. If a copy cannot be
@@ -899,15 +1066,16 @@ stage_in() {
             log "ERROR: staged file $f has no source in $STAGE_MAP." >&2
             exit 1
         fi
-        if [[ -f "$f" && ! -L "$f" \
-              && "$(stat -c '%s %Y' "$f")" == "$(stat -Lc '%s %Y' "$src" 2>/dev/null)" ]]; then
+        if [[ -e "$f" && ! -L "$f" \
+              && "$(copy_sig "$f")" == "$(copy_sig "$src" 2>/dev/null)" ]]; then
             continue
         fi
-        rm -f "$f"
+        rm -rf "$f"
         tmp="$f.partial"
-        # Keep the source's mtime so the copy is indistinguishable across steps.
-        if ! cp --preserve=timestamps "$src" "$tmp" || ! mv -f "$tmp" "$f"; then
-            rm -f "$tmp"
+        rm -rf "$tmp"
+        # Keep the source's mtimes so the copy is indistinguishable across steps.
+        if ! cp -R --preserve=timestamps "$src" "$tmp" || ! mv -f "$tmp" "$f"; then
+            rm -rf "$tmp"
             log "ERROR: could not copy $src to $f (disk full or source unreadable?)." \
                 "Free space under $STAGE_DIR, or rename the raw files so basenames are" \
                 "unique across RAW_DIR, then restart." >&2
@@ -920,7 +1088,7 @@ stage_in() {
 stage_out() {
     local f
     while IFS= read -r f; do
-        [[ "$f" == "$STAGE_DIR/"* ]] && rm -f "$f" "$f.partial"
+        [[ "$f" == "$STAGE_DIR/"?* ]] && rm -rf "$f" "$f.partial"
     done < "$1"
     return 0
 }
@@ -929,7 +1097,7 @@ stage_out() {
 # older versions). Keeps $STAGE_MAP, which lives outside $STAGE_DIR.
 clear_staged_copies() {
     [[ -d "$STAGE_DIR" ]] && find "$STAGE_DIR" -mindepth 1 -maxdepth 1 \
-        \( -type f -o -type l \) -delete
+        \( -type f -o -type l -o -type d \) -exec rm -rf {} +
     return 0
 }
 
@@ -1119,6 +1287,25 @@ resolve_lib_for_runs() {
 
 # Next phase once search parameters are known: WAITING_FOR_EMP to build the
 # empirical library, or straight to PROCESSING with the in silico library.
+# After parameter optimisation: warn if SCAN_WINDOW or MZ_ERROR could not be
+# inferred. For .mzML files stop instead: converted files carry no instrument
+# settings for DIA-NN to fall back on, so searching on with blank values is
+# unsafe.
+check_opt_params() {
+    [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]] || return 0
+    log "WARNING: could not parse parameters from opt log." \
+        "Check $STATE_DIR/opt_params.log for 'Averaged recommended settings'." \
+        "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
+    if [[ -z "$MZ_ERROR" ]] && ! grep -qviE '\.mzml$' "$OPT_FILE_LIST"; then
+        log "ERROR: these are .mzML files, which carry no instrument settings for" \
+            "DIA-NN to fall back on. Set MZ_ERROR and MS1_ERROR (ppm; e.g. 20 and 20" \
+            "for ZenoTOF, 10 and 10 for Orbitrap, 15 and 15 for timsTOF) in the config," \
+            "and SCAN_WINDOW if known, then restart." >&2
+        set_phase "WAITING_FOR_PARAMS"
+        exit 1
+    fi
+}
+
 set_phase_after_params() {
     if [[ "$USE_EMPIRICAL_FOR_RUNS" == "true" ]]; then
         set_phase "WAITING_FOR_EMP"
@@ -1209,10 +1396,14 @@ log_interim_result() {
     case "$1" in
         idle)      log "Interim report updated by job $j: $OUT_DIR/interim/report.parquet ($(cat "$INTERIM_N_FILE" 2>/dev/null) files)"
                    # A later success supersedes an earlier interim failure.
-                   [[ "$STATUS_WARNING" == *"interim report job"* ]] && STATUS_WARNING="" ;;
+                   if [[ "$STATUS_WARNING" == *"interim report job"* ]]; then
+                       STATUS_WARNING=""
+                   fi ;;
         failed)    log "WARNING: interim report job $j failed; per-run processing continues (log: $INTERIM_LOG_DIR/interim_$j.log)" ;;
         cancelled) log "Interim report job $j was cancelled" ;;
     esac
+    # Never fail: the caller runs under set -e.
+    return 0
 }
 
 # Queue an interim report job for the $1 runs processed so far.
@@ -1273,12 +1464,15 @@ cancel_interim() {
     return 0
 }
 
-# Files $@ oldest first by the raw file's modification time, so a backlog is
-# searched in acquisition order and interim reports grow in that order.
+# Files $@ oldest first by the raw file's last change (for a Bruker .d, that
+# of the newest file inside it), so a backlog is searched in acquisition order
+# and interim reports grow in that order.
 oldest_first() {
-    local f
+    local f t
     for f in "$@"; do
-        printf '%s\t%s\n' "$(stat -Lc %Y "$(source_of "$f")" 2>/dev/null || echo 0)" "$f"
+        t=$(file_state "$(source_of "$f")") || t=""
+        t=${t#* }
+        printf '%s\t%s\n' "${t:-0}" "$f"
     done | sort -s -n -k1,1 | cut -f2-
 }
 
@@ -1355,6 +1549,9 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
     rm -rf "$STAGE_DIR"
     rm -f "$STAGE_MAP"
 
+    # Instrument family, fixed by the first raw file seen — decided afresh
+    rm -f "$INSTRUMENT_FILE" "$STATE_DIR/other_instrument_files.txt"
+
     # Tracking lists and phase — resets state machine to INIT
     > "$PREPROCESS_LIST"
     > "$PROCESSED_LIST"
@@ -1415,7 +1612,28 @@ fi
 # ---- INIT ------------------------------------------------------------------
 
 if [[ "$(get_phase)" == "INIT" ]]; then
+    # Decide the instrument family from the raw files already present (a
+    # scan records it in $INSTRUMENT_FILE), for the library settings below.
+    get_valid_files > /dev/null
+    _family=$(cat "$INSTRUMENT_FILE" 2>/dev/null || true)
+    log "Instrument: ${_family:-not known yet (no raw files)} (INSTRUMENT=$INSTRUMENT)"
+    if [[ "$_family" == "bruker" && "$SYNCHRO_PASEF" == "true" ]]; then
+        log "Synchro-PASEF: searching with --quant-tims-sum"
+    fi
+
     if [[ "$GENERATE_INSILICO" == "true" ]]; then
+        # DIA-NN: always use minimum precursor charge 2 in predicted libraries
+        # for timsTOF data.
+        if [[ "$_family" == "bruker" && "$MIN_PR_CHARGE" -lt 2 ]]; then
+            LIB_MIN_PR_CHARGE=2
+            log "timsTOF data: generating the in silico library with minimum precursor" \
+                "charge 2 (MIN_PR_CHARGE=$MIN_PR_CHARGE), as DIA-NN advises."
+        elif [[ -z "$_family" && "$MIN_PR_CHARGE" -lt 2 ]]; then
+            log "WARNING: no raw files yet, so the instrument is not known; the in silico" \
+                "library uses MIN_PR_CHARGE=$MIN_PR_CHARGE. For timsTOF data set INSTRUMENT=bruker" \
+                "(the library then uses minimum charge 2)."
+        fi
+        write_env_file
         log "Running in silico library generation..."
         set_step "Generating in silico library"
         bash "$SCRIPT_DIR/gen_insilico.sh"
@@ -1426,6 +1644,13 @@ if [[ "$(get_phase)" == "INIT" ]]; then
             exit 1
         fi
         log "Using existing in silico library: $PREDICTED_LIB"
+        if [[ "$_family" == "bruker" ]]; then
+            _lib_charge=$(sed -n 's/^min_pr_charge=//p' "$INSILICO_LIB_DIR/library-predict.settings" 2>/dev/null | tail -n 1) || true
+            if [[ -z "$_lib_charge" || "$_lib_charge" -lt 2 ]]; then
+                log "WARNING: timsTOF data, but the in silico library's minimum precursor charge" \
+                    "is ${_lib_charge:-not recorded}; DIA-NN advises 2 (GENERATE_INSILICO=true makes one)."
+            fi
+        fi
     fi
 
     # Skip parameter optimisation if both values are already set in config.
@@ -1476,11 +1701,7 @@ while true; do
             stage_out "$OPT_FILE_LIST"
             warn_failed_loads "$STATE_DIR/opt_params.log"
             infer_params_from_log
-            if [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]]; then
-                log "WARNING: could not parse parameters from opt log." \
-                    "Check $STATE_DIR/opt_params.log for 'Averaged recommended settings'." \
-                    "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
-            fi
+            check_opt_params
             write_env_file
             send_notify opt_done
             set_phase_after_params
@@ -1505,10 +1726,7 @@ while true; do
         stage_out "$OPT_FILE_LIST"
         warn_failed_loads "$STATE_DIR/opt_params.log"
         infer_params_from_log
-        if [[ -z "$SCAN_WINDOW" || -z "$MZ_ERROR" ]]; then
-            log "WARNING: could not parse parameters from opt log." \
-                "Set SCAN_WINDOW and MZ_ERROR manually in config to proceed."
-        fi
+        check_opt_params
         write_env_file
         send_notify opt_done
         set_phase_after_params

@@ -303,20 +303,28 @@ const KIND_NAMES = { run: ["run", "runs"], protein: ["protein group", "protein g
 const kindName = (k, n) => (KIND_NAMES[k] || [k, `${k}s`])[n === 1 ? 0 : 1];
 
 // The selected runs and protein groups of a workspace, shared by its plots
-// and tables. Items: [id, label or null]. from: the node picked from.
+// and tables. Items: [id, label or null]. from: the node picked from, or
+// {node, what} (what: the plot or table); src[kind]: every place picked from.
 function makePick() {
   const sel = { run: new Map(), protein: new Map() };
+  const src = { run: new Map(), protein: new Map() };
   const subs = new Set();
   const fire = () => [...subs].forEach((f) => f());
+  const noteFrom = (k, from) => {
+    if (!from) return;
+    const f = typeof from === "string" ? { node: from } : from;
+    pick.from = f.node;
+    src[k].set(`${f.node}|${f.what || ""}`, f);
+  };
   const set = (k, items, from, keep) => {
     if (!sel[k]) return;
-    if (!keep) sel[k].clear();
+    if (!keep) { sel[k].clear(); src[k].clear(); }
     for (const [id, label] of items) sel[k].set(String(id), label || null);
-    if (from) pick.from = from;
+    noteFrom(k, from);
     fire();
   };
   const pick = {
-    sel, from: null,
+    sel, src, from: null,
     has: (k, id) => !!sel[k] && sel[k].has(String(id)),
     count: (k) => (sel[k] ? sel[k].size : 0),
     replace: (k, items, from) => set(k, items, from, false),
@@ -326,10 +334,10 @@ function makePick() {
       const on = items.every(([id]) => sel[k].has(String(id)));
       if (on) items.forEach(([id]) => sel[k].delete(String(id)));
       else items.forEach(([id, label]) => sel[k].set(String(id), label || null));
-      if (from) pick.from = from;
+      if (!sel[k].size) src[k].clear(); else noteFrom(k, from);
       fire();
     },
-    clear(k) { (k ? [k] : Object.keys(sel)).forEach((x) => sel[x] && sel[x].clear()); fire(); },
+    clear(k) { (k ? [k] : Object.keys(sel)).forEach((x) => { if (sel[x]) { sel[x].clear(); src[x].clear(); } }); fire(); },
     refresh: fire,
     on(fn) { subs.add(fn); return () => subs.delete(fn); },
   };
@@ -674,6 +682,8 @@ function normNode(n, CAT) {
   for (const f of (s ? s.fields : [])) params[f.key] = f.key in given ? given[f.key] : clone(f.default);
   const out = { step: n.step, parent: n.parent || null, params, skip: !!n.skip };
   if (n.label) out.label = n.label;
+  // What was picked in plots and tables to set this step (see recordPick).
+  if (Array.isArray(n.picks) && n.picks.length) out.picks = clone(n.picks);
   return out;
 }
 
@@ -823,7 +833,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const out = new Set();
     for (const id of Object.keys(st.config.nodes)) {
       const n = st.config.nodes[id], o = sv && sv.nodes[id];
-      if (!o || stable({ ...n, label: null }) !== stable({ ...o, label: null })) out.add(id);
+      if (!o || stable({ ...n, label: null, picks: null }) !== stable({ ...o, label: null, picks: null })) out.add(id);
     }
     return out;
   }
@@ -1939,6 +1949,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         h("div", { class: "row" }, h("h2", { style: "margin:0" }, s.title), nodeBadge(state)),
         h("span", { class: "muted small mono", title: "Node id" }, id)),
       n.label ? h("div", { class: "small", style: "margin-bottom:4px" }, h("b", {}, "Branch: "), n.label) : null,
+      picksBlock(id),
       s.desc ? h("div", { class: "muted small", style: "margin-bottom:10px" }, s.desc) : null,
       n.missing.length ? h("div", { class: "callout bad small" }, `Needs ${n.missing.map((x) => artTitle(CAT, x)).join(", ")} above it in this branch.`) : null,
       n.na ? h("div", { class: "callout info small" }, "Applies to multiplexed (SILAC / plexDIA) reports only; this report is label-free.") : null,
@@ -2111,7 +2122,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const items = m.plots.map((x) => ({ url: fileUrl(`${dir}/${x.file}`, v), title: x.title, caption: x.caption, info: x.info, file: x.file,
       hits: x.hits ? fileUrl(`${dir}/${x.hits}`, v) : null, node: id }));
     const big = (i) => lightbox(items, i, lightboxCtl());
-    const tableOpts = (x) => (x.item ? { item: x.item, pick: st.pick, from: id, bar: pickBar } : {});
+    const tableOpts = (x) => (x.item ? { item: x.item, pick: st.pick, from: { node: id, what: `table ${x.title || x.file}` }, bar: pickBar } : {});
     const skipped = (rec.summary || {}).skipped_plots || [];
     return h("div", { style: nodeState(id) === "current" ? "" : "opacity:.85" },
       summaryBlock(rec.summary),
@@ -2147,7 +2158,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   }
 
   // -- selections: runs and protein groups picked in plots and tables ---------------------
-  const plotCtl = (it, onEnlarge) => ({ pick: st.pick, from: it.node, onAxis: (a) => openAxisTable(it.node, a), onEnlarge });
+  const plotCtl = (it, onEnlarge) => ({ pick: st.pick, from: { node: it.node, what: `plot ${it.title || it.file}` }, onAxis: (a) => openAxisTable(it.node, a), onEnlarge });
   const lightboxCtl = () => ({ figure: (it, img) => hitFigure(img, it.hits, plotCtl(it, null)), bar: pickBar });
 
   // A plot axis's table (PCA loadings), sorted by that axis.
@@ -2156,7 +2167,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     if (!rec) return;
     const meta = ((rec.manifest || {}).tables || []).find((t) => t.file === axis.table) || { title: axis.table };
     showTable(`${meta.title}: ${axis.title}`, `${nodeDir(ss)}/${axis.table}`, rec.finished, dl && dl.start,
-      { ...(meta.item ? { item: meta.item, pick: st.pick, from: id, bar: pickBar } : {}), sortAbs: axis.column });
+      { ...(meta.item ? { item: meta.item, pick: st.pick, from: { node: id, what: `table ${meta.title}, by ${axis.title}` }, bar: pickBar } : {}), sortAbs: axis.column });
   }
 
   const pickFrom = () => {
@@ -2218,17 +2229,33 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       h("button", { class: "small link", onclick: () => st.pick.clear(k) }, "Clear"));
   }
 
+  // The record of a selection put on the step it sets (node.picks): what was
+  // picked, from which plots and tables, and how. A fork copies its steps'
+  // records, so a branch's chain is the records of its steps from the top.
+  function pickRecord(kind, mode, ids, extra) {
+    const names = {};
+    for (const id of ids) { const l = st.pick.sel[kind].get(id); if (l && l !== id) names[id] = l; }
+    const from = [...st.pick.src[kind].values()].map((f) => {
+      const t = tree().T[f.node];
+      return { node: f.node, what: f.what || "", step: t ? (CAT[t.step] || {}).title || t.step : "", branch: t ? branchName(f.node) : "" };
+    });
+    return { kind, mode, n: ids.length, ids, ...(Object.keys(names).length ? { names } : {}), from,
+      at: new Date().toISOString(), where: st.pickWhere === "fork" ? "new branch" : "in place", ...(extra || {}) };
+  }
+
   // Put params on node id (in place, or on a copy of it and the steps below).
-  function applyTo(id, params, label, extra) {
+  function applyTo(id, params, label, extra, rec) {
     let target = id;
     if (st.pickWhere === "fork") {
       target = forkNode(id, true, params);
       st.config.nodes[target].label = label;
+      if (rec) rec.forked_from = id;
     } else Object.assign(st.config.nodes[id].params, params);
     Object.assign(st.config.nodes[target], extra || {});
-    finishPick(target, label);
+    finishPick(target, label, rec);
   }
-  function finishPick(target, label) {
+  function finishPick(target, label, rec) {
+    if (rec) { const n = st.config.nodes[target]; n.picks = [...(n.picks || []), { ...rec, label }]; }
     st.pick.clear();
     structureChanged(target);
     focusNode(target);
@@ -2267,7 +2294,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const n = runs.length - unknown.length;
     if (!n) { toast("None of these runs is in the samples table", "bad"); return; }
     if (unknown.length) toast(`Not in the samples table: ${unknown.slice(0, 3).join(", ")}${unknown.length > 3 ? "…" : ""}`, "warn");
-    applyTo(sid, params, mode === "exclude" ? `Without ${n} run${n === 1 ? "" : "s"}` : `Only ${n} run${n === 1 ? "" : "s"}`);
+    applyTo(sid, params, mode === "exclude" ? `Without ${n} run${n === 1 ? "" : "s"}` : `Only ${n} run${n === 1 ? "" : "s"}`, null,
+      pickRecord("run", mode, runs.filter((r) => !unknown.includes(r)), unknown.length ? { not_found: unknown } : null));
   }
 
   // Put a new step stepId below node under, in this branch (the steps below
@@ -2298,6 +2326,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const ids = [...st.pick.sel.protein.keys()];
     const n = ids.length;
     const label = `${mode === "exclude" ? "Without" : "Only"} ${n} protein group${n === 1 ? "" : "s"}${before ? " (data)" : ""}`;
+    const rec = pickRecord("protein", mode, ids, { stage: before ? "before quantification / DE fit" : "after quantification / DE fit" });
     const paramsFor = (p, skipped) => {
       const sel = new Set(ids);
       const out = mode === "exclude"
@@ -2309,7 +2338,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     };
     const go = (id) => {
       const node = st.config.nodes[id];
-      applyTo(id, paramsFor(node.params, node.skip), label, { skip: false });
+      applyTo(id, paramsFor(node.params, node.skip), label, { skip: false }, rec);
     };
     for (let a = from; a; a = tree().T[a].parent) if (st.config.nodes[a].step === stepId) return go(a);
     if (before) {
@@ -2320,7 +2349,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         if (at) break;
       }
       if (!at) { toast("No contaminant or precursor filter step above this plot to add the removal below", "bad"); return; }
-      finishPick(insertStep("protein_select", at, from, { drop_proteins: [], only_proteins: [], ...paramsFor({}, false) }, label), label);
+      finishPick(insertStep("protein_select", at, from, { drop_proteins: [], only_proteins: [], ...paramsFor({}, false) }, label), label, rec);
       return;
     }
     const below = subtree(from).filter((x) => st.config.nodes[x].step === "feature_cut");
@@ -2333,8 +2362,35 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     }
     // No feature cut in this branch: add one below the plot's step.
     finishPick(insertStep("feature_cut", from, null,
-      { feature_cut_mode: "none", drop_proteins: [], only_proteins: [], ...paramsFor({}, false) }, label), label);
+      { feature_cut_mode: "none", drop_proteins: [], only_proteins: [], ...paramsFor({}, false) }, label), label, rec);
   }
+  // The selections that set this branch: the records (node.picks) of this
+  // step and the steps above it, top first.
+  function picksBlock(id) {
+    const chain = [];
+    const up = [];
+    for (let a = id; a; a = tree().T[a] && tree().T[a].parent) up.unshift(a);
+    for (const a of up) for (const r of st.config.nodes[a].picks || []) chain.push([a, r]);
+    if (!chain.length) return null;
+    const link = (x, text) => (tree().T[x] ? h("button", { class: "link small", title: "Show this step", onclick: () => select(x) }, text) : h("span", { class: "muted" }, `${text} (deleted)`));
+    const verb = (r) => `${r.mode === "exclude" ? "Excluded" : "Kept only"} ${r.n} ${kindName(r.kind, r.n)}`;
+    return h("details", { class: "small", style: "margin-bottom:8px" },
+      h("summary", {}, h("b", {}, `Selections in this branch (${chain.length})`),
+        h("span", { class: "muted" }, ` · ${chain.map(([, r]) => r.label || verb(r)).join(" → ")}`)),
+      h("ol", { style: "margin:6px 0 0; padding-left:20px" }, chain.map(([a, r]) => h("li", { style: "margin-bottom:6px" },
+        h("div", {}, h("b", {}, verb(r)), r.stage ? ` (${r.stage})` : "", " in ",
+          link(a, `${(CAT[st.config.nodes[a].step] || {}).title || st.config.nodes[a].step} ${a}`),
+          r.where === "new branch" ? [" · new branch", r.forked_from ? [" from ", link(r.forked_from, r.forked_from)] : null] : " · changed in place",
+          r.at ? h("span", { class: "muted" }, ` · ${fmtTime(r.at)}`) : null),
+        h("div", { class: "muted" }, "Picked in ", (r.from && r.from.length ? r.from : [{}]).map((f, i) => [i ? "; " : "",
+          f.node ? [f.what || "results", " of ", link(f.node, `${f.step || ""} ${f.node}`.trim()), f.branch ? ` (${f.branch})` : ""] : "an unrecorded place"])),
+        r.not_found && r.not_found.length ? h("div", { class: "muted" }, `Not in the samples table, so left as they were: ${r.not_found.join(", ")}`) : null,
+        h("details", {}, h("summary", { class: "muted" }, `The ${kindName(r.kind, 2)}`),
+          h("div", { class: "mono", style: "max-height:160px; overflow:auto; white-space:pre-wrap" },
+            r.ids.map((x) => (r.names && r.names[x] ? `${x} (${r.names[x]})` : x)).join("\n")),
+          h("button", { class: "small link", onclick: () => navigator.clipboard.writeText(r.ids.join("\n")).then(() => toast(`Copied ${r.ids.length}`), () => toast("Could not copy", "bad")) }, "Copy"))))));
+  }
+
   // The label of a node's branch (its own or the nearest labelled ancestor's).
   const branchName = (id) => { for (let a = id; a; a = tree().T[a].parent) if (st.config.nodes[a].label) return st.config.nodes[a].label; return ""; };
 

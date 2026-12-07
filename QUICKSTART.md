@@ -21,6 +21,7 @@ cd /path/to/analysis/directory
 ```
 FASTA, RAW_DIR, OUT_DIR, INSILICO_LIB_DIR, GENERATE_INSILICO, WHITELIST/BLACKLIST, PARAM_OPT_MIN_FILES, TOTAL_FILES_EXPECTED, NOTIFY_EMAIL
 ```
+Raw data can be Thermo `.raw`, Bruker timsTOF `.d`, or `.mzML` converted from other instruments (Sciex, Waters, Agilent), one kind per analysis; see "Supported instruments" in README.md. For timsTOF, set `INSTRUMENT=bruker` (and `SYNCHRO_PASEF=true` for Synchro-PASEF data).
 For SILAC / multi-channel labelled samples, also set `MULTIPLEX=true` and check `MULTIPLEX_CHANNELS` and `MULTIPLEX_NORM` (see "Multiplexing" below and "Multiplexed / SILAC experiments" in README.md).
 
 4. From autodiann.conf directory, run:
@@ -103,9 +104,16 @@ A raw file is considered stable only when it is non-empty and nothing about it â
 | `FASTA` | Primary proteome FASTA |
 | `EXTRA_FASTAS` | Additional FASTAs (e.g. contaminant database); space-separated. Current default: `0602_Universal_Contaminants.fasta` (381 entries, accessions prefixed `Cont_`) |
 | `CONT_QUANT_EXCLUDE` | Contaminant accession prefix excluded from quantitation, passed to `--cont-quant-exclude`. Must match the prefix in `EXTRA_FASTAS`: `Cont_` for `0602_Universal_Contaminants.fasta`, `cRAP-` for the older camprotR cRAP database |
-| `RAW_DIR` | Directory watched for incoming raw files. One or more, space-separated; each is searched recursively. Files sharing a basename across directories are processed under disambiguated names (see "Multiple raw directories" in README.md) |
+| `RAW_DIR` | Directory watched for incoming raw files (Thermo `.raw`, Bruker timsTOF `.d`, or `.mzML`). One or more, space-separated; each is searched recursively. Files sharing a basename across directories are processed under disambiguated names (see "Multiple raw directories" in README.md) |
 | `OUT_DIR` | Output directory for this analysis |
 | `INSILICO_LIB_DIR` | Directory containing (or to receive) the in silico library |
+
+### Instrument
+
+| Parameter | Default | Description |
+|---|---|---|
+| `INSTRUMENT` | `auto` | `bruker` (timsTOF `.d`), `thermo` or `mzml` (`.raw`/`.mzML`), or `auto` to decide by the first raw file found. One kind per analysis; for `bruker` the in silico library uses minimum precursor charge 2 |
+| `SYNCHRO_PASEF` | `false` | Bruker Synchro-PASEF data: search with `--quant-tims-sum` |
 
 ### Pipeline mode flags
 

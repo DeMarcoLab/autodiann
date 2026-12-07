@@ -49,7 +49,7 @@ diann-linux \
     --max-pep-len "$MAX_PEP_LEN" \
     --min-pr-mz "$MIN_PR_MZ" \
     --max-pr-mz "$MAX_PR_MZ" \
-    --min-pr-charge "$MIN_PR_CHARGE" \
+    --min-pr-charge "${LIB_MIN_PR_CHARGE:-$MIN_PR_CHARGE}" \
     --max-pr-charge "$MAX_PR_CHARGE" \
     --min-fr-mz "$MIN_FR_MZ" \
     --max-fr-mz "$MAX_FR_MZ" \
@@ -58,6 +58,15 @@ diann-linux \
     --out-lib "$INSILICO_LIB_DIR/library-predict.parquet" \
     --gen-spec-lib \
     ${DIANN_CFG_ARGS[@]+"${DIANN_CFG_ARGS[@]}"}
+
+# Record the settings that decide whether this library suits an instrument
+# (autodiann checks the charge range for timsTOF data).
+{
+    echo "# Written by gen_insilico.sh on $(date '+%Y-%m-%dT%H:%M:%S%z')"
+    echo "min_pr_charge=${LIB_MIN_PR_CHARGE:-$MIN_PR_CHARGE}"
+    echo "max_pr_charge=$MAX_PR_CHARGE"
+    echo "instrument=$(cat "$OUT_DIR/.autodiann_state/instrument" 2>/dev/null || echo "${INSTRUMENT:-auto}")"
+} > "$INSILICO_LIB_DIR/library-predict.settings"
 
 # Explicit exit: prevents bash from reading this script file again after the
 # long DIA-NN call, which can fail with ESTALE ("Stale file handle") if the

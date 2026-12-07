@@ -3,6 +3,10 @@
 #
 # A file is considered stable when its size is unchanged between two consecutive
 # polls and its mtime is at least FILE_STABLE_SECS old (autodiann's earlier criterion).
+# A folder named *.d (Bruker timsTOF, or Agilent) is one acquisition: it is
+# judged by the total size and newest mtime of the files inside, and copied as
+# a whole under a temporary name, then renamed, so it never appears half-copied.
+# Other folders are not copied.
 #
 # Usage:
 #   bash autooffload.sh <dest>           # copies stable files from cwd to <dest>
@@ -67,28 +71,54 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 # Stability check
 # ---------------------------------------------------------------------------
 
+# "<size> <mtime>" of file $1, or for a .d folder the total size and newest
+# mtime of the files inside it.
+item_state() {
+    if [[ -d "$1" ]]; then
+        find "$1" -type f -printf '%s %T@\n' 2>/dev/null | awk '
+            { s += $1; t = int($2); if (t > m) m = t } END { print s + 0, m + 0 }'
+    else
+        stat -c '%s %Y' "$1" 2>/dev/null
+    fi
+}
+
 get_stable_files() {
-    local now f size mtime age prev_size
+    local now f state size mtime age prev
     now=$(date +%s)
     local tmp
     tmp=$(mktemp "$STATE_DIR/.snapshot.XXXXXX")
 
     while IFS= read -r -d '' f; do
-        size=$(stat -c %s "$f" 2>/dev/null) || continue
+        state=$(item_state "$f") && [[ -n "$state" ]] || continue
+        read -r size mtime <<<"$state"
         [[ $size -gt 0 ]] || continue
-        mtime=$(stat -c %Y "$f" 2>/dev/null) || continue
         age=$(( now - mtime ))
 
-        printf '%s\t%s\n' "$f" "$size" >> "$tmp"
+        printf '%s\t%s\n' "$f" "$state" >> "$tmp"
 
-        prev_size=$(awk -F'\t' -v p="$f" '$1==p{print $2}' "$SIZE_SNAPSHOT")
+        prev=$(awk -F'\t' -v p="$f" '$1==p{print $2}' "$SIZE_SNAPSHOT")
 
-        if [[ "$size" == "$prev_size" && $age -ge $FILE_STABLE_SECS ]]; then
+        if [[ "$state" == "$prev" && $age -ge $FILE_STABLE_SECS ]]; then
             echo "$f"
         fi
-    done < <(find "$SRC" -maxdepth 1 -type f -print0 | sort -z)
+    done < <(find "$SRC" -mindepth 1 -maxdepth 1 \( -type f -o -type d -name '*.d' \) -print0 | sort -z)
 
     mv "$tmp" "$SIZE_SNAPSHOT"
+}
+
+# Copy file or .d folder $1 into DEST. A folder goes to a hidden temporary
+# name first and is renamed when complete (rsync does the same for files).
+copy_item() {
+    local f="$1" name part
+    name=$(basename "$f")
+    if [[ -d "$f" ]]; then
+        part="$DEST/.$name.partial"
+        rsync -a --partial "$f/" "$part/" || return 1
+        rm -rf "${DEST:?}/$name"
+        mv "$part" "$DEST/$name"
+    else
+        rsync -a --partial "$f" "$DEST/"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -106,11 +136,11 @@ while true; do
     for f in "${stable[@]}"; do
         grep -qxF "$f" "$COPIED_LIST" && continue
         log "Copying $(basename "$f") ..."
-        if rsync -a --partial "$f" "$DEST/"; then
+        if copy_item "$f"; then
             echo "$f" >> "$COPIED_LIST"
             log "Done: $(basename "$f")"
         else
-            log "WARNING: rsync failed for $(basename "$f") — will retry next poll."
+            log "WARNING: copy failed for $(basename "$f") — will retry next poll."
         fi
     done
 

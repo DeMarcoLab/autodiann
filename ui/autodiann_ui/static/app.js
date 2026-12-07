@@ -1041,6 +1041,8 @@ function validationSummary(v, fields, output) {
     v.ok && !(v.warnings || []).length ? h("div", { class: "callout ok" }, "No problems found.") : null,
     h("div", { class: "muted small" },
       info.raw_files_found !== undefined ? h("div", {}, `Raw files found so far (after WHITELIST/BLACKLIST): ${info.raw_files_found}`) : null,
+      info.instruments ? h("div", {}, `By kind: ${info.instruments}`) : null,
+      info.library_min_charge ? h("div", {}, `In silico library minimum charge: ${info.library_min_charge}`) : null,
       info.existing_phase ? h("div", {}, `Existing analysis in OUT_DIR, at phase ${info.existing_phase}`) : null),
     output ? h("pre", { class: "log", style: "height:auto;max-height:200px;margin-top:10px" }, output) : null);
 }
@@ -1467,7 +1469,7 @@ async function viewInspect(id, rid) {
     else if (!st.report_exists && st.run.auto_inspect) callouts.push(h("div", { class: "callout" }, "The index builds automatically once the run has an interim or final report."));
     else if (!st.report_exists) callouts.push(h("div", { class: "callout warn" }, "No report at ", h("code", {}, st.report), " yet; the index needs the run's interim or final report."));
     if (!total) callouts.push(h("div", { class: "callout warn" }, "autodiann has not processed any raw files for this run yet."));
-    if (c.unsupported) callouts.push(h("div", { class: "callout warn small" }, `${c.unsupported} file(s) are not .raw or .mzML and cannot be inspected.`));
+    if (c.unsupported) callouts.push(h("div", { class: "callout warn small" }, `${c.unsupported} file(s) are not .raw or .mzML (e.g. Bruker .d) and cannot be inspected yet.`));
     const failed = st.sources.filter((s) => s.state === "failed");
     for (const k of ["partition", "cpus", "mem", "time", "parallel"]) {
       resIn[k] = resIn[k] || h("input", { type: "text", class: "mono", value: res[k] || "", style: "width:8em" });
@@ -2390,7 +2392,7 @@ function updatesPanel(rid) {
     const mismatch = a && l && a.head && l.head && !a.error && !l.error && !sameSha(a.head.sha, l.head.sha);
     const sv = st.server;
     const svOld = sv && sv.installed && sv.bundled && sv.installed !== sv.bundled;
-    body.replaceChildren(
+    body.replaceChildren(h("div", {},  // h() drops the null parts; replaceChildren would print "null"
       sv ? h("table", { class: "files" }, h("tr", {},
         h("td", {}, h("b", {}, "autodiann server (cluster)"), h("div", { class: "fname muted small" }, sv.prefix)),
         h("td", {}, sv.installed ? h("span", { class: "mono" }, sv.installed) : "", sv.error ? h("div", { class: "callout bad small" }, sv.error) : null),
@@ -2407,7 +2409,7 @@ function updatesPanel(rid) {
       h("div", { class: "row", style: "margin-top:10px" },
         h("button", { disabled: busy, onclick: () => load(true) }, "Check for updates"),
         cluster.length > 1 ? h("button", { disabled: busy, onclick: () => pull(cluster) }, "Update autodiann + proteomeio") : null,
-        all.length > 1 ? h("button", { class: "primary", disabled: busy, onclick: () => pull(all) }, "Update all") : null));
+        all.length > 1 ? h("button", { class: "primary", disabled: busy, onclick: () => pull(all) }, "Update all") : null)));
   };
 
   const load = async (fetch) => {

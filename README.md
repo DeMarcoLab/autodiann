@@ -27,8 +27,8 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `conf_schema.py` | Describes `autodiann.conf` as JSON (types, defaults, help text) and checks a config's values; used by `--validate` and by tools that edit the config |
 | `email_notify.py` | Sends pipeline checkpoint emails via SMTP |
 | `email_template.txt` | Plain-text email template (edit to customise message content) |
-| `autooffload.sh` | Polls a directory and copies stable files to a destination (Linux/macOS) |
-| `autooffload.ps1` | Windows equivalent (PowerShell) |
+| `autooffload.sh` | Polls a directory and copies stable files and Bruker `.d` folders to a destination (Linux) |
+| `autooffload.ps1` | Windows equivalent (PowerShell), for the instrument PC; can convert Sciex, Waters and Agilent data to `.mzML` with msconvert |
 | `ui/` | `autodiann-ui`: local web UI to configure, submit, monitor and download runs over SSH (see [ui/README.md](ui/README.md)) |
 
 ## Install
@@ -125,6 +125,13 @@ A raw file is considered stable only when it is non-empty and nothing about it �
 | `OUT_DIR` | Output directory for this analysis |
 | `INSILICO_LIB_DIR` | Directory containing (or to receive) the in silico library |
 
+### Instrument
+
+| Parameter | Default | Description |
+|---|---|---|
+| `INSTRUMENT` | `auto` | Which raw data the analysis takes: `bruker` (timsTOF `.d`), `thermo` or `mzml` (`.raw` and `.mzML`, which may be mixed), or `auto` to decide by the first raw file found. See [Supported instruments](#supported-instruments) |
+| `SYNCHRO_PASEF` | `false` | Bruker Synchro-PASEF data: search with `--quant-tims-sum` |
+
 ### Pipeline mode flags
 
 | Parameter | Default | Description |
@@ -171,7 +178,7 @@ with unique basenames are passed to DIA-NN by their real path and are unaffected
 so single-directory runs behave exactly as before.
 
 Staged files are temporary **copies** (DIA-NN's Thermo reader cannot open `.raw`
-files through symlinks): each is copied in just before a DIA-NN step that uses
+files through symlinks; a Bruker `.d` folder is copied whole): each is copied in just before a DIA-NN step that uses
 it and deleted as soon as that step finishes. With `INTERIM_UPDATES=true` (the
 default), copies made for per-run processing are instead kept through the
 interim reports and removed by the final step, so each colliding file is copied
@@ -253,6 +260,47 @@ The multiplexing config is validated when `autodiann.sh` is run, before the job 
 | `MS1_ERROR` | MS1 mass accuracy (ppm). Leave blank to infer. |
 
 If both `SCAN_WINDOW` and `MZ_ERROR` are set in the config, the parameter optimisation step is skipped entirely.
+
+For `.mzML` files, if the optimisation cannot infer `MZ_ERROR`, the run stops and asks for `MZ_ERROR` and `MS1_ERROR` rather than searching on with blank values: converted files carry no instrument settings for DIA-NN to fall back on. DIA-NN's suggested values are 20/20 ppm (MS1/MS2) for ZenoTOF and TripleTOF, 15/15 for timsTOF, and about 10/10 for Orbitrap.
+
+## Supported instruments
+
+DIA-NN on Linux reads three kinds of raw data, and autodiann takes all three:
+
+| Data | Instruments | Notes |
+|---|---|---|
+| `.raw` file | Thermo (Orbitrap, Astral) | |
+| `.d` folder holding `analysis.tdf` | Bruker timsTOF (SCP, Ultra, Pro, HT), dia-PASEF and Synchro-PASEF | Searched directly, without conversion |
+| `.mzML` file | Anything else, after conversion: Sciex (ZenoTOF, TripleTOF), Waters, Agilent | Must be centroided; see below |
+
+Extensions are matched in any case (`.RAW`, `.mzml`). A `.d` folder without `analysis.tdf` (Agilent) is not timsTOF data. It is ignored, and `--validate` warns about it. A Waters `.raw` is a folder and is not picked up either: convert both to `.mzML`.
+
+**One kind per analysis.** DIA-NN advises against mixing timsTOF data with other instruments' data, for example in one empirical library. So an analysis takes either Bruker `.d` or `.raw`/`.mzML`.
+- With `INSTRUMENT=auto`, the oldest raw file found decides which, and the choice is recorded in `OUT_DIR/.autodiann_state/instrument`.
+- Files of the other kind are ignored, and listed in `other_instrument_files.txt` next to it, with a warning in the log.
+- `--validate` reports an error when `RAW_DIR` holds both kinds and `INSTRUMENT=auto`.
+- The instrument shows in `status.json` as `instrument` (`bruker` or `raw-mzml`).
+
+**timsTOF:**
+- DIA-NN advises a minimum precursor charge of 2 for predicted libraries used on timsTOF data. With `GENERATE_INSILICO=true`, the in silico library is made with minimum charge 2 when `MIN_PR_CHARGE` is 1.
+  - The instrument must be known when the library is made, so set `INSTRUMENT=bruker` if the run starts before any `.d` has arrived.
+- `gen_insilico.sh` records the library's charge range in `INSILICO_LIB_DIR/library-predict.settings`. If an existing library was made with charge 1, or its charge isn't recorded, `--validate` and the job log warn about it.
+- Set `SYNCHRO_PASEF=true` for Synchro-PASEF acquisitions.
+- Other DIA-NN options, such as `--im-acc`, can go in `MOD_FLAGS`, which is passed to every step.
+- Mass accuracy and scan window are inferred as for Thermo data.
+
+**Converting to mzML.**
+- DIA-NN asks for these msconvert settings: binary encoding precision 32-bit, write index on, all other options off, and peak picking (algorithm: vendor) as the first filter. On the command line:
+
+  ```
+  msconvert <file> --mzML --32 --filter "peakPicking vendor msLevel=1-"
+  ```
+
+- `autooffload.ps1 -Convert` runs this on the Windows instrument PC as acquisitions finish (see [Offloading files](#offloading-files)).
+- Sciex ZT Scan DIA and Scanning SWATH data cannot be searched from `.mzML`.
+- Set `MZ_ERROR` and `MS1_ERROR` if the optimisation cannot infer them (see [Scan window and mass accuracy](#scan-window-and-mass-accuracy)).
+
+The Inspect tab of autodiann-ui reads only `.raw` and `.mzML` for now; Bruker `.d` runs are searched and analysed, but cannot be inspected.
 
 ### Slurm settings
 
@@ -407,7 +455,8 @@ Checks the config without submitting anything:
 - values: types, ranges, choices, unknown keys (likely typos), and consistency such as `MIN_*` ≤ `MAX_*` and `PARAM_OPT_MIN_FILES` ≤ `EMP_LIB_MIN_FILES` (done by `conf_schema.py`; settings that do not apply, such as the empirical-library ones with the in silico library, are not checked)
 - multiplexing settings, as at submission
 - `FASTA` and `EXTRA_FASTAS` exist; the predicted library exists (or `GENERATE_INSILICO=true` and its directory is writable); `OUT_DIR` is writable
-- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far that pass `WHITELIST`/`BLACKLIST` (the UI's *Count files* button for `TOTAL_FILES_EXPECTED` uses this)
+- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far that pass `WHITELIST`/`BLACKLIST` (the UI's *Count files* button for `TOTAL_FILES_EXPECTED` uses this). With `INSTRUMENT` set, only that kind is counted.
+- how many files there are of each kind (`instruments`): an error if `RAW_DIR` mixes Bruker `.d` with `.raw`/`.mzML` under `INSTRUMENT=auto`; a warning for `.d` folders that are not timsTOF data, for a timsTOF analysis whose existing in silico library has minimum charge 1 (or none recorded), and for `.mzML`-only data with `MZ_ERROR`/`MS1_ERROR` blank (see [Supported instruments](#supported-instruments))
 - whether `OUT_DIR` already holds an analysis that a new job would resume, and whether an autodiann job for it is still queued or running
 - `sbatch` is available and `SLURM_PARTITION` exists
 - with `NOTIFY_EMAIL` set, that an SMTP host and password are configured
@@ -527,7 +576,7 @@ bash autodiann/autooffload.sh <dest>           # copy stable files from cwd to <
 bash autodiann/autooffload.sh <src> <dest>     # copy stable files from <src> to <dest>
 ```
 
-It uses autodiann's earlier stability criterion (size unchanged between polls, mtime ≥ `FILE_STABLE_SECS` old) and copies with `rsync --partial` so interrupted transfers resume cleanly. State is stored in `<dest>/.autooffload_state/`; restarting the script skips files already copied.
+It uses autodiann's earlier stability criterion (size unchanged between polls, mtime ≥ `FILE_STABLE_SECS` old) and copies with `rsync --partial` so interrupted transfers resume cleanly. A `*.d` folder (Bruker timsTOF) is one acquisition: it is judged by the total size and newest mtime of the files inside it, copied to a hidden `.<name>.partial` folder, and renamed when complete. Other folders are not copied. State is stored in `<dest>/.autooffload_state/`; restarting the script skips files already copied.
 
 `POLL_INTERVAL` and `FILE_STABLE_SECS` are set at the top of each script. Both run until interrupted with Ctrl-C.
 
@@ -544,4 +593,21 @@ If the execution policy blocks unsigned scripts, run with:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File autooffload.ps1 D:\dest
+```
+
+What it copies:
+- Files, and folder acquisitions (Bruker and Agilent `*.d`, Waters `*.raw`), each judged by the total size and newest mtime of their files.
+- A Sciex `.wiff`/`.wiff2` is judged together with its `.wiff.scan` file, and copied with it.
+- Everything goes to a `.tmp` name first.
+
+**Converting to mzML.** With `-Convert`, it converts each finished Sciex `.wiff`/`.wiff2`, Agilent `.d` and Waters `.raw` acquisition to `.mzML`, with the settings DIA-NN asks for (see [Supported instruments](#supported-instruments)), and copies the `.mzML` instead.
+- `msconvert.exe` comes from [ProteoWizard](https://proteowizard.sourceforge.io/), installed on the instrument PC. It is found on `PATH` or in the usual install folders, or give its path with `-MsConvert`.
+- Thermo `.raw` and Bruker timsTOF `.d` are always copied as they are.
+- A multi-sample `.wiff` gives one `.mzML` per sample.
+- A failed conversion is retried at the next poll. After 3 failures it is listed in `<dest>\.autooffload_state\failed_conversions.txt` and left alone. Delete its line there to try again.
+- `-DryRun` logs what would be copied or converted, including the msconvert command, without doing anything.
+
+```powershell
+.\autooffload.ps1 C:\src \\server\share\raw -Convert
+.\autooffload.ps1 C:\src D:\dest -MsConvert "C:\Program Files\ProteoWizard\msconvert.exe" -DryRun
 ```

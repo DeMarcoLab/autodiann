@@ -118,8 +118,18 @@ step "Checking the cluster"
 command -v python3 >/dev/null 2>&1 || warn "python3 is not on PATH; autodiann needs it on the login node"
 command -v sbatch >/dev/null 2>&1 || warn "sbatch not found: is this a Slurm login node?"
 command -v squeue >/dev/null 2>&1 || warn "squeue not found"
+# module is a shell function set up by login shells, and this script runs
+# detached; set it up the way the job scripts (process_run.sh) do.
+if ! type module >/dev/null 2>&1; then
+    for _mod_init in ${MODULESHOME:+"$MODULESHOME/init/bash"} \
+                     /usr/share/lmod/lmod/init/bash \
+                     /usr/local/lmod/lmod/init/bash \
+                     /etc/profile.d/modules.sh; do
+        [ -f "$_mod_init" ] && { . "$_mod_init" >/dev/null 2>&1; break; }
+    done
+fi
 if ! command -v diann-linux >/dev/null 2>&1 && ! command -v diann >/dev/null 2>&1 \
-   && ! { type module >/dev/null 2>&1 && module -t avail 2>&1 | grep -qi 'dia-nn'; }; then
+   && ! { type module >/dev/null 2>&1 && module -t avail dia-nn 2>&1 | grep -qi 'dia-nn'; }; then
     warn "DIA-NN not found (no diann-linux on PATH, no dia-nn module); autodiann needs the dia-nn/2.2.0 module"
 fi
 fi
