@@ -783,6 +783,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     converted: !!(p && p.converted),
     status: (a && a.status) || {},
     channels: [], runsNote: "", orgdbs: null, tables: {},
+    // Run -> the folder its raw file came from (label, full path), for a run's report.
+    folders: {}, folderPaths: {},
     sel: null, focusPlot: null, compare: null, via: {}, tab: "params",
     pick: makePick(), pickWhere: "branch", pickStage: "after", openLists: new Set(),
     flowSig: "", outSig: "",
@@ -988,6 +990,19 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         drawHead();
       }
       if (st.reportMissing && (readsInterim() ? d.interim_report : d.final_report)) loadRuns(!st.id);
+      // The run finished: this analysis (also the run's final one) now
+      // reads the final report; pick that up, keeping unsaved edits.
+      if (a && a.kind === "live" && run && run.auto_analysis === a.id && d.run.state === "done"
+          && d.final_report && !st.switching) {
+        st.switching = true;
+        api("GET", `/api/pio/${a.id}?cached=1`).then((r) => {
+          if (!current(rid) || r.kind !== "final") { st.switching = false; return; }
+          a = r;
+          if (anyDirty()) { if (r.report) setReportParam(r.report); refreshDraftState(); drawAll(); }
+          else adopt(r);
+          toast("The run has finished: this analysis now reads the final report", "ok");
+        }).catch(() => { st.switching = false; });
+      }
     }) : null;
   const grid = h("div", { class: `ws${files ? " with-files" : ""}` }, files ? files.el : null, flowCol, paramsCol, outCol);
   const log = st.id ? logViewer((q) => `/api/pio/${st.id}/log?${q}`, rid) : null;
@@ -1065,13 +1080,19 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     }
     const sm = (run && run.summary) || {}, i = sm.interim || {}, f = sm.files || {};
     const going = sm.active || ["queued", "running"].includes(sm.state);
+    // One analysis throughout (it is also the run's final analysis), or a
+    // live one with a separate final one (runs from before).
+    const single = !!run && run.auto_analysis === a.id;
     return h("div", { class: "callout info small" },
       h("b", {}, "Live analysis. "),
       i.files && !st.reportMissing ? `Interim report of ${i.files}${f.expected ? ` of ${f.expected}` : ""} runs (no match-between-runs), updated ${fmtAgo(i.updated_at)}. `
         : "Waiting for the run's first interim report (made once enough runs are processed); you can set up the steps meanwhile. ",
-      going ? `It reruns by itself after each interim update${isLocal() ? " (on this computer, while autodiann-ui is running)" : ""}. You can also run steps by hand at any time (that stops an update still running). Changes you save here carry over to the final analysis, which starts when the run finishes.`
-        : "The run is no longer going; this analysis is not updated any more.",
-      run && run.auto_analysis ? [" ", h("a", { href: `#/analysis/${run.auto_analysis}` }, "Final analysis →")] : null);
+      going ? `It reruns by itself after each interim update${isLocal() ? " (on this computer, while autodiann-ui is running)" : ""}. You can also run steps by hand at any time (that stops an update still running).`
+        : "The run is no longer going. ",
+      single ? (going ? " When the run finishes, this analysis switches to the final report (with match-between-runs) and reruns with your settings."
+        : " It switches to the final report and reruns once the run's final report is there.")
+        : going ? " Changes you save here carry over to the final analysis, which starts when the run finishes." : " This analysis is not updated any more.",
+      run && run.auto_analysis && !single ? [" ", h("a", { href: `#/analysis/${run.auto_analysis}` }, "Final analysis →")] : null);
   }
 
   // -- environment check ------------------------------------------------------------------
@@ -1606,6 +1627,11 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
 
   // -- samples (the samples step) ---------------------------------------------------------
   const excludedBy = (r) => (pv(rootId(), "contam_keywords") || []).find((k) => r.includes(k));
+  // Raw-data folders: kept from /api/pio/runs. With runs from two or more
+  // folders a new samples table starts with one batch per folder.
+  const keepFolders = (res) => { st.folders = res.folder_labels || {}; st.folderPaths = res.folders || {}; };
+  const nFolders = () => new Set(Object.values(st.folders)).size;
+  const newSampleRow = (r) => ({ run: r, include: true, batch: nFolders() >= 2 && st.folders[r] ? st.folders[r] : "all", condition: "unknown", time: null });
 
   // Run names and channels from the report. fill: (re)build the samples
   // tables still without one, keeping what is set for runs already in them.
@@ -1616,6 +1642,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     st.reportMissing = !!res.missing;
     st.runsFromList = !!res.missing && res.runs.length > 0;
     st.channels = res.channels;
+    keepFolders(res);
     st.runsNote = res.note || "";
     const mx = res.channels.length >= 2;
     const hasSplit = Object.values(st.config.nodes).some((n) => n.step === "channel_split");
@@ -1629,7 +1656,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       for (const n of Object.values(st.config.nodes)) {
         if (n.step !== "samples" || (st.id && !n.params.samples)) continue;
         const old = Object.fromEntries((n.params.samples || []).map((x) => [x.run, x]));
-        n.params.samples = res.runs.map((r) => old[r] || { run: r, include: true, batch: "all", condition: "unknown", time: null });
+        n.params.samples = res.runs.map((r) => old[r] || newSampleRow(r));
       }
     }
     refreshDraftState();
@@ -1688,13 +1715,15 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
           if (!res || !current(rid)) return;
           if (!res.runs.length) { toast("No report yet, and no processed runs to list", "warn"); return; }
           st.channels = res.channels;
-          params.samples = res.runs.map((r) => ({ run: r, include: true, batch: "all", condition: "unknown", time: null }));
+          keepFolders(res);
+          params.samples = res.runs.map(newSampleRow);
           changed(true);
         } }, "Load runs from the report")));
       return box;
     }
     const rows = params.samples;
     const withTime = isMx() && turnoverOn();
+    const withFolder = nFolders() >= 2;
     const covs = [...new Set(rows.flatMap((x) => Object.keys(x.covariates || {})))].sort();
     const ids = Object.fromEntries(nodeRows(id, "runs.csv", () => st.drawSampleRows && st.drawSampleRows()).map((r) => [String(r.Run), r]));
     const sub = h("input", { type: "text", placeholder: "run-name substring", style: "width:170px" });
@@ -1743,7 +1772,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const rowsBox = h("div", { style: "max-height:520px;overflow:auto;margin-top:8px" });
     const drawRows = () => put(rowsBox,
       h("table", { class: "files samples" },
-        h("tr", {}, th("Use"), th("Run"), th("Condition"), th("Batch"),
+        h("tr", {}, th("Use"), th("Run"), withFolder ? th("Folder", "The folder the run's raw file came from") : null, th("Condition"), th("Batch"),
           th("Subject", "Paired / repeated-measures designs: block on subject in the differential-abundance step"),
           covs.map((c) => th(c, "Numeric covariate (a term of the DE fit)", h("button", { class: "link small", title: `Remove ${c}`, onclick: () => {
             for (const x of rows) if (x.covariates) { delete x.covariates[c]; if (!Object.keys(x.covariates).length) delete x.covariates; }
@@ -1760,6 +1789,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
             h("td", { class: "fname" }, x.run,
               ex ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" }, `Excluded by name ("${ex}", Read report)`) : null,
               idr.duplicate_of ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" }, `Same content as ${idr.duplicate_of}`) : null),
+            withFolder ? h("td", { class: "muted small", title: st.folderPaths[x.run] || null }, st.folders[x.run] || "—") : null,
             h("td", {}, cell(x, "condition", "120px")),
             h("td", {}, cell(x, "batch", "80px")),
             h("td", {}, cell(x, "subject", "80px")),
@@ -1782,7 +1812,15 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         "Runs containing", sub, "→", label,
         h("button", { class: "small", onclick: () => apply("condition") }, "Set condition"),
         h("button", { class: "small", onclick: () => apply("batch") }, "Set batch"),
-        h("button", { class: "small", onclick: () => apply("subject") }, "Set subject")),
+        h("button", { class: "small", onclick: () => apply("subject") }, "Set subject"),
+        h("button", { class: "small", disabled: !withFolder || null,
+          title: withFolder ? "Set each run's batch to the folder its raw file came from" : "The runs' raw files are all in one folder (or their folders are not known)",
+          onclick: () => {
+            let n = 0;
+            for (const x of rows) if (st.folders[x.run]) { x.batch = st.folders[x.run]; n++; }
+            toast(`batch set from the raw folder on ${n} run(s)`);
+            drawRows(); changed();
+          } }, "Batch by raw folder")),
       h("div", { class: "row small", style: "margin-bottom:10px" },
         h("button", { class: "small", onclick: () => {
           const name = (prompt("Covariate name (a numeric value per run, e.g. a cell-cycle score):") || "").trim();
@@ -2268,10 +2306,11 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const ss = statusOf(sid);
     if (st.id && ss && ss.record && ss.dir) {
       const rows = await fetchTable(`${st.out_dir}/${ss.dir}/runs.csv`, ss.record.finished).catch(() => null);
-      if (rows && rows.length) return rows.map((r) => ({ run: String(r.Run), include: true, batch: "all", condition: "unknown", time: null }));
+      if (rows && rows.length) return rows.map((r) => newSampleRow(String(r.Run)));
     }
     const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
-    return res && res.runs.length ? res.runs.map((r) => ({ run: r, include: true, batch: "all", condition: "unknown", time: null })) : null;
+    if (res) keepFolders(res);
+    return res && res.runs.length ? res.runs.map(newSampleRow) : null;
   }
 
   async function applyRuns(mode) {

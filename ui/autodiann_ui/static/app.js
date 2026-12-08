@@ -501,9 +501,12 @@ async function viewRun(id, rid) {
         run.auto_analysis && run.auto_inspect ? " and " : null,
         run.auto_inspect ? h("a", { href: `#/inspect/${id}` }, "the inspection index") : null, ".",
         run.live_analysis && s.state !== "done" ? [" Until then, ",
-          h("a", { href: `#/analysis/${run.live_analysis}` }, "a live analysis"),
-          run.auto_inspect ? " and the inspection index follow" : " follows",
-          " the interim report; the final analysis starts from the live analysis's workflow."] : null));
+          run.live_analysis === run.auto_analysis
+            ? [run.auto_inspect ? "both follow" : "it follows",
+              " the interim report; the analysis then switches to the final report (with match-between-runs), keeping any changes made to it meanwhile."]
+            : [h("a", { href: `#/analysis/${run.live_analysis}` }, "a live analysis"),
+              run.auto_inspect ? " and the inspection index follow" : " follows",
+              " the interim report; the final analysis starts from the live analysis's workflow."]] : null));
 
     const runStages = stagesOf(s);
     const phaseIdx = runStages.findIndex(([, ps]) => ps.includes(s.phase));

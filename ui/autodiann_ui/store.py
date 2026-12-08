@@ -59,6 +59,11 @@ class Store:
                 r[slot] = a["id"]
                 if a.get("where") == "local":
                     r["local_follow"] = True
+            # One analysis throughout (no "-live" twin from before): it is
+            # also the run's final analysis.
+            if slot == "live_analysis" and not r.get("auto_analysis") \
+                    and not str(a.get("name") or "").endswith("-live"):
+                r["auto_analysis"] = a["id"]
             changed = True
         return changed
 

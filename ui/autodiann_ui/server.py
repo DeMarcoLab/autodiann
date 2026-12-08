@@ -190,7 +190,13 @@ class App:
         with self._drive_lock:
             for r in runs:
                 try:
-                    _drive_local(self, self.store.run(r["id"]))
+                    fresh = self.store.run(r["id"])
+                    if fresh.get("live_analysis"):
+                        try:
+                            _follow_run(self, self.store.analysis(fresh["live_analysis"]), fresh)
+                        except KeyError:
+                            pass
+                    _drive_local(self, fresh)
                 except Exception:  # keep refreshing; the analysis page shows its state
                     traceback.print_exc()
         return out
@@ -669,9 +675,10 @@ def _schedule_follow_ups(app, run, follow, values):
     """Queue an analysis and/or the inspection index for when the run finishes
     (autodiann on_done follow-ups). Unless the config turns interim updates
     off, both are also refreshed after every interim report while the run is
-    going (on_interim follow-ups): a live analysis of interim/report.parquet,
-    whose tree the final analysis takes over when the run finishes, and the
-    inspection cache and index. Returns {kind: "" or an error message}."""
+    going (on_interim follow-ups): the analysis reads interim/report.parquet
+    meanwhile and switches to the final report, with whatever was changed in
+    it, when the run finishes (one analysis throughout); and the inspection
+    cache and index. Returns {kind: "" or an error message}."""
     out = {}
     o = run["out_dir"].rstrip("/")
     report = f"{o}/final/report.parquet"
@@ -682,21 +689,19 @@ def _schedule_follow_ups(app, run, follow, values):
         # On this computer: this UI starts them (_drive_local), not autodiann.
         try:
             aname = f"{name}-{time.strftime('%Y-%m-%d')}"
-            la = _schedule_local_analysis(app, run, f"{aname}-live", interim, live=True) if live else None
-            a = _schedule_local_analysis(app, run, aname, report)
+            a = _schedule_local_analysis(app, run, aname, interim if live else report, live=live)
             app.store.update_run(run["id"], auto_analysis=a["id"], local_follow=True,
-                                 live_analysis=la["id"] if la else "")
+                                 live_analysis=a["id"] if live else "")
             out["analysis"] = ""
         except (ValueError, RemoteError) as e:
             out["analysis"] = str(e)
     elif follow.get("analysis"):
         try:
             aname = f"{name}-{time.strftime('%Y-%m-%d')}"
-            la = _schedule_analysis(app, run, f"{aname}-live", interim, live=True) if live else None
-            a = _schedule_analysis(app, run, aname, report,
-                                   clone_from=la["out_dir"] if la else "")
+            a = _schedule_analysis(app, run, aname, interim if live else report, live=live,
+                                   final_report=report if live else "")
             app.store.update_run(run["id"], auto_analysis=a["id"],
-                                 live_analysis=la["id"] if la else "")
+                                 live_analysis=a["id"] if live else "")
             out["analysis"] = ""
         except (ValueError, RemoteError) as e:
             out["analysis"] = str(e)
@@ -1144,16 +1149,17 @@ def pio_runs(app, body, query):
     report = (body.get("report") or "").strip()
     if not report.startswith("/"):
         raise ValueError("Give the absolute path of report.parquet.")
-    fallback = ""
+    fallback = stagemap = ""
     if body.get("run_id"):
         r = app.store.run(body["run_id"])
         fallback = f"{r['out_dir']}/.autodiann_state/processed_files.txt"
+        stagemap = f"{r['out_dir']}/.autodiann_state/staged_map.tsv"
     # The report is on the cluster, read there with the cluster's env. With
     # no proteomeio set up there (local analyses only), that read fails and
     # the names come from autodiann's list of processed files.
     p = app.profile()
     prem = _pio(app) if p.get("proteomeio_dir") else pio.PioRemote(app.remote(), "", "/nonexistent")
-    return prem.runs(report, fallback)
+    return prem.runs(report, fallback, stagemap)
 
 
 @route("POST", "/api/pio/rna_columns")
@@ -1193,7 +1199,7 @@ def pio_load(app, body, query):
 
 @route("POST", "/api/pio/save")
 def pio_save(app, body, query):
-    params = _pio_params(body)
+    params = _keep_followed(app, _pio_params(body))
     config = params["config"]
     if _is_local(params):
         config = pio.with_report(config, pio.local_report(params["out_dir"]))
@@ -1207,7 +1213,7 @@ def pio_submit(app, body, query):
     A local analysis copies its report first, in the background.
     body.replace: stop the analysis's job if one is still queued or running
     (a live analysis's automatic update) rather than refusing."""
-    params = _pio_params(body)
+    params = _keep_followed(app, _pio_params(body))
     replace = bool(body.get("replace"))
     if _is_local(params):
         a = _put_analysis(app, params)
@@ -1230,6 +1236,7 @@ def pio_get(app, body, query, aid):
         # in stages/ until deleted; the tree's nodes start as not run).
         p = dict(p, config=_pio_of(app, a).migrate(a["out_dir"], old), converted=True)
         a = app.store.update_analysis(aid, params=p)
+    a = _follow_run(app, a)
     return _analysis_dict(a) if query.get("cached") else _refresh_analysis(app, a)
 
 
@@ -1339,9 +1346,11 @@ def run_organism(app, body, query, run_id):
     return {"organism": _run_organism_or_none(app, app.store.run(run_id))}
 
 
-def _schedule_analysis(app, run, aname, report, live=False, clone_from=""):
+def _schedule_analysis(app, run, aname, report, live=False, final_report=""):
     """Write a proteomeio analysis of report under the run's out_dir and have
-    autodiann queue it (pio.PioRemote.schedule). Returns the stored analysis."""
+    autodiann queue it (pio.PioRemote.schedule; with live, after each interim
+    report, then on final_report once the run finishes). Returns the stored
+    analysis."""
     config = pio.with_organism(pio.default_config(_pio_spec(app), report),
                                _run_organism_or_none(app, run))
     if live:
@@ -1352,7 +1361,7 @@ def _schedule_analysis(app, run, aname, report, live=False, clone_from=""):
     # The report does not exist yet: switch to the multiplexed workflow if it
     # turns out to be multiplexed.
     prem, spec = _pio_job(app, params, {"adapt": True})
-    prem.schedule(spec, _pio_ui(params), config, run["out_dir"], live=live, clone_from=clone_from)
+    prem.schedule(spec, _pio_ui(params), config, run["out_dir"], live=live, final_report=final_report)
     return app.store.put_analysis(app.profile()["name"], params["out_dir"], name=aname,
                                   report=report, run_id=run["id"], job_id="", params=params,
                                   kind="live" if live else "final")
@@ -1385,10 +1394,53 @@ def _schedule_local_analysis(app, run, aname, report, live=False):
                                   kind="live" if live else "final")
 
 
+def _final_of(run):
+    return f"{run['out_dir'].rstrip('/')}/final/report.parquet"
+
+
+def _follow_run(app, a, run=None):
+    """A run's follow-up analysis reads the interim report while the run goes
+    (kind "live"); once the run has finished with a final report, it reads
+    that instead, with FINAL_PARAMS, and is the run's final analysis (kind
+    "final"). autodiann's on_done follow-up makes the same change to its
+    analysis.json on the cluster (pio.follow_up_script finalise). Returns the
+    analysis, switched or not. Analyses of runs from before there was one
+    analysis throughout (a separate final one) are left alone."""
+    if not a or a.get("kind") != "live" or not a.get("run_id"):
+        return a
+    if run is None:
+        try:
+            run = app.store.run(a["run_id"])
+        except KeyError:
+            return a
+    s = run.get("summary") or {}
+    if run.get("auto_analysis") != a["id"] or s.get("state") != "done" \
+            or "report.parquet" not in (s.get("final_files") or []):
+        return a
+    params = dict(a.get("params") or {})
+    params["config"] = pio.with_params(pio.with_report(params.get("config") or {}, _final_of(run)),
+                                       pio.FINAL_PARAMS)
+    return app.store.update_analysis(a["id"], params=params, kind="final", report=_final_of(run))
+
+
+def _keep_followed(app, params):
+    """Settings posted for an analysis that has meanwhile switched to its
+    run's final report (_follow_run): a page opened before the switch still
+    sends the interim report, which would undo it."""
+    a = next((x for x in app.store.analyses(app.profile()["name"])
+              if x.get("out_dir") == params["out_dir"]), None)
+    a = _follow_run(app, a)
+    if a and a.get("kind") == "final" and a.get("report") and \
+            _report(params).endswith("/interim/report.parquet"):
+        params = dict(params, config=pio.with_params(
+            pio.with_report(params["config"], a["report"]), pio.FINAL_PARAMS))
+    return params
+
+
 def _drive_local(app, r):
-    """Start a run's local follow-up analyses, which the cluster cannot start
-    itself: the live one after each new interim report, the final one (with
-    the live one's tree, as edited meanwhile) once the run has finished.
+    """Start a run's local follow-up analysis, which the cluster cannot start
+    itself: after each new interim report while the run goes, then (switched
+    to the final report, as edited meanwhile) once the run has finished.
     Called with the run's fresh summary."""
     if not r.get("local_follow"):
         return
@@ -1404,8 +1456,22 @@ def _drive_local(app, r):
         return a is not None and (a["id"] in app._fetching or pio.local_job_state(a["out_dir"])[1])
 
     live, final = get(r.get("live_analysis")), get(r.get("auto_analysis"))
+    single = live is not None and final is not None and live["id"] == final["id"]
     if s.get("state") == "done":
-        if "report.parquet" not in (s.get("final_files") or []) or busy(live):
+        if "report.parquet" not in (s.get("final_files") or []):
+            return
+        if single:
+            # One analysis throughout: stop an interim update still running.
+            if live["id"] in app._fetching:
+                return
+            a = _follow_run(app, live, r)
+            app.store.update_run(r["id"], local_follow=False)
+            if _is_local(a) and a.get("fed") != "final":
+                a = app.store.update_analysis(a["id"], fed="final")
+                _start_local(app, a, {"adapt": True}, replace=True)
+            return
+        # A run from before: a live analysis, and a final one taking its tree.
+        if busy(live):
             return
         app.store.update_run(r["id"], local_follow=False)
         if final and _is_local(final):

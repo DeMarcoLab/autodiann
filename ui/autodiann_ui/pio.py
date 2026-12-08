@@ -184,27 +184,38 @@ if [ -n "$j" ] && [ -n "$(squeue -h -j "$j" -o %i 2>/dev/null)" ]; then
 fi'''
 
 
-def follow_up_script(out_dir, report, clone_from="", live=False):
+def follow_up_script(out_dir, report, live=False, finalise=False):
     """autodiann follow-up submitting the analysis job already written to
     out_dir (its config has no samples table, so every run goes forward with
     one batch and no conditions).
 
-    on_done (live=False): once the run has finished. With clone_from (the
-    run's live analysis), its analysis.json, with whatever the reviewer
-    changed during acquisition, replaces this one's, pointed at report and
-    with FINAL_PARAMS (undoing LIVE_PARAMS).
+    on_done (live=False): once the run has finished. With finalise (an
+    analysis that followed the interim report while the run went), its
+    analysis.json, with whatever the reviewer changed meanwhile, is pointed
+    at report (the final one) with FINAL_PARAMS (undoing LIVE_PARAMS), and
+    an interim update job still queued or running is stopped first.
     on_interim (live=True): after every interim report; does nothing while
-    the previous update's job is still queued or running."""
+    the previous update's job is still queued or running, or once the
+    analysis reads the final report."""
     out = out_dir.rstrip("/")
-    clone = ""
-    if clone_from:
-        clone = f'''
-L={quote(clone_from.rstrip("/"))}; P={quote(json.dumps(FINAL_PARAMS))}
-if [ -f "$L/analysis.json" ]; then
-    cp -f "$L/analysis.json" "$OUT/analysis.json.new" && mv -f "$OUT/analysis.json.new" "$OUT/analysis.json" \\
-        || {{ echo "could not copy $L/analysis.json"; exit 1; }}
-    {_SET_REPORT}
-    echo "analysis tree copied from the live analysis $L"
+    pre = ""
+    if live:
+        pre = _SKIP_IF_QUEUED + '''
+grep -q '/interim/report\\.parquet' "$OUT/analysis.json" 2>/dev/null \\
+    || { echo "$OUT no longer reads the interim report; update skipped"; exit 0; }'''
+    elif finalise:
+        pre = f'''
+P={quote(json.dumps(FINAL_PARAMS))}
+{_SET_REPORT}
+echo "analysis switched to the final report $R"
+{_ALIVE_SLURM}
+{_JOB_OF}
+dep=""; j=$(job_of "$OUT")
+if job_alive "$j"; then
+    scancel "$j" 2>/dev/null
+    for _ in $(seq 1 90); do job_alive "$j" || break; sleep 1; done
+    if job_alive "$j"; then dep="--dependency=afterany:$j"; echo "interim update job $j still stopping; queued after it"
+    else echo "stopped interim update job $j"; fi
 fi'''
     what = "after each interim report of the running" if live else "for the finished"
     return f"""#!/bin/bash
@@ -212,14 +223,53 @@ fi'''
 # {what} autodiann run.
 OUT={quote(out)}; R={quote(report)}
 [ -f "$R" ] || {{ echo "no report at $R; analysis not queued"; exit 1; }}
-{_SKIP_IF_QUEUED if live else ""}{clone}
+{pre}
 cd "$OUT" || exit 1
-id=$(command sbatch --parsable proteomeio_job.sh 2>&1) || {{ echo "sbatch failed: $id"; exit 1; }}
+id=$(command sbatch --parsable ${{dep:-}} proteomeio_job.sh 2>&1) || {{ echo "sbatch failed: $id"; exit 1; }}
 id=${{id%%;*}}
 printf '{{"state": "queued", "job_id": "%s", "exit_code": null, "updated_at": "%s"}}\\n' \\
     "$id" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$OUT/.pio_status.json"
 echo "queued proteomeio job $id"
 """
+
+
+# -- runs and the folders their raw files came from -------------------------------
+
+def _run_name(path):
+    """DIA-NN's run name for a raw file autodiann processed: its basename
+    without the extension (.raw, .d, .mzML)."""
+    base = path.rstrip("/").rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[0] if "." in base else base
+
+
+def run_folders(paths, stagemap_lines=()):
+    """({run: folder}, {run: label}) for the raw files autodiann processed
+    (paths, as in processed_files.txt): the folder directly holding each
+    file, after a staged copy (a basename shared across raw folders) is
+    mapped back to its source through staged_map.tsv lines (staged<TAB>
+    source). A label is the folder's name, with as many parent folders in
+    front as it takes to tell apart folders of the same name."""
+    stagemap = {}
+    for line in stagemap_lines:
+        staged, _, src = line.rstrip("\n").partition("\t")
+        if staged and src:
+            stagemap[staged] = src
+    folders = {}
+    for p in paths:
+        p = p.strip()
+        if not p:
+            continue
+        src = stagemap.get(p, p).rstrip("/")
+        folders[_run_name(p)] = src.rsplit("/", 1)[0] if "/" in src else ""
+    dirs = sorted(set(folders.values()))
+    parts = {d: [x for x in d.split("/") if x] or [d] for d in dirs}
+    labels_of, depth = {}, 1
+    while True:
+        labels_of = {d: "/".join(parts[d][-depth:]) for d in dirs}
+        if len(set(labels_of.values())) == len(dirs) or all(depth >= len(v) for v in parts.values()):
+            break
+        depth += 1
+    return folders, {r: labels_of[d] for r, d in folders.items()}
 
 
 # -- local analyses -------------------------------------------------------------------
@@ -535,11 +585,13 @@ for p in {pk}; do [ -d "$ENV/lib/R/library/$p" ] && echo "$p"; done | tr '\\n' '
             raise_remote("could not read the proteomeio stage spec", out, err)
         return data
 
-    def runs(self, report, fallback_list=""):
+    def runs(self, report, fallback_list="", stagemap=""):
         """Runs (and channels) in a report: reads only the Run/Channel columns.
 
         Falls back to the run list autodiann processed (file basenames) when
-        the env cannot read parquet yet.
+        the env cannot read parquet yet. With autodiann's processed list and
+        stagemap (staged_map.tsv), also the folder each run's raw file came
+        from (run_folders): "folders" and "folder_labels".
         """
         _, out, err = self.remote._run(self._resolve() + f'''
 if [ ! -f {quote(report)} ]; then echo "#missing"
@@ -557,10 +609,22 @@ PYEOF
 fi
 echo {SEP}
 f={quote(fallback_list)}
-[ -n "$f" ] && [ -f "$f" ] && sed -e 's#.*/##' -e 's/\\.[^.]*$//' "$f" | sort -u
+[ -n "$f" ] && [ -f "$f" ] && cat "$f"
+echo {SEP}
+m={quote(stagemap)}
+[ -n "$m" ] && [ -f "$m" ] && cat "$m"
 ''', timeout=120)
-        first, _, fb = _text(out).partition(SEP + "\n")
-        runs = [x for x in fb.splitlines() if x.strip()]
+        first, _, rest = _text(out).partition(SEP + "\n")
+        fb, _, sm = rest.partition(SEP + "\n")
+        paths = [x for x in fb.splitlines() if x.strip()]
+        runs = sorted({_run_name(x) for x in paths})
+        folders, labels = run_folders(paths, sm.splitlines())
+        res = self._runs(first, runs, report, err)
+        res.update(folders=folders, folder_labels=labels)
+        return res
+
+    @staticmethod
+    def _runs(first, runs, report, err):
         if first.strip() == "#missing":
             # Not an error: a live run's interim report appears only once
             # enough runs are processed.
@@ -717,20 +781,25 @@ fi'''
                 raise RemoteError(line[7:])
         return self._job_id(text)
 
-    def schedule(self, spec, ui, config, run_out_dir, live=False, clone_from=""):
+    def schedule(self, spec, ui, config, run_out_dir, live=False, final_report=""):
         """Write the settings and job to out_dir and have autodiann submit it
         when the run in run_out_dir finishes, or with live after every
-        interim report (state "waiting" until then). clone_from: the live
-        analysis whose tree the final one takes over (follow_up_script)."""
+        interim report (state "waiting" until then). final_report (with
+        live): the same analysis also switches to that report and runs once
+        the run finishes (follow_up_script finalise)."""
         from .inspect import on_done_write
         out = spec["out_dir"].rstrip("/")
         files = dict(self._files(ui, config), **{
             "proteomeio_job.sh": job_script(spec),
             ".pio_status.json": json.dumps({"state": "waiting", "job_id": "",
                                             "exit_code": None, "updated_at": ""}) + "\n"})
-        hook = on_done_write(run_out_dir, f"proteomeio-{_safe(spec['name'])}.sh",
-                             follow_up_script(out, report_of(config), clone_from, live),
+        hook_name = f"proteomeio-{_safe(spec['name'])}.sh"
+        hook = on_done_write(run_out_dir, hook_name,
+                             follow_up_script(out, report_of(config), live=live),
                              when="on_interim" if live else "on_done")
+        if live and final_report:
+            hook += "\n" + on_done_write(run_out_dir, hook_name,
+                                         follow_up_script(out, final_report, finalise=True))
         # The report does not exist yet, so options.py check is not run here.
         writes = _write_files(files, 'echo "#error cannot write $OUT/{name}"; exit 0')
         _, out_b, err = self.remote._run(f'''

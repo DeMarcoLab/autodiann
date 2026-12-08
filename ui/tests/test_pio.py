@@ -534,7 +534,8 @@ class PioEndToEndTest(unittest.TestCase):
         from autodiann_ui.server import _schedule_follow_ups
         run_out = self.tmp / "diann"
         run = self.store.add_run("t", str(self.tmp / "autodiann.conf"), str(run_out))
-        res = _schedule_follow_ups(self.app, run, {"analysis": True}, {"MULTIPLEX": "false"})
+        res = _schedule_follow_ups(self.app, run, {"analysis": True},
+                                   {"MULTIPLEX": "false", "INTERIM_UPDATES": "false"})
         self.assertEqual(res, {"analysis": ""})
         aid = self.store.run(run["id"])["auto_analysis"]
         out = Path(self.store.analysis(aid)["out_dir"])
@@ -557,21 +558,23 @@ class PioEndToEndTest(unittest.TestCase):
         self.assertIn("process.py run", (out / "proteomeio_job.sh").read_text().replace("'", ""))
 
     def test_live_analysis_during_run(self):
-        # With interim updates (the default) a live analysis of the interim
-        # report is queued after every interim report, and the final analysis
-        # takes over its tree, pointed at the final report.
-        from autodiann_ui.server import _schedule_follow_ups
+        # With interim updates (the default) one analysis is queued after
+        # every interim report, and once the run finishes the same analysis
+        # switches to the final report, keeping the reviewer's changes.
+        from autodiann_ui.server import _follow_run, _schedule_follow_ups
         run_out = self.tmp / "diann-live"
         run = self.store.add_run("t", str(self.tmp / "autodiann.conf"), str(run_out))
         res = _schedule_follow_ups(self.app, run, {"analysis": True}, {})
         self.assertEqual(res, {"analysis": ""})
         rec = self.store.run(run["id"])
-        live = self.store.analysis(rec["live_analysis"])
-        final = self.store.analysis(rec["auto_analysis"])
-        self.assertEqual((live["kind"], final["kind"]), ("live", "final"))
-        lout, fout = Path(live["out_dir"]), Path(final["out_dir"])
+        self.assertEqual(rec["live_analysis"], rec["auto_analysis"])
+        a = self.store.analysis(rec["auto_analysis"])
+        self.assertEqual(a["kind"], "live")
+        self.assertFalse(a["name"].endswith("-live"))
+        self.assertEqual(len([x for x in self.store.analyses("t") if x.get("run_id") == run["id"]]), 1)
+        out = Path(a["out_dir"])
         interim = run_out / "interim" / "report.parquet"
-        self.assertEqual(pio.report_of(json.loads((lout / "analysis.json").read_text())), str(interim))
+        self.assertEqual(pio.report_of(json.loads((out / "analysis.json").read_text())), str(interim))
         hooks = list((run_out / ".autodiann_state" / "on_interim").glob("proteomeio-*.sh"))
         self.assertEqual(len(hooks), 1)
 
@@ -585,7 +588,7 @@ class PioEndToEndTest(unittest.TestCase):
         shutil.copy(self.report, interim)
         r = subprocess.run(["bash", str(hooks[0])], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"{lout} --parsable proteomeio_job.sh", log.read_text())
+        self.assertIn(f"{out} --parsable proteomeio_job.sh", log.read_text())
         # While that job is queued, the next interim report queues nothing.
         log.write_text("")
         (self.stubs / "queue.txt").write_text("555|PENDING|0:00|12:00:00||Priority\n")
@@ -597,21 +600,42 @@ class PioEndToEndTest(unittest.TestCase):
         self.assertIn("skipped", r.stdout)
         self.assertEqual(log.read_text(), "")
 
-        # The reviewer changes the live tree; the final analysis gets it.
-        cfg = json.loads((lout / "analysis.json").read_text())
+        # The reviewer changes the tree; the run finishes: the same analysis
+        # reads the final report, with the change and GO simplification on.
+        cfg = json.loads((out / "analysis.json").read_text())
         rf = nodes_of(cfg, "run_filter")[0]
         cfg["nodes"][rf]["params"]["min_proteins_per_run"] = "123"
-        (lout / "analysis.json").write_text(json.dumps(cfg))
-        (run_out / "final").mkdir()
-        shutil.copy(self.report, run_out / "final" / "report.parquet")
+        (out / "analysis.json").write_text(json.dumps(cfg))
+        final = run_out / "final" / "report.parquet"
+        final.parent.mkdir()
+        shutil.copy(self.report, final)
         done = list((run_out / ".autodiann_state" / "on_done").glob("proteomeio-*.sh"))
         self.assertEqual(len(done), 1)
         r = subprocess.run(["bash", str(done[0])], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        got = json.loads((fout / "analysis.json").read_text())
-        self.assertEqual(pio.report_of(got), str(run_out / "final" / "report.parquet"))
+        got = json.loads((out / "analysis.json").read_text())
+        self.assertEqual(pio.report_of(got), str(final))
         self.assertEqual(got["nodes"][rf]["params"]["min_proteins_per_run"], "123")
-        self.assertIn(f"{fout} --parsable proteomeio_job.sh", log.read_text())
+        self.assertEqual({got["nodes"][x]["params"]["simplify"] for x in nodes_of(got, "enrich")}, {True})
+        self.assertIn(f"{out} --parsable proteomeio_job.sh", log.read_text())
+        # Later interim updates no longer touch it.
+        log.write_text("")
+        r = subprocess.run(["bash", str(hooks[0])], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(log.read_text(), "")
+
+        # The UI's copy follows once the run's summary says it is done.
+        self.assertEqual(_follow_run(self.app, self.store.analysis(a["id"]))["kind"], "live")
+        self.store.update_run(run["id"], summary={"state": "done", "final_files": ["report.parquet"]})
+        b = _follow_run(self.app, self.store.analysis(a["id"]))
+        self.assertEqual((b["kind"], b["report"]), ("final", str(final)))
+        self.assertEqual(pio.report_of(b["params"]["config"]), str(final))
+        # A page opened before the switch cannot point it back at the interim report.
+        code, saved = self.api("POST", "/api/pio/save", {"name": b["name"], "out_dir": b["out_dir"],
+                                                          "run_id": run["id"], "config": cfg})
+        self.assertEqual(code, 200, saved)
+        self.assertEqual(pio.report_of(saved["params"]["config"]), str(final))
+        self.assertEqual(pio.report_of(json.loads((out / "analysis.json").read_text())), str(final))
 
     def test_no_live_analysis_without_interim_updates(self):
         from autodiann_ui.server import _schedule_follow_ups
@@ -773,18 +797,18 @@ class LocalAnalysisTest(unittest.TestCase):
         self.assertEqual(res, {"analysis": ""})
         rec = self.store.run(run["id"])
         self.assertTrue(rec["local_follow"])
-        live, final = (self.store.analysis(rec[k]) for k in ("live_analysis", "auto_analysis"))
-        self.assertEqual((live["where"], live["kind"], final["kind"]), ("local", "live", "final"))
+        self.assertEqual(rec["live_analysis"], rec["auto_analysis"])
+        live = self.store.analysis(rec["live_analysis"])
+        self.assertEqual((live["where"], live["kind"]), ("local", "live"))
         self.assertTrue(live["out_dir"].startswith(str(self.local_root / "cluster")))
         simplify = lambda a: [a["params"]["config"]["nodes"][x]["params"].get("simplify")  # noqa: E731
                               for x in nodes_of(a["params"]["config"], "enrich")]
         self.assertEqual(set(simplify(live)), {False})  # live: fast enrichment
-        self.assertNotIn(False, simplify(final))  # final: proteomeio's default (on)
         code, got = self.api("GET", f"/api/pio/{live['id']}")
         self.assertEqual(got["status"]["state"], "waiting")
         self.assertIn("this computer", got["status"]["note"])
 
-        # A new interim report starts the live analysis, once.
+        # A new interim report starts the analysis, once.
         interim = self.run_out / "interim" / "report.parquet"
         interim.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(self.report, interim)
@@ -798,7 +822,8 @@ class LocalAnalysisTest(unittest.TestCase):
         self.assertNotIn(live["id"], self.app._fetching)
         self.assertEqual(self.store.analysis(live["id"])["fed"], fed)
 
-        # The reviewer edits the live tree; the final analysis takes it over.
+        # The reviewer edits the tree; when the run finishes the same
+        # analysis reruns on the final report with it.
         lp = self.store.analysis(live["id"])["params"]
         rf = nodes_of(lp["config"], "run_filter")[0]
         lp["config"]["nodes"][rf]["params"]["min_proteins_per_run"] = "123"
@@ -806,12 +831,13 @@ class LocalAnalysisTest(unittest.TestCase):
         self.store.update_run(run["id"], summary=dict(summary, state="done", active=False,
                                                        final_files=["report.parquet"]))
         _drive_local(self.app, self.store.run(run["id"]))
-        f = self.wait_done(final["id"])
+        f = self.wait_done(live["id"])
         self.assertEqual(f["status"]["state"], "done", f["status"])
-        cfg = json.loads((Path(final["out_dir"]) / "analysis.json").read_text())
+        self.assertEqual(f["kind"], "final")
+        cfg = json.loads((Path(live["out_dir"]) / "analysis.json").read_text())
         self.assertEqual(cfg["nodes"][rf]["params"]["min_proteins_per_run"], "123")
         self.assertEqual({cfg["nodes"][x]["params"]["simplify"] for x in nodes_of(cfg, "enrich")},
-                         {True})  # the final analysis simplifies GO terms again
+                         {True})  # the final report: GO terms simplified again
         self.assertEqual(pio.report_of(f["params"]["config"]), str(self.report))
         self.assertFalse(self.store.run(run["id"])["local_follow"])
 
@@ -875,21 +901,21 @@ class StatusParseTest(unittest.TestCase):
         self.assertEqual(s["nodes"][0]["state"], "interrupted")
 
 
-class FollowUpCloneTest(unittest.TestCase):
-    """The final analysis's follow-up takes over the live tree, with the
-    final analysis's parameters (GO simplification back on)."""
+class FollowUpFinaliseTest(unittest.TestCase):
+    """The run's analysis, once the run finishes, reads the final report with
+    the final parameters (GO simplification back on), in place."""
 
-    def test_clone_sets_final_params(self):
-        tmp = Path(tempfile.mkdtemp(prefix="adui-clone-"))
+    def test_finalise_sets_final_params(self):
+        tmp = Path(tempfile.mkdtemp(prefix="adui-final-"))
         try:
-            live, out = tmp / "live", tmp / "final"
-            live.mkdir(); out.mkdir()
-            (live / "analysis.json").write_text(json.dumps({"nodes": {
+            out = tmp / "a"
+            out.mkdir()
+            (out / "analysis.json").write_text(json.dumps({"nodes": {
                 "n1": {"step": "read", "params": {"report": "/x/interim/report.parquet"}},
                 "n2": {"step": "enrich", "params": {"simplify": False, "go_organism": "mmusculus"}}}}))
             report = tmp / "report.parquet"
             report.write_text("x")
-            script = pio.follow_up_script(str(out), str(report), clone_from=str(live))
+            script = pio.follow_up_script(str(out), str(report), finalise=True)
             script = script.split("cd \"$OUT\"")[0]  # up to the sbatch
             r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -899,3 +925,25 @@ class FollowUpCloneTest(unittest.TestCase):
                              {"simplify": True, "go_organism": "mmusculus"})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class RunFoldersTest(unittest.TestCase):
+    """The folder each run's raw file came from, for batches by folder."""
+
+    def test_folders_and_labels(self):
+        paths = ["/data/2026-01-05/a.raw", "/data/2026-01-05/b.raw",
+                 "/data/2026-02-10/c.raw", "/out/.stage/2026-02-10__a.raw",
+                 "/other/2026-01-05/d.d"]
+        stagemap = ["/out/.stage/2026-02-10__a.raw\t/data/2026-02-10/a.raw"]
+        folders, labels = pio.run_folders(paths, stagemap)
+        self.assertEqual(folders["a"], "/data/2026-01-05")
+        self.assertEqual(folders["2026-02-10__a"], "/data/2026-02-10")  # staged: its source
+        self.assertEqual(folders["d"], "/other/2026-01-05")
+        # Two folders named 2026-01-05: told apart by their parents.
+        self.assertEqual(labels["a"], "data/2026-01-05")
+        self.assertEqual(labels["d"], "other/2026-01-05")
+        self.assertEqual(labels["c"], "data/2026-02-10")
+
+    def test_unique_names_are_plain(self):
+        _, labels = pio.run_folders(["/x/day1/a.raw", "/x/day2/b.mzML"])
+        self.assertEqual(labels, {"a": "day1", "b": "day2"})
