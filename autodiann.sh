@@ -174,12 +174,11 @@ fi
 # ---------------------------------------------------------------------------
 expand() { eval echo "$1"; }
 
-FASTA=$(expand "$FASTA")
 INSILICO_LIB_DIR=$(expand "$INSILICO_LIB_DIR")
 OUT_DIR=$(expand "$OUT_DIR")
 
 # RAW_DIR may name one directory or several, whitespace-separated (same
-# convention as EXTRA_FASTAS). Each entry is ~-expanded independently, so
+# convention as FASTA and EXTRA_FASTAS). Each entry is ~-expanded independently, so
 # directory paths must not themselves contain whitespace.
 RAW_DIRS=()
 for _d in ${RAW_DIR:-}; do
@@ -194,6 +193,13 @@ if [[ ${#RAW_DIRS[@]} -eq 0 ]]; then
 fi
 # Canonical space-joined form for logging and the env file.
 RAW_DIR="${RAW_DIRS[*]}"
+
+# FASTA and EXTRA_FASTAS: whitespace-separated, each ~-expanded.
+FASTA_EXP=""
+for _f in ${FASTA:-}; do
+    FASTA_EXP="$FASTA_EXP $(expand "$_f")"
+done
+FASTA="${FASTA_EXP# }"
 
 EXTRA_FASTAS_EXP=""
 for _f in ${EXTRA_FASTAS:-}; do
@@ -555,9 +561,11 @@ validate_config() {
         conf_warning CONF "python3 not found; value checks skipped"
     fi
 
-    if [[ -n "$FASTA" && ! -r "$FASTA" ]]; then
-        conf_error FASTA "FASTA file not found: $FASTA"
-    fi
+    for f in $FASTA; do
+        if [[ ! -r "$f" ]]; then
+            conf_error FASTA "FASTA file not found: $f"
+        fi
+    done
     for f in $EXTRA_FASTAS; do
         if [[ ! -r "$f" ]]; then
             conf_error EXTRA_FASTAS "extra FASTA file not found: $f"

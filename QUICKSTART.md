@@ -101,8 +101,8 @@ A raw file is considered stable only when it is non-empty and nothing about it â
 
 | Parameter | Description |
 |---|---|
-| `FASTA` | Primary proteome FASTA |
-| `EXTRA_FASTAS` | Additional FASTAs (e.g. contaminant database); space-separated. Current default: `0602_Universal_Contaminants.fasta` (381 entries, accessions prefixed `Cont_`) |
+| `FASTA` | Proteome FASTA(s) of interest; space-separated. Give several for mixed-organism samples: all are passed to DIA-NN and searched together |
+| `EXTRA_FASTAS` | Contaminant FASTAs; space-separated. Current default: `0602_Universal_Contaminants.fasta` (381 entries, accessions prefixed `Cont_`) |
 | `CONT_QUANT_EXCLUDE` | Contaminant accession prefix excluded from quantitation, passed to `--cont-quant-exclude`. Must match the prefix in `EXTRA_FASTAS`: `Cont_` for `0602_Universal_Contaminants.fasta`, `cRAP-` for the older camprotR cRAP database |
 | `RAW_DIR` | Directory watched for incoming raw files (Thermo `.raw`, Bruker timsTOF `.d`, or `.mzML`). One or more, space-separated; each is searched recursively. Files sharing a basename across directories are processed under disambiguated names (see "Multiple raw directories" in README.md) |
 | `OUT_DIR` | Output directory for this analysis |

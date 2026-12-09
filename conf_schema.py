@@ -43,7 +43,7 @@ RENAMED = {
 # Blank values are always accepted for keys not marked required: they mean
 # "use the built-in default" (or, for SCAN_WINDOW etc., "infer it").
 OVERRIDES = {
-    "FASTA": {"type": "path", "path_kind": "file", "required": True},
+    "FASTA": {"type": "paths", "path_kind": "file", "required": True},
     "EXTRA_FASTAS": {"type": "paths", "path_kind": "file"},
     "RAW_DIR": {"type": "paths", "path_kind": "dir", "required": True},
     "OUT_DIR": {"type": "path", "path_kind": "dir", "required": True},

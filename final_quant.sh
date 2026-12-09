@@ -63,10 +63,11 @@ CONT_ARG=""
 source "$(dirname "${BASH_SOURCE[0]}")/diann_cfg.sh"
 diann_cfg "$MODE" "$LIB_FOR_RUNS"
 
-FASTA_ARGS="--fasta $FASTA"
-for _f in $EXTRA_FASTAS; do
+FASTA_ARGS=""
+for _f in $FASTA $EXTRA_FASTAS; do
     FASTA_ARGS="$FASTA_ARGS --fasta $_f"
 done
+FASTA_ARGS="${FASTA_ARGS# }"
 
 # Match-between-runs (MBR): controlled by USE_MBR if explicitly set
 # ("true"/"false"); otherwise defaults to whether the in silico library is

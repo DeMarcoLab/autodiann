@@ -1344,15 +1344,19 @@ def pio_log(app, body, query, aid):
 
 def _run_organism(app, run):
     """The organism (proteomeio's go_organism) of a run's FASTA, "" if not
-    recognised; worked out once and kept with the run."""
+    recognised; worked out once and kept with the run. With several FASTAs
+    it is that of the first one recognised."""
     if "organism" in run:
         return run["organism"]
     remote = app.remote(run["profile"])
     text = remote.read_file(run["conf"])
     if text is None:
         return ""
-    fasta = conffile.parse(app.migrate(text)).get("FASTA") or ""
-    org = pio.guess_organism(fasta, remote.fasta_headers(fasta)) if fasta else ""
+    org = ""
+    for fasta in (conffile.parse(app.migrate(text)).get("FASTA") or "").split():
+        org = pio.guess_organism(fasta, remote.fasta_headers(fasta))
+        if org:
+            break
     app.store.update_run(run["id"], organism=org)
     return org
 

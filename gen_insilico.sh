@@ -19,10 +19,11 @@ if ! command -v ml &>/dev/null; then
 fi
 ml load dia-nn/2.2.0
 
-FASTA_ARGS="--fasta $FASTA"
-for f in $EXTRA_FASTAS; do
+FASTA_ARGS=""
+for f in $FASTA $EXTRA_FASTAS; do
     FASTA_ARGS="$FASTA_ARGS --fasta $f"
 done
+FASTA_ARGS="${FASTA_ARGS# }"
 
 CUT_ARG=""
 [[ -n "$ENZYME" ]] && CUT_ARG="--cut $ENZYME"

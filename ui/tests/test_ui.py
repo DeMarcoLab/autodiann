@@ -282,7 +282,12 @@ class EndToEndTest(unittest.TestCase):
         a = f"{self.tmp}/analysis"
         code, res = self.api("POST", "/api/conf/load", {"dir": a})
         self.assertFalse(res["exists"])
-        values = dict(self.good_values(), FASTA=f"{self.tmp}/missing.fasta", CPUS="many")
+        # Several FASTAs: each one is checked.
+        good = f"{self.tmp}/fasta/p.fasta"
+        values = dict(self.good_values(), FASTA=f"{good} {good}")
+        code, v = self.api("POST", "/api/validate", {"dir": a, "values": values})
+        self.assertNotIn("FASTA", {e["key"] for e in v["errors"]}, v)
+        values = dict(self.good_values(), FASTA=f"{good} {self.tmp}/missing.fasta", CPUS="many")
         code, v = self.api("POST", "/api/validate", {"dir": a, "values": values})
         self.assertEqual(code, 200, v)
         self.assertFalse(v["ok"])
@@ -325,7 +330,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(res["out_dir"], out)
         run = res["run"]
         conf_text = (self.tmp / "analysis" / "autodiann.conf").read_text()
-        self.assertIn("# Primary FASTA", conf_text)  # template comments kept
+        self.assertIn("# FASTA(s) of the proteome(s) of interest", conf_text)  # template comments kept
         self.assertIn(f"FASTA={self.tmp}/fasta/p.fasta", conf_text)
         self.assertEqual(run["summary"]["state"], "lost")  # not in the stub queue
 
