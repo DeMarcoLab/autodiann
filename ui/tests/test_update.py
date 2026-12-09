@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from autodiann_ui import server, update
@@ -141,7 +142,8 @@ class ReleaseTest(unittest.TestCase):
            "html_url": "https://github.com/x/y/releases/tag/v0.3.0", "body": "notes",
            "assets": [{"name": f"Autodiann-0.3.0{s}", "browser_download_url": f"https://dl/{s}"}
                       for s in ("-macos-arm64.dmg", "-macos-x86_64.dmg",
-                                "-windows-x64-setup.exe", "-linux-x86_64.tar.gz")]}
+                                "-windows-x64-setup.exe", "-linux-x86_64.tar.gz",
+                                "-macos-arm64.dmg.sha256")]}
 
     def test_asset_suffix(self):
         self.assertEqual(update.asset_suffix("Darwin", "arm64"), "-macos-arm64.dmg")
@@ -155,6 +157,11 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual((r["version"], r["tag"], r["error"]), ("0.3.0", "v0.3.0", ""))
         if update.asset_suffix():
             self.assertTrue(r["asset"]["name"].endswith(update.asset_suffix()))
+        with mock.patch.object(update, "asset_suffix", return_value="-macos-arm64.dmg"):
+            r = update.latest_release(fetch=lambda t: self.REL)
+        self.assertEqual(r["asset"], {"name": "Autodiann-0.3.0-macos-arm64.dmg",
+                                      "url": "https://dl/-macos-arm64.dmg",
+                                      "sha256_url": "https://dl/-macos-arm64.dmg.sha256"})
 
     def test_error_is_reported(self):
         def fail(t):

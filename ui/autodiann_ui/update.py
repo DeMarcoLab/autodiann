@@ -175,7 +175,10 @@ def latest_release(timeout=20, fetch=_release_json):
                date=rel.get("published_at") or "", url=rel.get("html_url") or RELEASES_URL,
                notes=(rel.get("body") or "")[:4000])
     suffix = asset_suffix()
-    for a in rel.get("assets") or []:
-        if suffix and a.get("name", "").endswith(suffix):
-            out["asset"] = {"name": a["name"], "url": a.get("browser_download_url", "")}
+    assets = {a.get("name", ""): a.get("browser_download_url", "")
+              for a in rel.get("assets") or []}
+    for name, url in assets.items():
+        if suffix and name.endswith(suffix):
+            out["asset"] = {"name": name, "url": url,
+                            "sha256_url": assets.get(f"{name}.sha256", "")}
     return out

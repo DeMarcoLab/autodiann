@@ -141,13 +141,14 @@ def quit_running():
         pass
 
 
-def install(src, dest_dir):
-    """Copy the app bundle into dest_dir, replacing an older copy; returns
-    the new path."""
+def install(src, dest_dir, name=None):
+    """Copy the app bundle into dest_dir (as name, default its own),
+    replacing an older copy; returns the new path."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / src.name
-    tmp = dest_dir / f".{src.name}.new-{os.getpid()}"
-    old = dest_dir / f".{src.name}.old-{os.getpid()}"
+    name = name or src.name
+    dest = dest_dir / name
+    tmp = dest_dir / f".{name}.new-{os.getpid()}"
+    old = dest_dir / f".{name}.old-{os.getpid()}"
     shutil.rmtree(tmp, ignore_errors=True)
     subprocess.run(["ditto", str(src), str(tmp)], check=True, capture_output=True)
     # The user has just opened the app (Gatekeeper's check is done); without

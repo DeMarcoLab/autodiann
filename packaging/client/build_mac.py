@@ -11,7 +11,9 @@ it again while it runs just brings the page back.
 
 Signing: set MAC_SIGN_ID (a "Developer ID Application: …" identity) to sign,
 and also MAC_NOTARY_PROFILE (a notarytool keychain profile) to notarize.
-Unsigned, users open it the first time with right-click > Open.
+Unsigned, users allow it once in System Settings > Privacy & Security > Open
+Anyway; updates installed from Settings > Updates (autodiann_ui.macupdate)
+are not quarantined and need no approval.
 """
 
 import argparse

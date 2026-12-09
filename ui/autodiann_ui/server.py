@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, askpass, conffile, focus, inspect, pio, provision, runfiles, update
+from . import __version__, askpass, conffile, focus, inspect, macupdate, pio, provision, runfiles, update
 from .remote import Remote
 from .session import default_transport
 from .ssh import LocalShell, NotConnected, RemoteError
@@ -141,6 +141,7 @@ class App:
         self.installs = {}  # server bundle installs: {profile name: InstallJob}
         self.code_version = _local_commit()
         self._release = None  # the newest GitHub release, for an installed copy
+        self._app_update = None  # macupdate.Job: this app updating itself
 
     # -- plumbing -----------------------------------------------------------------
 
@@ -375,7 +376,32 @@ def update_status(app, body, query):
         if action == "fetch" or app._release is None:
             app._release = update.latest_release()
         out["release"] = app._release
+        if sys.platform == "darwin":
+            out["app_install"] = macupdate.where()
     return out
+
+
+@route("POST", "/api/update/app")
+def update_app(app, body, query):
+    """macOS: download the newest release and install it over this app,
+    then restart from it (macupdate)."""
+    job = app._app_update
+    if job and job.state in ("downloading", "installing", "restarting"):
+        return job.view()
+    rel = app._release
+    if not rel or not rel.get("asset") or rel.get("version") != body.get("version"):
+        raise ValueError("Check for updates again first.")
+    w = macupdate.where()
+    if w["reason"]:
+        raise ValueError(f"Cannot update in place: {w['reason']}.")
+    app._app_update = macupdate.Job(rel, w["path"], app.restart_argv).start()
+    return app._app_update.view()
+
+
+@route("GET", "/api/update/app")
+def update_app_status(app, body, query):
+    job = app._app_update
+    return job.view() if job else {"state": "", "error": ""}
 
 
 def _server_version(app):

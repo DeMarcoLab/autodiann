@@ -2365,11 +2365,48 @@ function updatesPanel(rid) {
       h("td", { class: "act" }, r.behind && !r.ahead && !r.error ? h("button", { class: "small", disabled: busy, onclick: () => pull([t]) }, "Update") : null));
   };
 
+  // macOS: download and install the release over this app, then restart
+  // into it. Fetched by the app, the update is not quarantined, so it opens
+  // without Gatekeeper's prompt (macupdate.py).
+  const installApp = async (rel) => {
+    if (!confirm(`Install Autodiann ${rel.version} over this app and restart it?\n\nRuns on the cluster are not affected.`)) return;
+    busy = true; draw();
+    const show = (j) => {
+      const mb = (n) => (n / 1048576).toFixed(0);
+      const what = j.state === "downloading" ? `Downloading ${rel.asset.name}${j.total ? ` (${mb(j.done)} of ${mb(j.total)} MB)` : j.done ? ` (${mb(j.done)} MB)` : ""}…`
+        : j.state === "installing" ? "Installing…" : `Restarting Autodiann ${rel.version}…`;
+      out.replaceChildren(h("div", { class: "callout info" }, h("span", { class: "spinner" }), " ", what));
+    };
+    let j = await attempt(() => api("POST", "/api/update/app", { version: rel.version }), "Update");
+    while (j && ["downloading", "installing", "restarting"].includes(j.state)) {
+      show(j);
+      await new Promise((r) => setTimeout(r, 1000));
+      try { j = await api("GET", "/api/update/app"); } catch (e) { j = { state: "restarting" }; break; }
+    }
+    if (j && j.state === "restarting") {
+      show(j);
+      for (let i = 0; i < 90; i++) {
+        try { const p = await api("GET", "/api/ping"); if (p.version === rel.version) { location.reload(); return; } } catch (e) { /* not up yet */ }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      busy = false; draw();
+      out.replaceChildren(h("div", { class: "callout bad" }, "Autodiann did not come back after the update; quit it from the menu bar and open it again."));
+      return;
+    }
+    busy = false; draw();
+    if (!j) { out.replaceChildren(); return; }
+    out.replaceChildren(j.state === "installed"
+      ? h("div", { class: "callout ok" }, `Autodiann ${rel.version} is installed. Quit this app and open it again to use it.`)
+      : h("div", { class: "callout bad" }, "The update was not installed: ", h("span", { class: "mono" }, j.error || j.state)));
+  };
+
   // An installed copy of this app: its version against the newest release.
   const appRow = (rel) => {
     const v = st.client_version;
     const newer = rel.version && cmpVersion(v, rel.version) < 0;
     const link = (url, text) => h("a", { href: url, target: "_blank", rel: "noopener" }, text);
+    const ai = st.app_install;  // macOS only: can this app replace itself
+    const selfInstall = newer && rel.asset && ai && !ai.reason;
     return h("table", { class: "files" }, h("tr", {},
       h("td", {}, h("b", {}, "autodiann (this app)"), h("div", { class: "fname muted small" }, "installed from a release")),
       h("td", {}, h("span", { class: "mono" }, v),
@@ -2379,10 +2416,14 @@ function updatesPanel(rid) {
           : newer ? h("span", { class: "badge queued" }, `${rel.version} available`)
           : h("span", { class: "badge done" }, "up to date"),
         newer && rel.notes ? h("details", {}, h("summary", { class: "small" }, "What's new"), h("pre", { class: "small", style: "white-space:pre-wrap" }, rel.notes)) : null,
-        newer ? h("div", { class: "muted small" }, "Download it, quit this app and install the new one over it (your profiles and settings are kept). ",
-          "Then upgrade the cluster's server from this panel if it asks.") : null),
+        newer ? h("div", { class: "muted small" }, selfInstall
+          ? "Install it here: the app downloads it, replaces itself and restarts (your profiles and settings are kept). "
+          : "Download it, quit this app and install the new one over it (your profiles and settings are kept). ",
+          "Then upgrade the cluster's server from this panel if it asks.") : null,
+        newer && rel.asset && ai && ai.reason ? h("div", { class: "muted small" }, `Cannot update in place: ${ai.reason}.`) : null),
       h("td", { class: "act" },
-        newer && rel.asset ? h("button", { class: "small primary", title: rel.asset.name, onclick: () => window.open(rel.asset.url, "_blank", "noopener") }, "Download")
+        selfInstall ? h("button", { class: "small primary", disabled: busy, title: rel.asset.name, onclick: () => installApp(rel) }, "Install and restart")
+          : newer && rel.asset ? h("button", { class: "small primary", title: rel.asset.name, onclick: () => window.open(rel.asset.url, "_blank", "noopener") }, "Download")
           : newer || rel.error ? link(rel.url, "Releases page") : null)));
   };
 
