@@ -485,6 +485,25 @@ class PioEndToEndTest(unittest.TestCase):
         self.assertEqual((code, b["id"], b["params"]["name"]), (200, a["id"], "a1"))
         self.assertEqual(b["params"]["config"]["nodes"][rf]["params"]["min_proteins_per_run"], 900)
 
+    def test_runs_of_several_reports(self):
+        other = self.tmp / "human" / "final" / "report.parquet"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([self.py, "-c",
+                        "import pyarrow as pa, pyarrow.parquet as pq, sys; "
+                        "pq.write_table(pa.table({'Run': ['ctrl_1', 'new_1'], 'Precursor.Id': ['a', 'b']}), sys.argv[1])",
+                        str(other)], check=True)
+        body = {"report": str(self.report), "more_reports": [str(other)]}
+        code, res = self.api("POST", "/api/pio/runs", dict(body, combine="merge", report_label="dros"))
+        self.assertEqual(code, 200, res)
+        self.assertIn("new_1", res["runs"])
+        self.assertEqual(res["sources"]["ctrl_1"], "dros,human")
+        self.assertEqual(res["sources"]["trt_1"], "dros")
+        code, res = self.api("POST", "/api/pio/runs", dict(body, combine="distinct", report_label="a"))
+        self.assertEqual(code, 200, res)
+        self.assertIn("a/ctrl_1", res["runs"])
+        self.assertIn("human/ctrl_1", res["runs"])
+        self.assertEqual(res["sources"]["human/new_1"], "human")
+
     def test_open_version1_folder(self):
         out = self.tmp / "v1"
         (out / "stages" / "load").mkdir(parents=True)
@@ -925,6 +944,33 @@ class FollowUpFinaliseTest(unittest.TestCase):
                              {"simplify": True, "go_organism": "mmusculus"})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ReportSourcesTest(unittest.TestCase):
+    def test_labels_match_proteomeio(self):
+        params = {"report": "/a/dros/final/report.parquet", "report_label": "",
+                  "more_reports": ["/b/human/diann-result/final/report.parquet",
+                                   "mine = /c/x.parquet", "/d/human/final/report.parquet"]}
+        got = pio.report_sources(params)
+        self.assertEqual([lab for lab, _ in got], ["dros", "human", "mine", "human-2"])
+        if OPTIONS.exists():
+            self.assertEqual(got, load_options().report_sources(params))
+        with self.assertRaises(ValueError):
+            pio.report_sources(dict(params, more_reports=["x = /b", "x = /c"]))
+
+    def test_local_copies_keep_labels(self):
+        cfg = {"nodes": {"n1": {"step": "read", "params": {
+            "report": "/c/dros/final/report.parquet",
+            "more_reports": ["/c/human/final/report.parquet"]}}}}
+        out = pio.with_report(cfg, "/l/input/report.parquet", "/l")
+        p = out["nodes"]["n1"]["params"]
+        self.assertEqual(p["report"], "/l/input/report.parquet")
+        self.assertEqual(p["report_label"], "dros")
+        self.assertEqual(p["more_reports"], ["human = /l/input/more/human.parquet"])
+        self.assertEqual([lab for lab, _ in pio.report_sources(p)], ["dros", "human"])
+        # Without out_dir (a cluster analysis) the further reports stay.
+        self.assertEqual(pio.with_report(cfg, "/x.parquet")["nodes"]["n1"]["params"]["more_reports"],
+                         ["/c/human/final/report.parquet"])
 
 
 class RunFoldersTest(unittest.TestCase):

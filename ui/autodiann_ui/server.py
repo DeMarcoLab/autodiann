@@ -1013,6 +1013,10 @@ def _pio_ui(params):
     ui = {k: params.get(k) for k in ("name", "run_id", "resources")}
     if _is_local(params):
         ui.update(where="local", source_report=_report(params))
+        rp = pio.read_params(params.get("config") or {})
+        if rp.get("more_reports"):
+            # The further reports on the cluster (the config reads copies).
+            ui["source_read"] = {k: rp.get(k) for k in ("report_label", "more_reports")}
     return ui
 
 
@@ -1063,9 +1067,30 @@ def _fetch_report(app, a, state):
     inputs = pio.inputs_list(source)
     if inputs:
         wanted.append(inputs)
+    # Further reports of the Read step: input/more/<label>.parquet each.
+    targets = {}
+    rp = pio.read_params(params.get("config") or {})
+    if rp.get("more_reports"):
+        keep = set()
+        for lab, path in pio.report_sources(dict(rp, report=source))[1:]:
+            st = remote.stat(path)
+            if st is None:
+                raise RemoteError(f"there is no report at {path} on the cluster")
+            to = Path(pio.local_more_report(params["out_dir"], lab))
+            keep.add(to.name)
+            if not (to.is_file() and (to.stat().st_size, int(to.stat().st_mtime)) == st):
+                wanted.append(path)
+                targets[path] = to
+        more = dest / "more"
+        if more.is_dir():
+            for f in more.iterdir():
+                if f.name not in keep and f.suffix == ".parquet":
+                    f.unlink()
     for path in wanted:
         name = path.rsplit("/", 1)[-1]
-        job, incoming = _download_into(remote.conn, path, dest)
+        if path in targets:
+            targets[path].parent.mkdir(parents=True, exist_ok=True)
+        job, incoming = _download_into(remote.conn, path, targets[path].parent if path in targets else dest)
         state["job"] = job
         ok, err = job.wait()
         state["job"] = None
@@ -1079,7 +1104,8 @@ def _fetch_report(app, a, state):
                 (dest / name).unlink(missing_ok=True)  # per-file status only
                 continue
             raise RemoteError(f"copying {path} failed: {err or 'no file arrived'}")
-        os.replace(got, dest / ("report.parquet" if path == source else name))
+        os.replace(got, targets[path] if path in targets
+                   else dest / ("report.parquet" if path == source else name))
         shutil.rmtree(incoming, ignore_errors=True)
 
 
@@ -1092,7 +1118,7 @@ def _start_local(app, a, run, replace=False):
     params = dict(a["params"], profile=a["profile"])
     out = params["out_dir"]
     prem, spec = _pio_job(app, params, run)
-    prem.submit(spec, _pio_ui(params), pio.with_report(params["config"], pio.local_report(out)),
+    prem.submit(spec, _pio_ui(params), pio.with_report(params["config"], pio.local_report(out), out),
                 launch=False, replace=replace)
     # The status file is about to say "fetching": the job to stop, from it now.
     old_job = (pio.read_local_status(out).get("job_id") or "") if replace else ""
@@ -1185,6 +1211,14 @@ def pio_runs(app, body, query):
     # the names come from autodiann's list of processed files.
     p = app.profile()
     prem = _pio(app) if p.get("proteomeio_dir") else pio.PioRemote(app.remote(), "", "/nonexistent")
+    if body.get("more_reports"):
+        # Several reports read together: their runs as the Read step names them.
+        srcs = pio.report_sources({k: body.get(k) for k in ("report", "report_label", "more_reports")})
+        if any(not path.startswith("/") for _, path in srcs):
+            raise ValueError("Give every further report as an absolute path.")
+        if not p.get("proteomeio_dir"):
+            raise ValueError("Listing the runs of several reports needs proteomeio set up on the cluster (Settings).")
+        return prem.runs_of(report, srcs, body.get("combine") or "merge")
     return prem.runs(report, fallback, stagemap)
 
 
@@ -1217,6 +1251,9 @@ def pio_load(app, body, query):
         config = prem.migrate(out_dir, config)
     if where == "local" and ui.get("source_report"):
         config = pio.with_report(config, ui["source_report"])  # the cluster's report
+        for n in (config.get("nodes") or {}).values():
+            if n.get("step") == "read" and ui.get("source_read"):
+                n.setdefault("params", {}).update(ui["source_read"])
     params = {"name": ui.get("name") or out_dir.rsplit("/", 1)[-1], "out_dir": out_dir,
               "run_id": ui.get("run_id") or "", "resources": ui.get("resources") or {},
               "config": config, "where": where}
@@ -1228,7 +1265,7 @@ def pio_save(app, body, query):
     params = _keep_followed(app, _pio_params(body))
     config = params["config"]
     if _is_local(params):
-        config = pio.with_report(config, pio.local_report(params["out_dir"]))
+        config = pio.with_report(config, pio.local_report(params["out_dir"]), params["out_dir"])
     _pio_for(app, params["where"]).save(params["out_dir"], _pio_ui(params), config)
     return _refresh_analysis(app, _put_analysis(app, params))
 

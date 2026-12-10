@@ -784,7 +784,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     status: (a && a.status) || {},
     channels: [], runsNote: "", orgdbs: null, tables: {},
     // Run -> the folder its raw file came from (label, full path), for a run's report.
-    folders: {}, folderPaths: {},
+    folders: {}, folderPaths: {}, sources: {},
     sel: null, focusPlot: null, compare: null, via: {}, tab: "params",
     pick: makePick(), pickWhere: "branch", pickStage: "after", openLists: new Set(),
     flowSig: "", outSig: "",
@@ -807,6 +807,13 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   const report = () => (st.config.nodes[rootId()] || { params: {} }).params.report || "";
   const readsInterim = () => /\/interim\/report\.parquet$/.test(report());
   const setReportParam = (v) => { st.config.nodes[rootId()].params.report = v; };
+  // What /api/pio/runs needs: the report and the Read step's further reports.
+  const runsBody = () => {
+    const p = (st.config.nodes[rootId()] || { params: {} }).params;
+    return { report: report(), run_id: st.run_id, more_reports: p.more_reports || [], report_label: p.report_label || "", combine: p.combine || "merge" };
+  };
+  const moreReports = () => ((st.config.nodes[rootId()] || { params: {} }).params.more_reports || []).length > 0;
+  const combineMode = () => (st.config.nodes[rootId()] || { params: {} }).params.combine || "merge";
   const active = () => !!st.status.active;
   // A live analysis's job is mostly an automatic update (after each interim
   // report); running by hand stops it and starts one with these settings.
@@ -1458,6 +1465,21 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
 
   // Edit one parameter of the selected node: update the draft and the views
   // that show it (the parameter panel itself only when fields depend on it).
+  // The Read step's further reports changed (on leaving the field): runs
+  // again from every report; merging separate searches turns normalisation on
+  // (DIA-NN normalised each search on its own).
+  const READS_KEYS = ["more_reports", "combine", "report_label"];
+  function reportsChanged() {
+    if (moreReports() && combineMode() === "merge") {
+      const off = Object.values(st.config.nodes).filter((n) => n.step === "normalize" && n.skip);
+      if (off.length && !st.normalizeAsked) {
+        for (const n of off) n.skip = false;
+        st.normalizeAsked = true;
+        toast("Merging separate searches: Normalisation turned on (each search was normalised by DIA-NN on its own)");
+      }
+    }
+    loadRuns(true);
+  }
   function setParam(id, k, v, redraw) {
     st.config.nodes[id].params[k] = v;
     refreshDraftState();
@@ -1483,7 +1505,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         sel.replaceChildren(...choices().map((c) => h("option", { value: c }, (f.labels && f.labels[c]) || c || "(choose)")));
         sel.value = vals[f.key] ?? "";
       };
-      const sel = h("select", { onchange: (e) => set(e.target.value, true),
+      const sel = h("select", { onchange: (e) => { set(e.target.value, true); if (id === rootId() && READS_KEYS.includes(f.key)) reportsChanged(); },
         onmousedown: f.type === "condition" ? (e) => fill(e.target) : null,
         onfocus: f.type === "condition" ? (e) => fill(e.target) : null });
       fill(sel);
@@ -1509,7 +1531,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     }
     if (f.type === "lines") {
       return h("textarea", { rows: 3, class: "mono", placeholder: f.placeholder || "",
-        oninput: (e) => set(e.target.value.split("\n").map((x) => x.trim()).filter(Boolean)) }, (v || []).join("\n"));
+        oninput: (e) => set(e.target.value.split("\n").map((x) => x.trim()).filter(Boolean)),
+        onchange: id === rootId() && READS_KEYS.includes(f.key) ? () => reportsChanged() : null }, (v || []).join("\n"));
     }
     const shown = f.type === "list" ? (v || []).join(" ") : v ?? "";
     const parse = (text) => {
@@ -1524,7 +1547,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const input = h("input", { type: "text", class: f.type === "path" || f.type === "list" ? "mono" : "", value: shown,
       placeholder: f.placeholder || (f.optional ? "(automatic)" : ""),
       oninput: (e) => set(parse(e.target.value)),
-      onchange: f.key === "contam_keywords" ? () => st.drawSampleRows && afterPointer(st.drawSampleRows) : null });
+      onchange: f.key === "contam_keywords" ? () => st.drawSampleRows && afterPointer(st.drawSampleRows)
+        : id === rootId() && READS_KEYS.includes(f.key) ? () => reportsChanged() : null });
     if (f.type !== "path") return input;
     return h("div", { class: "inline" }, input, h("button", { onclick: async () => {
       const path = await pickPath({ title: f.label, mode: "file", start: (input.value || "~").replace(/\/[^/]*$/, "") || "~" });
@@ -1629,21 +1653,27 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   const excludedBy = (r) => (pv(rootId(), "contam_keywords") || []).find((k) => r.includes(k));
   // Raw-data folders: kept from /api/pio/runs. With runs from two or more
   // folders a new samples table starts with one batch per folder.
-  const keepFolders = (res) => { st.folders = res.folder_labels || {}; st.folderPaths = res.folders || {}; };
+  const keepFolders = (res) => { st.folders = res.folder_labels || {}; st.folderPaths = res.folders || {}; st.sources = res.sources || {}; };
+  // The report(s) each run is in, with further reports (Read step).
+  const nSources = () => new Set(Object.values(st.sources || {}).flatMap((x) => x.split(","))).size;
   const nFolders = () => new Set(Object.values(st.folders)).size;
-  const newSampleRow = (r) => ({ run: r, include: true, batch: nFolders() >= 2 && st.folders[r] ? st.folders[r] : "all", condition: "unknown", time: null });
+  // Distinct runs from several reports start with one batch per report.
+  const newSampleRow = (r) => ({ run: r, include: true,
+    batch: nSources() >= 2 && combineMode() === "distinct" && st.sources[r] ? st.sources[r]
+      : nFolders() >= 2 && st.folders[r] ? st.folders[r] : "all",
+    condition: "unknown", time: null });
 
   // Run names and channels from the report. fill: (re)build the samples
   // tables still without one, keeping what is set for runs already in them.
   async function loadRuns(fill) {
     if (!report().startsWith("/")) return;
-    const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
+    const res = await attempt(() => api("POST", "/api/pio/runs", runsBody()), "Runs");
     if (!res || !current(rid)) return;
     st.reportMissing = !!res.missing;
     st.runsFromList = !!res.missing && res.runs.length > 0;
     st.channels = res.channels;
     keepFolders(res);
-    st.runsNote = res.note || "";
+    st.runsNote = res.note || ((res.missing_reports || []).length ? `Not found: ${res.missing_reports.join(", ")}` : "");
     const mx = res.channels.length >= 2;
     const hasSplit = Object.values(st.config.nodes).some((n) => n.step === "channel_split");
     // Without the report it is not known yet whether it is multiplexed.
@@ -1711,7 +1741,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     if (!params.samples) {
       box.append(h("div", { class: "callout info small" }, "No samples table: every run goes forward with one batch and no conditions (no differential abundance). ",
         h("button", { class: "small", disabled: !report().startsWith("/") || null, onclick: async () => {
-          const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
+          const res = await attempt(() => api("POST", "/api/pio/runs", runsBody()), "Runs");
           if (!res || !current(rid)) return;
           if (!res.runs.length) { toast("No report yet, and no processed runs to list", "warn"); return; }
           st.channels = res.channels;
@@ -1724,6 +1754,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const rows = params.samples;
     const withTime = isMx() && turnoverOn();
     const withFolder = nFolders() >= 2;
+    const withSource = nSources() >= 2;
     const covs = [...new Set(rows.flatMap((x) => Object.keys(x.covariates || {})))].sort();
     const ids = Object.fromEntries(nodeRows(id, "runs.csv", () => st.drawSampleRows && st.drawSampleRows()).map((r) => [String(r.Run), r]));
     const sub = h("input", { type: "text", placeholder: "run-name substring", style: "width:170px" });
@@ -1772,7 +1803,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const rowsBox = h("div", { style: "max-height:520px;overflow:auto;margin-top:8px" });
     const drawRows = () => put(rowsBox,
       h("table", { class: "files samples" },
-        h("tr", {}, th("Use"), th("Run"), withFolder ? th("Folder", "The folder the run's raw file came from") : null, th("Condition"), th("Batch"),
+        h("tr", {}, th("Use"), th("Run"), withFolder ? th("Folder", "The folder the run's raw file came from") : null,
+          withSource ? th("Source", "The report(s) the run is in (Read report: further reports)") : null, th("Condition"), th("Batch"),
           th("Subject", "Paired / repeated-measures designs: block on subject in the differential-abundance step"),
           covs.map((c) => th(c, "Numeric covariate (a term of the DE fit)", h("button", { class: "link small", title: `Remove ${c}`, onclick: () => {
             for (const x of rows) if (x.covariates) { delete x.covariates[c]; if (!Object.keys(x.covariates).length) delete x.covariates; }
@@ -1790,6 +1822,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
               ex ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" }, `Excluded by name ("${ex}", Read report)`) : null,
               idr.duplicate_of ? h("div", { class: "small", style: "color:var(--warn);font-family:inherit" }, `Same content as ${idr.duplicate_of}`) : null),
             withFolder ? h("td", { class: "muted small", title: st.folderPaths[x.run] || null }, st.folders[x.run] || "—") : null,
+            withSource ? h("td", { class: "muted small" }, (st.sources[x.run] || "—").replace(/,/g, ", ")) : null,
             h("td", {}, cell(x, "condition", "120px")),
             h("td", {}, cell(x, "batch", "80px")),
             h("td", {}, cell(x, "subject", "80px")),
@@ -1820,7 +1853,15 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
             for (const x of rows) if (st.folders[x.run]) { x.batch = st.folders[x.run]; n++; }
             toast(`batch set from the raw folder on ${n} run(s)`);
             drawRows(); changed();
-          } }, "Batch by raw folder")),
+          } }, "Batch by raw folder"),
+        withSource ? ["batch", "condition"].map((field) => h("button", { class: "small",
+          title: `Set each run's ${field} to the label of the report it is in (runs in several reports: their labels joined by +)`,
+          onclick: () => {
+            let n = 0;
+            for (const x of rows) if (st.sources[x.run]) { x[field] = st.sources[x.run].split(",").join("+"); n++; }
+            toast(`${field} set from the source report on ${n} run(s)`);
+            drawRows(); drawCounts(); changed();
+          } }, `${field === "batch" ? "Batch" : "Condition"} by source`)) : null),
       h("div", { class: "row small", style: "margin-bottom:10px" },
         h("button", { class: "small", onclick: () => {
           const name = (prompt("Covariate name (a numeric value per run, e.g. a cell-cycle score):") || "").trim();
@@ -2261,6 +2302,9 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       stageSel,
       h("button", { class: "small", disabled: !target || null, title: why || `${note}: leave these out`, onclick: act("exclude") }, "Exclude"),
       h("button", { class: "small", disabled: !target || null, title: why || `${note}: keep only these`, onclick: act("alone") }, "Analyse alone"),
+      k === "protein" && CAT.protein_sets ? h("button", { class: "small", disabled: !from || null,
+        title: "Name these protein groups as a set in the Protein sets step (added above if there is none), to keep or drop them, or compare them, by name",
+        onclick: () => saveAsSet() }, "Save as set…") : null,
       h("button", { class: "small link", title: "Copy the ids, one per line", onclick: () => {
         navigator.clipboard.writeText(items.map(([id]) => id).join("\n")).then(() => toast(`Copied ${items.length} id${items.length === 1 ? "" : "s"}`), () => toast("Could not copy", "bad"));
       } }, "Copy"),
@@ -2308,7 +2352,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       const rows = await fetchTable(`${st.out_dir}/${ss.dir}/runs.csv`, ss.record.finished).catch(() => null);
       if (rows && rows.length) return rows.map((r) => newSampleRow(String(r.Run)));
     }
-    const res = await attempt(() => api("POST", "/api/pio/runs", { report: report(), run_id: st.run_id }), "Runs");
+    const res = await attempt(() => api("POST", "/api/pio/runs", runsBody()), "Runs");
     if (res) keepFolders(res);
     return res && res.runs.length ? res.runs.map(newSampleRow) : null;
   }
@@ -2353,6 +2397,41 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       st.config.nodes[moved].parent = id;
     }
     return id;
+  }
+
+  // The selected protein groups as a named set ("name = ids:..." in the
+  // Protein sets step above the plot; one is added below the peptide or
+  // precursor filter when there is none).
+  function saveAsSet() {
+    const from = pickFrom();
+    if (!from) return;
+    const name = (prompt("Name of the protein set (letters, digits, _ . + -):") || "").trim();
+    if (!name) return;
+    if (!/^[A-Za-z0-9_.+-]{1,64}$/.test(name)) { toast("Set names: letters, digits, _ . + - only", "bad"); return; }
+    const ids = [...st.pick.sel.protein.keys()];
+    const line = `${name} = ids:${ids.join(",")}`;
+    let sid = null;
+    for (let a = from; a && !sid; a = tree().T[a].parent) if (st.config.nodes[a].step === "protein_sets") sid = a;
+    if (sid) {
+      const n = st.config.nodes[sid];
+      const had = (n.params.sets || []).some((l) => l.split("=")[0].trim() === name);
+      if (had && !confirm(`Replace the set ${name}?`)) return;
+      n.params.sets = [...(n.params.sets || []).filter((l) => l.split("=")[0].trim() !== name), line];
+      n.skip = false;
+    } else {
+      let at = null;
+      for (const s of ["peptide_filter", "precursor_filter"]) {
+        for (let a = from; a && !at; a = tree().T[a].parent) if (st.config.nodes[a].step === s && !st.config.nodes[a].skip) at = a;
+        if (at) break;
+      }
+      for (let a = from; a && !at; a = tree().T[a].parent) if (st.config.nodes[a].step === "precursor_filter") at = a;
+      if (!at) { toast("No precursor filter above this plot to add a Protein sets step below", "bad"); return; }
+      sid = addNode("protein_sets", at, { insert: true, params: { sets: [line] } });
+    }
+    st.pick.clear();
+    structureChanged(sid);
+    focusNode(sid);
+    toast(`Set ${name}: ${ids.length} protein group${ids.length === 1 ? "" : "s"} in the Protein sets step. Run it to apply.`);
   }
 
   // Proteins: before quantification, the Manual protein removal step (the

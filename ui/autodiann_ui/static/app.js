@@ -2382,6 +2382,10 @@ function updatesPanel(rid) {
       show(j);
       await new Promise((r) => setTimeout(r, 1000));
       try { j = await api("GET", "/api/update/app"); } catch (e) { j = { state: "restarting" }; break; }
+      // The server re-execs itself shortly after it says "restarting"; the
+      // page can miss that state and reach the new server, which has no job
+      // (state ""). Treat that as the restart.
+      if (j && !j.state) { j = { state: "restarting" }; break; }
     }
     if (j && j.state === "restarting") {
       show(j);

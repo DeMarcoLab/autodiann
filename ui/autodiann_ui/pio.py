@@ -282,12 +282,80 @@ def local_report(out_dir):
     return f"{out_dir.rstrip('/')}/{LOCAL_INPUT}/report.parquet"
 
 
-def with_report(config, report):
-    """A copy of config with every read node reading report."""
+# The Read report step's labels for its reports, as proteomeio's
+# options.source_label / report_sources give them (proteomeio is on the
+# cluster, so not importable here): keep the two in step.
+_GENERIC_DIRS = {"final", "interim", "diann-result", "diann_result", "diann", "report",
+                 "reports", "result", "results", "out", "output", "input", ""}
+
+
+def source_label(path):
+    parts = str(path).replace("\\", "/").rstrip("/").split("/")
+    stem = re.sub(r"\.(parquet|tsv|csv|txt)$", "", parts[-1], flags=re.I) if parts else ""
+    if stem and stem.lower() not in _GENERIC_DIRS and not stem.lower().startswith("report"):
+        return stem
+    for d in reversed(parts[:-1]):
+        if d.lower() not in _GENERIC_DIRS:
+            return d
+    return stem or "report"
+
+
+def report_sources(params):
+    """[(label, path)] of a read node's params: its report, then its further
+    reports. Raises ValueError on a repeated or invalid label."""
+    more = params.get("more_reports") or []
+    if isinstance(more, str):
+        more = more.splitlines()
+    given = [((params.get("report_label") or "").strip(), (params.get("report") or "").strip())]
+    for line in more:
+        line = str(line).strip()
+        if not line:
+            continue
+        lab, sep, path = line.partition("=")
+        if not sep or lab.strip().startswith("/"):
+            lab, path = "", line
+        given.append((lab.strip(), path.strip()))
+    out, seen = [], set()
+    for lab, path in given:
+        if lab and lab in seen:
+            raise ValueError(f"two reports are labelled {lab!r}")
+        if not lab:
+            base = lab = source_label(path)
+            i = 2
+            while lab in seen:
+                lab, i = f"{base}-{i}", i + 1
+        if "/" in lab or ":" in lab:
+            raise ValueError(f"report label {lab!r}: no '/' or ':' in a label")
+        seen.add(lab)
+        out.append((lab, path))
+    return out
+
+
+def read_params(config):
+    """The read node's params of a (version-2) config ({} if none)."""
+    root = next((n for n in (config.get("nodes") or {}).values() if n.get("step") == "read"), {})
+    return root.get("params") or {}
+
+
+def local_more_report(out_dir, label):
+    """Where a local analysis keeps its copy of a further report."""
+    return f"{out_dir.rstrip('/')}/{LOCAL_INPUT}/more/{label}.parquet"
+
+
+def with_report(config, report, out_dir=None):
+    """A copy of config with every read node reading report. With out_dir (a
+    local analysis), further reports read their copies there, each keeping
+    its label."""
     cfg = json.loads(json.dumps(config))
     for n in (cfg.get("nodes") or {}).values():
         if n.get("step") == "read":
-            n.setdefault("params", {})["report"] = report
+            p = n.setdefault("params", {})
+            if out_dir and p.get("more_reports"):
+                srcs = report_sources(p)
+                p["report_label"] = srcs[0][0]
+                p["more_reports"] = [f"{lab} = {local_more_report(out_dir, lab)}"
+                                     for lab, _ in srcs[1:]]
+            p["report"] = report
     return cfg
 
 
@@ -583,6 +651,44 @@ for p in {pk}; do [ -d "$ENV/lib/R/library/$p" ] && echo "$p"; done | tr '\\n' '
         data = _json_or(text.splitlines()[-1] if text else "")
         if not data:
             raise_remote("could not read the proteomeio stage spec", out, err)
+        return data
+
+    def runs_of(self, report, more=(), combine="merge"):
+        """Runs of several reports read together (the Read step's further
+        reports): more is [(label, path)] after report's own (label, path).
+        Merge: runs matched by name; distinct: label/run. "sources" maps
+        each run to the labels of the reports it is in."""
+        srcs = [tuple(x) for x in more]
+        args = " ".join(f"{quote(lab)} {quote(path)}" for lab, path in srcs)
+        _, out, err = self.remote._run(self._resolve() + f'''
+"$ENV/bin/python" - {quote(combine)} {args} <<'PYEOF' 2>&1 || echo "#fail"
+import json, os, sys
+import pyarrow.parquet as pq
+combine, rest = sys.argv[1], sys.argv[2:]
+runs, chans, missing = {{}}, set(), []
+for lab, path in zip(rest[0::2], rest[1::2]):
+    if not os.path.isfile(path):
+        missing.append(path)
+        continue
+    f = pq.ParquetFile(path)
+    cols = [c for c in ("Run", "Channel") if c in f.schema_arrow.names]
+    t = f.read(columns=cols)
+    for r in set(t.column("Run").to_pylist()):
+        name = r if combine == "merge" else f"{{lab}}/{{r}}"
+        runs.setdefault(name, []).append(lab)
+    if "Channel" in cols:
+        chans |= {{c for c in t.column("Channel").to_pylist() if c}}
+print(json.dumps({{"runs": sorted(runs), "channels": sorted(chans), "source": "report",
+                  "sources": {{r: ",".join(v) for r, v in runs.items()}},
+                  "missing_reports": missing}}))
+PYEOF
+''', timeout=180)
+        text = _text(out).strip()
+        data = _json_or(text.splitlines()[-1] if text else "")
+        if not data:
+            raise_remote("could not read the runs of the reports", out, err)
+        if data["missing_reports"] and len(data["missing_reports"]) == len(srcs):
+            data["missing"] = True
         return data
 
     def runs(self, report, fallback_list="", stagemap=""):
