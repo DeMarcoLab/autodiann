@@ -231,6 +231,58 @@ PYEOF
             raise ValueError(f"Could not create {data['path']}: {data['error']}")
         return data
 
+    # -- QC runs (qc_runs.py) ------------------------------------------------
+
+    def _qc_vars(self, out_dir, conf):
+        o = out_dir.rstrip("/")
+        return (f"o={quote(o)}\n"
+                f"t={quote(self.dir + '/qc_runs.py')}\n"
+                'env="$o/.autodiann_state/diann_env.sh"\n'
+                f"conf={quote(conf or '')}\n")
+
+    def qc_summary(self, out_dir, conf=""):
+        """QC rows and thresholds of a run (qc_runs.py summary), plus the
+        state of a backfill job: {..., backfill: {job_id, state, log}}."""
+        rc, out, err = self._run(self._qc_vars(out_dir, conf) + f'''
+if [ -f "$t" ]; then python3 "$t" summary --env "$env" --conf "$conf"; else echo '{{"missing": true}}'; fi
+echo {SEP}
+j=$(cat "$o/qc/backfill_job" 2>/dev/null)
+echo "$j"
+[ -n "$j" ] && squeue -h -j "$j" -o %T 2>/dev/null
+echo {SEP}
+[ -f "$o/qc/backfill.log" ] && tail -c 2000 "$o/qc/backfill.log"
+''')
+        parts = _sections(out) + ["", "", ""]
+        data = _json_or(parts[0])
+        if data is None:
+            raise_remote("could not read the QC metrics", out, err)
+        job = parts[1].splitlines() + ["", ""]
+        data["backfill"] = {"job_id": job[0].strip(), "state": job[1].strip().lower(),
+                            "log": parts[2].strip()}
+        return data
+
+    def qc_backfill(self, out_dir, conf="", force=False):
+        """Queue a short Slurm job that builds the QC rows from the run's
+        reports (qc_runs.py backfill; needs pandas, from the omics env).
+        Returns the job id."""
+        py = self.dir + "/../../envs/omics/bin/python"
+        force_arg = " --force" if force else ""
+        rc, out, err = self._run(self._qc_vars(out_dir, conf) + f'''
+[ -f "$t" ] || {{ echo "qc_runs.py is not in {self.dir}; update autodiann on the cluster" >&2; exit 3; }}
+py={quote(py)}; [ -x "$py" ] || py=python3
+part=$(sed -n 's/^SLURM_PARTITION=["'"'"']*\\([^"'"'"' ]*\\).*/\\1/p' "$conf" 2>/dev/null | tail -n 1)
+mkdir -p "$o/qc" || exit 1
+cmd="$py $t backfill --env $env --conf $conf{force_arg}"
+j=$(sbatch --parsable --job-name=autodiann-qc --partition="${{part:-research}}" --cpus-per-task=2 \\
+      --mem=16G --time=01:00:00 --output="$o/qc/backfill.log" --wrap "$cmd") || exit 2
+j=${{j%%;*}}
+echo "$j" > "$o/qc/backfill_job"
+echo "$j"
+''')
+        if rc != 0 or not _text(out).strip():
+            raise_remote("could not queue the QC job", out, err)
+        return _text(out).strip().splitlines()[-1]
+
     # -- configure and submit ------------------------------------------------
 
     def validate(self, analysis_dir, text):

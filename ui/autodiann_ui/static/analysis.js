@@ -36,8 +36,9 @@ const FILE_STATE = {
   in_report: ["In interim report", "In the interim report; not analysed yet"],
   analysing: ["Analysing now", "In the report the analysis job is working on now"],
   analysed: ["Analysed", "Included in the analysis's last finished run"],
+  qc: ["QC run", "A blank or standard: searched for QC only, kept out of the reports (see the run's QC panel)"],
 };
-const FILE_STATE_ORDER = ["analysed", "analysing", "in_report", "reporting", "processed", "searching", "stable", "collecting"];
+const FILE_STATE_ORDER = ["analysed", "analysing", "in_report", "reporting", "processed", "searching", "stable", "collecting", "qc"];
 
 // A narrow panel listing a run's raw files, colour-coded by state. Refreshes
 // itself (every 15 s while the run or analysis is going, else every minute);
@@ -247,10 +248,15 @@ function showTable(title, path, v, onDownload, opts = {}) {
           onchange: () => pick.toggle(it.kind, [[idOf(r), labelOf(r)]], opts.from) }) });
       const off = pick.on(() => { if (!body.isConnected) { off(); return; } sync(); });
     }
+    // Protein tables: the accessions link to UniProt and a row opens the protein panel.
+    const pcol = !rows.length ? null : opts.item && opts.item.kind === "protein" && opts.item.column in rows[0] ? opts.item.column
+      : PROTEIN_COLS.find((k) => k in rows[0]) || null;
+    if (pcol) cols = cols.map((c) => (c.key !== pcol ? c : { ...c, fmt: (r) => accessionLinks(r[pcol]) }));
     const shown = rows.slice(0, cap);
     const byId = new Map(it ? shown.map((r) => [idOf(r), r]) : []);
     const firstN = h("input", { type: "number", min: 1, value: 20, style: "width:70px" });
-    tableEl = shown.length ? dataTable({ cols, rows: shown, maxHeight: 520, state: opts.sortAbs ? { key: opts.sortAbs, dir: -1 } : {} }) : null;
+    tableEl = shown.length ? dataTable({ cols, rows: shown, maxHeight: 520, state: opts.sortAbs ? { key: opts.sortAbs, dir: -1 } : {},
+      onPick: pcol && opts.onProtein ? (r) => opts.onProtein(r, pcol) : null }) : null;
     const pickFirst = (n) => {
       const ids = [...tableEl.querySelectorAll("input[data-pick]")].slice(0, n).map((x) => x.dataset.pick);
       pick.add(it.kind, ids.map((id) => [id, labelOf(byId.get(id))]), opts.from);
@@ -258,12 +264,182 @@ function showTable(title, path, v, onDownload, opts = {}) {
     body.className = "";
     body.replaceChildren(
       h("div", { class: "row between small", style: "margin-bottom:6px" },
-        h("span", { class: "muted" }, `${rows.length} rows${rows.length > cap ? ` (showing ${cap})` : ""}`),
+        h("span", { class: "muted" }, `${rows.length} rows${rows.length > cap ? ` (showing ${cap})` : ""}`,
+          pcol && opts.onProtein ? " · click a row for the protein's details" : ""),
         it && tableEl ? h("span", { class: "row small" }, `Select the first`, firstN,
           h("button", { class: "small", onclick: () => pickFirst(Math.max(1, +firstN.value || 20)) }, `${kindName(it.kind, 2)} shown`),
           h("button", { class: "small", onclick: () => pickFirst(shown.length) }, `All ${shown.length}`)) : null),
       tableEl || h("div", { class: "muted" }, "Empty table."));
   }).catch((e) => body.replaceChildren(h("div", { class: "callout bad" }, e.message)));
+}
+
+// -- proteins: UniProt links ---------------------------------------------------
+
+// Columns naming a protein group, for tables that do not say which.
+const PROTEIN_COLS = ["Protein.Group", "Protein.Ids", "protein_group", "protein"];
+const UNIPROT_ACC = /^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?$/;
+
+// The UniProt accessions of a protein group ("P1;P2", "sp|P1|X_HUMAN", a source
+// prefix "yeast:P1"), each [shown token, accession or null].
+function accessionsOf(group) {
+  return String(group ?? "").split(";").map((x) => x.trim()).filter(Boolean).map((tok) => {
+    const acc = tok.split(/[|:]/).find((p) => UNIPROT_ACC.test(p)) || null;
+    return [tok, acc];
+  });
+}
+const fmtP = (v) => (v === null || v === undefined || v === "" ? "—" : v > 0 && v < 1e-3 ? v.toExponential(1) : String(+(+v).toPrecision(2)));
+const uniprotUrl = (acc) => `https://www.uniprot.org/uniprotkb/${encodeURIComponent(acc.replace(/-\d+$/, ""))}/entry`;
+
+// A protein group with each UniProt accession a link (clicks stay off the row).
+function accessionLinks(group) {
+  const parts = accessionsOf(group);
+  if (!parts.length) return "—";
+  return h("span", {}, parts.flatMap(([tok, acc], i) => [i ? ";" : null,
+    acc ? h("a", { href: uniprotUrl(acc), target: "_blank", rel: "noopener", title: `${acc} at UniProt`,
+      onclick: (e) => e.stopPropagation() }, tok) : tok]));
+}
+
+// Average-linkage clustering of sets by Jaccard distance: a tree of
+// {i} leaves and {a, b, h} joins (h: the distance joined at).
+function jaccardTree(sets) {
+  const n = sets.length;
+  const jd = (x, y) => { let k = 0; for (const v of x) if (y.has(v)) k++; const u = x.size + y.size - k; return u ? 1 - k / u : 0; };
+  let cl = sets.map((_, i) => ({ node: { i, h: 0 }, size: 1 }));
+  let D = sets.map((x) => sets.map((y) => jd(x, y)));
+  while (cl.length > 1) {
+    let bi = 0, bj = 1;
+    for (let i = 0; i < cl.length; i++) for (let j = i + 1; j < cl.length; j++) if (D[i][j] < D[bi][bj]) [bi, bj] = [i, j];
+    const a = cl[bi], b = cl[bj], m = { node: { a: a.node, b: b.node, h: D[bi][bj] }, size: a.size + b.size };
+    const keep = cl.map((_, k) => k).filter((k) => k !== bi && k !== bj);
+    const row = keep.map((k) => (a.size * D[bi][k] + b.size * D[bj][k]) / m.size);
+    D = keep.map((k, x) => [...keep.map((k2) => D[k][k2]), row[x]]).concat([[...row, 0]]);
+    cl = [...keep.map((k) => cl[k]), m];
+  }
+  return n ? cl[0].node : null;
+}
+
+// A dendrogram of labelled leaves: leaves [{label, title, cls}], tree from jaccardTree.
+function dendrogram(leaves, tree, caption) {
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (text !== undefined) e.textContent = text; return e; };
+  const order = [];
+  const walk = (t) => { if ("i" in t) order.push(t.i); else { walk(t.a); walk(t.b); } };
+  walk(tree);
+  const row = 17, top = 8, tw = 170, x0 = 16, W = 680, H = top * 2 + row * order.length + 18;
+  const hmax = Math.max(tree.h || 0, 1e-9);
+  const X = (hh) => x0 + tw * (1 - hh / hmax);
+  const yOf = new Map(order.map((i, k) => [i, top + row * (k + 0.5)]));
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, class: "dendro", role: "img", "aria-label": caption });
+  const draw = (t) => {
+    if ("i" in t) return [X(0), yOf.get(t.i)];
+    const [xa, ya] = draw(t.a), [xb, yb] = draw(t.b), x = X(t.h);
+    svg.append(el("path", { d: `M${xa},${ya}H${x}V${yb}H${xb}`, class: "branch" }));
+    return [x, (ya + yb) / 2];
+  };
+  if (!("i" in tree)) draw(tree);
+  order.forEach((i) => {
+    const L = leaves[i], y = yOf.get(i);
+    svg.append(el("circle", { cx: X(0), cy: y, r: 3, class: `leaf ${L.cls || ""}` }));
+    const t = el("text", { x: X(0) + 8, y: y + 4, class: `lab ${L.cls || ""}` }, L.label.length > 80 ? `${L.label.slice(0, 79)}…` : L.label);
+    t.append(el("title", {}, L.title || L.label));
+    svg.append(t);
+  });
+  for (const v of [0, 0.5, 1]) {
+    const x = X(v * hmax);
+    svg.append(el("text", { x, y: H - 4, "text-anchor": "middle", class: "tick" }, (v * hmax).toFixed(2)));
+  }
+  return h("figure", { class: "dendro-fig" }, svg, h("figcaption", { class: "small muted" }, caption));
+}
+
+// Details of the protein group in a table row: UniProt (name, function,
+// location, GO terms), the enriched terms of this analysis that contain it
+// (as a dendrogram of their gene overlap), and its values across samples.
+// ctx: {terms(): Promise of enriched terms [{id, name, p, genes (a Set of
+// lower-case symbols or accessions), table, side, node, step}],
+// values(group): Promise of a plot element, or null when not quantified}.
+function showProtein(row, col, ctx) {
+  const group = String(row[col]);
+  const accs = accessionsOf(group).map(([, a]) => a).filter(Boolean);
+  const genes = String(row.Genes ?? row.Gene ?? row.gene ?? "").split(";").map((x) => x.trim()).filter(Boolean);
+  const head = h("div", { class: "row wrap small", style: "gap:6px 14px" },
+    h("span", {}, "Protein group ", h("b", {}, accessionLinks(group))),
+    genes.length ? h("span", {}, "Gene ", h("b", {}, genes.join("; "))) : null);
+  const uni = h("div", { class: "muted small" }, accs.length ? [h("span", { class: "spinner" }), " Reading UniProt…"] : "No UniProt accession in this protein group.");
+  const terms = h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Looking for enriched terms…");
+  const values = h("div", {});
+  const fields = Object.entries(row).filter(([k, v]) => k !== col && !k.startsWith("__") && v !== null && v !== "");
+  const sect = (title, ...kids) => h("section", { class: "prot-sect" }, h("h3", {}, title), ...kids);
+  const m = modal(genes[0] || accs[0] || group, h("div", { class: "prot-panel" },
+    head,
+    accs.length > 1 ? h("div", { class: "muted small" }, `${accs.length} accessions in the group; UniProt details are for the first, ${accs[0]}.`) : null,
+    sect("UniProt", uni),
+    fields.length ? sect("In this table", h("dl", { class: "kv small" }, fields.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, String(fmtCell(v)))]))) : null,
+    sect("Enriched terms with this protein", terms),
+    sect("Across samples", values,
+      h("button", { class: "small", onclick: async (e) => {
+        e.target.disabled = true;
+        put(values, h("span", { class: "spinner" }), " Reading…");
+        try {
+          put(values, (await ctx.values(group)) || h("div", { class: "muted small" }, "Not quantified at this step."));
+        } catch (err) { put(values, h("div", { class: "muted small" }, err.message)); }
+        e.target.remove();
+      } }, "Show values across samples"))),
+    [accs.length ? h("a", { class: "btn", href: uniprotUrl(accs[0]), target: "_blank", rel: "noopener" }, "Open in UniProt") : null,
+      h("button", { onclick: () => m.close() }, "Close")]);
+  $("#modal-root").lastChild.querySelector(".modal").style.width = "min(820px, 100%)";
+
+  let entry = null, found = null;
+  const keys = () => new Set([...genes, ...accs, ...accs.map((a) => a.replace(/-\d+$/, "")), ...(entry && !entry.error ? [entry.gene, ...(entry.synonyms || [])] : [])]
+    .filter(Boolean).map((x) => x.toLowerCase()));
+  const drawUni = () => {
+    if (!entry) return;
+    if (entry.error) { put(uni, `UniProt: ${entry.error}.`); return; }
+    const enrichedIds = new Set((found || []).map((t) => t.id));
+    const byAspect = {};
+    for (const g of entry.go || []) (byAspect[g.aspect] = byAspect[g.aspect] || []).push(g);
+    const goLink = (g) => h("a", { href: `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(g.id)}`, target: "_blank", rel: "noopener", title: `${g.id}${g.evidence ? ` (evidence ${g.evidence})` : ""}` }, g.term);
+    uni.className = "small";
+    put(uni,
+      h("div", {}, h("b", {}, entry.name || "(no name)"), " · ", h("i", {}, entry.organism),
+        entry.length ? ` · ${entry.length} aa` : "", " · ",
+        h("a", { href: entry.url, target: "_blank", rel: "noopener" }, entry.entry || entry.accession),
+        entry.reviewed ? h("span", { class: "badge done", title: "Swiss-Prot (reviewed)" }, "reviewed") : h("span", { class: "badge", title: "TrEMBL (unreviewed)" }, "unreviewed")),
+      entry.gene ? h("div", { class: "muted" }, `Gene ${entry.gene}${entry.synonyms && entry.synonyms.length ? ` (also ${entry.synonyms.join(", ")})` : ""}`) : null,
+      entry.function.length ? h("p", { class: "prot-func" }, entry.function.join(" ")) : null,
+      entry.location.length ? h("div", {}, h("span", { class: "muted" }, "Location: "), entry.location.join(", ")) : null,
+      entry.keywords.length ? h("div", {}, h("span", { class: "muted" }, "Keywords: "), entry.keywords.join(", ")) : null,
+      entry.go.length ? h("details", { open: entry.go.length <= 30 || null },
+        h("summary", {}, `GO terms (${entry.go.length})`, enrichedIds.size ? h("span", { class: "muted" }, " · ★ enriched in this analysis") : null),
+        ["biological process", "molecular function", "cellular component"].filter((a) => byAspect[a]).map((a) =>
+          h("div", { class: "go-aspect" }, h("div", { class: "muted" }, a),
+            h("ul", {}, byAspect[a].sort((x, y) => enrichedIds.has(y.id) - enrichedIds.has(x.id) || x.term.localeCompare(y.term))
+              .map((g) => h("li", {}, enrichedIds.has(g.id) ? h("span", { class: "star", title: "Enriched in this analysis" }, "★ ") : null, goLink(g))))))) : null);
+  };
+  const drawTerms = (all) => {
+    const k = keys();
+    found = all.filter((t) => [...k].some((x) => t.genes.has(x)));
+    drawUni();
+    if (!all.length) { put(terms, "No enrichment results in this analysis yet."); return; }
+    if (!found.length) { put(terms, "In none of the enriched terms of this analysis."); return; }
+    // One leaf per term (its best result), for the dendrogram.
+    const best = new Map();
+    for (const t of found) { const id = t.id || t.name; const b = best.get(id); if (!b || (t.p ?? 1) < (b.p ?? 1)) best.set(id, t); }
+    const uniq = [...best.values()].sort((a, b) => (a.p ?? 1) - (b.p ?? 1)).slice(0, 40);
+    terms.className = "small";
+    put(terms,
+      uniq.length >= 3 ? dendrogram(uniq.map((t) => ({ label: t.name || t.id, cls: t.side, title: `${t.id} ${t.name}\n${t.table}${t.p != null ? `\nadj. p ${fmtP(t.p)}` : ""}\n${t.genes.size} proteins` })),
+        jaccardTree(uniq.map((t) => t.genes)),
+        `The ${uniq.length}${best.size > uniq.length ? ` most significant of ${best.size}` : ""} terms, clustered by the proteins they share (average linkage, Jaccard distance); blue: up, orange: down.`) : null,
+      dataTable({ maxHeight: 260, rows: found, state: { key: "p", dir: 1 }, cols: [
+        { key: "name", label: "Term", fmt: (t) => (/^GO:/.test(t.id) ? h("a", { href: `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(t.id)}`, target: "_blank", rel: "noopener", title: t.id }, t.name || t.id) : t.name || t.id) },
+        { key: "side", label: "Side", fmt: (t) => t.side || "—" },
+        { key: "p", label: "adj. p", fmt: (t) => fmtP(t.p) },
+        { key: "n", label: "Proteins", val: (t) => t.genes.size, fmt: (t) => String(t.genes.size) },
+        { key: "table", label: "Result", fmt: (t) => h("span", { title: `${t.step} ${t.node}` }, t.table) }] }));
+  };
+  if (accs.length) api("GET", `/api/uniprot?${new URLSearchParams({ acc: accs[0] })}`)
+    .then((r) => { entry = r; drawUni(); if (found) ctx.terms().then(drawTerms); }, (e) => { entry = { error: e.message }; drawUni(); });
+  ctx.terms().then(drawTerms, (e) => put(terms, e.message));
 }
 
 // Plots one after another in a large view (arrow keys move between them).
@@ -2201,7 +2377,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const items = m.plots.map((x) => ({ url: fileUrl(`${dir}/${x.file}`, v), title: x.title, caption: x.caption, info: x.info, file: x.file,
       hits: x.hits ? fileUrl(`${dir}/${x.hits}`, v) : null, node: id }));
     const big = (i) => lightbox(items, i, lightboxCtl());
-    const tableOpts = (x) => (x.item ? { item: x.item, pick: st.pick, from: { node: id, what: `table ${x.title || x.file}` }, bar: pickBar } : {});
+    const tableOpts = (x) => ({ ...(x.item ? { item: x.item, pick: st.pick, from: { node: id, what: `table ${x.title || x.file}` }, bar: pickBar } : {}),
+      onProtein: (r, col) => proteinPanel(r, col, id) });
     const skipped = (rec.summary || {}).skipped_plots || [];
     return h("div", { style: nodeState(id) === "current" ? "" : "opacity:.85" },
       summaryBlock(rec.summary),
@@ -2246,7 +2423,8 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     if (!rec) return;
     const meta = ((rec.manifest || {}).tables || []).find((t) => t.file === axis.table) || { title: axis.table };
     showTable(`${meta.title}: ${axis.title}`, `${nodeDir(ss)}/${axis.table}`, rec.finished, dl && dl.start,
-      { ...(meta.item ? { item: meta.item, pick: st.pick, from: { node: id, what: `table ${meta.title}, by ${axis.title}` }, bar: pickBar } : {}), sortAbs: axis.column });
+      { ...(meta.item ? { item: meta.item, pick: st.pick, from: { node: id, what: `table ${meta.title}, by ${axis.title}` }, bar: pickBar } : {}), sortAbs: axis.column,
+        onProtein: (r, col) => proteinPanel(r, col, id) });
   }
 
   const pickFrom = () => {
@@ -2511,6 +2689,43 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
 
   // The label of a node's branch (its own or the nearest labelled ancestor's).
   const branchName = (id) => { for (let a = id; a; a = tree().T[a].parent) if (st.config.nodes[a].label) return st.config.nodes[a].label; return ""; };
+
+  // -- one protein: UniProt, the enriched terms it is in, its values ---------------------
+
+  // Enrichment tables of the analysis's run steps, read once per version.
+  const termTables = new Map();
+  const TERM_COLS = { id: ["ID", "native", "term_id"], name: ["Description", "name", "term_name"],
+    p: ["p.adjust", "p_value", "pvalue"], genes: ["geneID", "core_enrichment", "intersections", "intersection"] };
+  const colOf = (row, which) => TERM_COLS[which].find((k) => k in row);
+  async function enrichedTerms() {
+    const out = [];
+    for (const ss of st.status.nodes || []) {
+      const rec = ss.record;
+      if (!rec || !/enrich/.test(ss.step || "") || !["current", "stale"].includes(ss.state)) continue;
+      for (const t of (rec.manifest || {}).tables || []) {
+        if (!/^(rna_)?(enrich|gsea)_/.test(t.file)) continue;
+        const path = `${nodeDir(ss)}/${t.file}`, key = `${path}@${rec.finished}`;
+        if (!termTables.has(key)) termTables.set(key, fetchTable(path, rec.finished).catch(() => []));
+        const rows = await termTables.get(key);
+        if (!rows.length) continue;
+        const c = Object.fromEntries(Object.keys(TERM_COLS).map((k) => [k, colOf(rows[0], k)]));
+        if (!c.genes) continue;
+        for (const r of rows) out.push({ id: c.id ? String(r[c.id]) : "", name: c.name ? String(r[c.name]) : "", p: c.p ? r[c.p] : null,
+          nes: r.NES ?? null, genes: new Set(String(r[c.genes] ?? "").split(/[\/,;]\s*/).map((g) => g.trim().toLowerCase()).filter(Boolean)),
+          table: t.title || t.file, side: /_down\.tsv$/.test(t.file) ? "down" : /_up\.tsv$/.test(t.file) ? "up" : r.NES < 0 ? "down" : r.NES > 0 ? "up" : "",
+          node: ss.id, step: ss.step });
+      }
+    }
+    return out;
+  }
+
+  // The protein panel of a table row at a node: its terms and values come from this analysis.
+  const proteinPanel = (row, col, node) => showProtein(row, col, {
+    terms: enrichedTerms,
+    values: async (group) => {
+      const r = await api("GET", `/api/pio/${st.id}/protein?${new URLSearchParams({ node, q: group })}`);
+      return r.protein ? proteinPlot(r) : null;
+    } });
 
   // One protein across samples (quantified and, below a correction, corrected).
   function proteinLookup(id) {

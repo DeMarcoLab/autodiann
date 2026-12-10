@@ -5,11 +5,24 @@
 # caught up the list contains one file; when reprocessing after empirical
 # library generation it may contain many.
 # No MBR (--reanalyse), no quantitation matrices.
+#
+# Optional environment (QC standards searched with a library of their own):
+#   RUN_LIB          library instead of LIB_FOR_RUNS
+#   RUN_OUT          output folder instead of $OUT_DIR/runs (report + temp/)
+#   RUN_LABEL_FREE=1 no multiplexing flags
 
 set -euo pipefail
 
 # shellcheck source=/dev/null
 source "$AUTODIANN_ENV_FILE"
+
+LIB_FOR_RUNS="${RUN_LIB:-$LIB_FOR_RUNS}"
+RUN_OUT="${RUN_OUT:-$OUT_DIR/runs}"
+CFG_STEP=process
+if [[ "${RUN_LABEL_FREE:-}" == "1" ]]; then
+    MULTIPLEX=false
+    CFG_STEP=process_qc
+fi
 
 # ml is a shell function and is not inherited by bash subprocesses; re-init.
 if ! command -v ml &>/dev/null; then
@@ -43,17 +56,17 @@ CONT_ARG=""
 # Modification and multiplexing (SILAC / plexDIA) flags, via a --cfg file.
 # shellcheck source=diann_cfg.sh
 source "$(dirname "${BASH_SOURCE[0]}")/diann_cfg.sh"
-diann_cfg process "$LIB_FOR_RUNS"
+diann_cfg "$CFG_STEP" "$LIB_FOR_RUNS"
 
-mkdir -p "$OUT_DIR/runs/temp"
+mkdir -p "$RUN_OUT/temp"
 
 # shellcheck disable=SC2086
 diann-linux \
     $FILE_ARGS \
     --lib "$LIB_FOR_RUNS" \
     --qvalue "$QVALUE" \
-    --out "$OUT_DIR/runs/report.parquet" \
-    --temp "$OUT_DIR/runs/temp" \
+    --out "$RUN_OUT/report.parquet" \
+    --temp "$RUN_OUT/temp" \
     --threads "$THREADS" \
     --verbose 2 \
     $WINDOW_ARG \

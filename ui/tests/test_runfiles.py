@@ -53,6 +53,16 @@ class RunFilesTest(unittest.TestCase):
     def states(self, res):
         return {f["name"]: f["state"] for f in res["files"]}
 
+    def test_qc_runs_kept_out_of_the_reports(self):
+        self.write("file_sizes.txt", [f"{f}\t10" for f in RAW[:3]])
+        self.write("stable_files.txt", RAW[:3])
+        self.write("processed_files.txt", RAW[:1])
+        self.write("qc_processed.txt", [RAW[1]])
+        res = runfiles.classify(self.lists())
+        self.assertEqual([(f["name"], f["state"]) for f in res["files"]],
+                         [("r1.raw", "processed"), ("r2.raw", "qc"), ("r3.raw", "stable")])
+        self.assertEqual(res["counts"]["qc"], 1)
+
     def test_states(self):
         self.fill()
         sm = {"active": True, "step": "Processing 2 file(s)", "interim": {"state": "idle"}}

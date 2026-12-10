@@ -4,6 +4,7 @@
 import argparse
 import datetime
 import email.utils
+import json
 import re
 import shlex
 import smtplib
@@ -40,6 +41,54 @@ def load_password(env):
 def collapse_blank_lines(text):
     """Replace runs of 3+ blank lines with a single blank line."""
     return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def qc_vars(details):
+    """Template variables for a failed QC run (qc_runs.py's alert JSON)."""
+    d = json.loads(Path(details).read_text())
+    metrics = d.get("metrics") or []
+    names = {"precursors": "Precursors", "proteins": "Proteins", "ms1_signal": "MS1 signal",
+             "ms2_signal": "MS2 signal", "total_quantity": "Total quantity",
+             "carryover": "Carryover"}
+
+    def table(rows):
+        if not rows:
+            return "  (none)\n"
+        head = ["Run", "Acquired"] + [names.get(m, m) for m in metrics]
+        body = [[r.get("run", ""), (r.get("acquired_at") or "")[:16].replace("T", " ")]
+                + [_short(r.get(m, "")) for m in metrics] for r in rows]
+        w = [max(len(str(x)) for x in col) for col in zip(head, *body)]
+        line = lambda r: "  " + "  ".join(str(x).ljust(n) for x, n in zip(r, w)).rstrip()
+        return "\n".join([line(head)] + [line(r) for r in body]) + "\n"
+
+    kind = d.get("kind", "QC")
+    when = (d.get("acquired_at") or "?").replace("T", " ")
+    if d.get("time_source") == "file":
+        when += " (file time)"
+    extra = "Failed checks:\n" + "".join("  - %s\n" % f for f in d.get("failures") or [] if f)
+    extra += "\nThis run:\n" + table([d.get("values") or {}])
+    extra += "\nPrevious %ss:\n" % kind + table(d.get("previous") or [])
+    extra += "\nSamples before / after:\n" + table(d.get("samples_around") or [])
+    if d.get("note"):
+        extra += "\nNote: %s\n" % d["note"]
+    extra += "\nRaw file: %s\nAcquired: %s\n" % (d.get("path", ""), when)
+    return {
+        "event_label": "QC fail: %s" % kind,
+        "event_description": "%s run %s failed its QC checks." % (kind.capitalize(), d.get("run", "")),
+        "extra_details": extra,
+        "n_files": "—",
+        "duration": "—",
+    }, d.get("run", "")
+
+
+def _short(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return str(v or "")
+    if x == int(x) and abs(x) < 1e7:
+        return "{:,}".format(int(x))
+    return "%.3g" % x
 
 
 def event_vars(event, env, n_files, duration):
@@ -97,7 +146,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--env", required=True)
     parser.add_argument("--event", required=True,
-                        choices=["opt_done", "emp_done", "processing_done", "pipeline_done"])
+                        choices=["opt_done", "emp_done", "processing_done", "pipeline_done",
+                                 "qc_fail"])
+    parser.add_argument("--details", default="", help="qc_fail: the alert JSON from qc_runs.py")
     parser.add_argument("--n-files", default="")
     parser.add_argument("--start", default="")
     parser.add_argument("--thread-file", default="")
@@ -143,7 +194,11 @@ def main():
         run_name = Path(out_dir).name if out_dir else "unknown"
     raw_dir = ", ".join(raw_dirs)
 
-    evars = event_vars(args.event, env, args.n_files, duration)
+    qc_run = ""
+    if args.event == "qc_fail":
+        evars, qc_run = qc_vars(args.details)
+    else:
+        evars = event_vars(args.event, env, args.n_files, duration)
 
     template_path = Path(__file__).parent / "email_template.txt"
     rendered = render(template_path, {
@@ -158,6 +213,8 @@ def main():
     subject_line = next((l for l in lines if l.startswith("Subject:")), None)
     if subject_line:
         subject = subject_line[len("Subject:"):].strip()
+        if qc_run:
+            subject = f"autodiann [{evars['event_label']}]: {qc_run} ({run_name})"
         body = "\n".join(l for l in lines if not l.startswith("Subject:")).lstrip("\n")
     else:
         subject = f"autodiann [{evars['event_label']}]: {run_name}"

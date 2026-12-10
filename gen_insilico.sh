@@ -9,6 +9,13 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$AUTODIANN_ENV_FILE"
 
+# The QC standards' library (autodiann.sh prepare_qc_library): another FASTA
+# and folder, same digest settings and contaminants.
+if [[ -n "${QC_LIB_FASTA:-}" ]]; then
+    FASTA="$QC_LIB_FASTA"
+    INSILICO_LIB_DIR="$QC_LIB_DIR"
+fi
+
 # ml is a shell function and is not inherited by bash subprocesses; re-init.
 if ! command -v ml &>/dev/null; then
     for _mod_init in /usr/share/lmod/lmod/init/bash \
@@ -65,6 +72,7 @@ diann-linux \
 {
     echo "# Written by gen_insilico.sh on $(date '+%Y-%m-%dT%H:%M:%S%z')"
     echo "min_pr_charge=${LIB_MIN_PR_CHARGE:-$MIN_PR_CHARGE}"
+    echo "fasta=$FASTA${EXTRA_FASTAS:+ $EXTRA_FASTAS}"
     echo "max_pr_charge=$MAX_PR_CHARGE"
     echo "instrument=$(cat "$OUT_DIR/.autodiann_state/instrument" 2>/dev/null || echo "${INSTRUMENT:-auto}")"
 } > "$INSILICO_LIB_DIR/library-predict.settings"

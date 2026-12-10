@@ -388,6 +388,48 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(dl[0]["state"], "done", dl)
         self.assertEqual(Path(dl[0]["dest"], "report.parquet").read_text(), "results")
 
+    def test_04b_qc(self):
+        run = next(r for r in self.store.data["runs"] if r["out_dir"].endswith("/analysis/out"))
+        out = Path(run["out_dir"])
+        conf = Path(run["conf"])
+        text = conf.read_text()
+        conf.write_text(text + '\nQC_STANDARDS="HeLa"\nQC_BLANKS=Blank-\nQC_STD_MIN_PRECURSORS=5000\n'
+                        'SLURM_PARTITION="short"\n')
+        try:
+            # Nothing recorded yet: the patterns, no rows.
+            code, qc = self.api("GET", f"/api/runs/{run['id']}/qc")
+            self.assertEqual(code, 200, qc)
+            self.assertEqual((qc["standards"], qc["blanks"], qc["rows"]), (["HeLa"], ["Blank-"], []))
+            self.assertEqual(qc["backfill"]["job_id"], "")
+            # Rows are re-checked against the config's thresholds as they are now.
+            (out / "qc").mkdir(exist_ok=True)
+            (out / "qc" / "runs.tsv").write_text(
+                "run\tkind\tacquired_at\tprecursors\tstatus\n"
+                "HeLa_1\tstandard\t2026-12-01T09:00:00+00:00\t4000\tpass\n"
+                "S1\tsample\t2026-12-01T08:00:00+00:00\t9000\t\n")
+            code, qc = self.api("GET", f"/api/runs/{run['id']}/qc")
+            self.assertEqual([(r["run"], r["status"]) for r in qc["rows"]],
+                             [("S1", ""), ("HeLa_1", "fail")])
+            self.assertEqual(qc["thresholds"]["QC_STD_MIN_PRECURSORS"], 5000)
+            # Backfill: a Slurm job on the run's partition.
+            code, res = self.api("POST", f"/api/runs/{run['id']}/qc/backfill", {})
+            self.assertEqual((code, res), (200, {"job_id": "777"}))
+            self.assertEqual((out / "qc" / "backfill_job").read_text().strip(), "777")
+            last = (self.stubs / "sbatch.log").read_text().splitlines()[-1]
+            self.assertIn("--partition=short", last)
+            self.assertIn("qc_runs.py backfill", last)
+            # The run summary carries the job's QC block.
+            state_dir = out / ".autodiann_state"
+            status = json.loads((state_dir / "status.json").read_text())
+            status["qc"] = {"n_standards": 1, "n_blanks": 0, "n_failed": 1,
+                            "last_failed": {"run": "HeLa_1", "kind": "standard", "failures": "x"}}
+            (state_dir / "status.json").write_text(json.dumps(status))
+            code, r = self.api("GET", f"/api/runs/{run['id']}")
+            self.assertEqual(r["summary"]["qc"]["n_failed"], 1)
+        finally:
+            conf.write_text(text)
+            shutil.rmtree(out / "qc", ignore_errors=True)
+
     def test_05_edit_keeps_user_text_and_import(self):
         conf = self.tmp / "analysis" / "autodiann.conf"
         conf.write_text(conf.read_text() + "# my note\n")

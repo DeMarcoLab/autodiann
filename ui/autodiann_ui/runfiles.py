@@ -13,6 +13,8 @@ with the run's and the analysis's job state, into one state per file:
   in_report   in the interim report, not yet analysed
   analysing   in the report the live analysis job is analysing now
   analysed    in the report the live analysis last finished successfully
+  qc          a QC run (blank or standard) searched for QC only, kept out of
+              the reports (QC_IN_FINAL=false, or standards with their own library)
 """
 
 from shlex import quote
@@ -20,7 +22,7 @@ from shlex import quote
 from .remote import script, _json_or
 
 STATES = ("collecting", "stable", "searching", "processed", "reporting", "in_report",
-          "analysing", "analysed")
+          "analysing", "analysed", "qc")
 _MARK = "#== "
 
 # Lists read from OUT_DIR/.autodiann_state (key: file name).
@@ -29,7 +31,7 @@ _STATE_LISTS = {
     "processed": "processed_files.txt", "batch": "process_batch.txt",
     "preprocessed": "preprocess_files.txt", "prebatch": "preprocess_batch.txt",
     "interim": "interim_files.txt", "in_report": "interim_report_files.txt",
-    "interim_n": "interim_n", "stagemap": "staged_map.tsv",
+    "interim_n": "interim_n", "stagemap": "staged_map.tsv", "qc": "qc_processed.txt",
 }
 
 
@@ -87,7 +89,7 @@ def classify(lists, run_summary=None, analysis_running=False):
     seen = [ln.split("\t", 1)[0] for ln in lists.get("seen", [])]
     sets = {k: set(lists.get(k, [])) for k in
             ("stable", "processed", "batch", "preprocessed", "prebatch", "interim",
-             "in_report", "analysed", "analysing")}
+             "in_report", "analysed", "analysing", "qc")}
     processed = lists.get("processed", [])
     # Runs from before autodiann kept interim_report_files.txt: the interim
     # report holds the first interim_n processed files (the list only grows).
@@ -106,6 +108,8 @@ def classify(lists, run_summary=None, analysis_running=False):
     stable_known = "stable_list" in lists.get("has", [])
 
     def state(f):
+        if f in sets["qc"]:
+            return "qc"
         if f in sets["analysed"]:
             return "analysed"
         if analysis_running and f in sets["analysing"]:
@@ -125,7 +129,7 @@ def classify(lists, run_summary=None, analysis_running=False):
         return "collecting"
 
     order, have = [], set()
-    for f in processed + seen:
+    for f in processed + lists.get("qc", []) + seen:
         if f not in have:
             have.add(f)
             order.append(f)

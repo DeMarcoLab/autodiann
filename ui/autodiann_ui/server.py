@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, askpass, conffile, focus, inspect, macupdate, pio, provision, runfiles, update
+from . import __version__, askpass, conffile, focus, inspect, macupdate, pio, provision, runfiles, uniprot, update
 from .remote import Remote
 from .session import default_transport
 from .ssh import LocalShell, NotConnected, RemoteError
@@ -84,6 +84,7 @@ def summarize(raw, queue_ok, queue, known_job=""):
         "sacct_exit": sacct[1] if len(sacct) > 1 else "",
         "use_empirical": st.get("use_empirical"),
         "files": st.get("files") or {}, "params": st.get("params") or {},
+        "qc": st.get("qc") or None,
         "interim": _interim(st.get("interim") or {}, raw.get("interim_job") or {},
                             queue_ok, queue),
         "error": st.get("error", ""), "last_warning": st.get("last_warning", ""),
@@ -824,6 +825,24 @@ def run_files(app, body, query, run_id):
     return res
 
 
+@route("GET", "/api/runs/([0-9a-f]+)/qc")
+def run_qc(app, body, query, run_id):
+    """QC metrics of a run's blanks and standards (and samples), with the
+    thresholds of its config as it is now (qc_runs.py summary)."""
+    r = app.store.run(run_id)
+    return app.remote(r["profile"]).qc_summary(r["out_dir"], r.get("conf", ""))
+
+
+@route("POST", "/api/runs/([0-9a-f]+)/qc/backfill")
+def run_qc_backfill(app, body, query, run_id):
+    """Queue a job building the QC metrics from the run's reports, for runs
+    processed before QC was configured (or before it existed)."""
+    r = app.store.run(run_id)
+    job = app.remote(r["profile"]).qc_backfill(r["out_dir"], r.get("conf", ""),
+                                               force=bool((body or {}).get("force")))
+    return {"job_id": job}
+
+
 @route("DELETE", "/api/runs/([0-9a-f]+)")
 def forget_run(app, body, query, run_id):
     app.store.delete_run(run_id)
@@ -1366,6 +1385,12 @@ def pio_protein(app, body, query, aid):
     if not dirs["quant"] or not dirs["qcmat"]:
         raise ValueError("Run the quantification first.")
     return _pio_of(app, a).protein(a["out_dir"], dirs, q)
+
+
+@route("GET", "/api/uniprot")
+def uniprot_entry(app, body, query):
+    """A UniProt entry for the protein panel (read by the app, cached)."""
+    return uniprot.entry(query.get("acc", [""])[0])
 
 
 @route("GET", "/api/pio/([0-9a-f]+)/log")

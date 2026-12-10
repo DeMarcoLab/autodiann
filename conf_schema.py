@@ -27,7 +27,7 @@ SCHEMA_VERSION = 1
 TEMPLATE = Path(__file__).resolve().parent / "autodiann.conf"
 
 # Words kept as written when an all-caps section heading is put in sentence case.
-ACRONYMS = {"DIA-NN", "MBR", "SILAC", "SMTP", "plexDIA"}
+ACRONYMS = {"DIA-NN", "MBR", "QC", "SILAC", "SMTP", "plexDIA"}
 
 _MULTIPLEX = {"when": {"MULTIPLEX": "true"}}
 _EMPIRICAL = {"when": {"USE_EMPIRICAL_FOR_RUNS": "true"}}
@@ -90,6 +90,19 @@ OVERRIDES = {
     "SMTP_PORT": {"min": 1, "max": 65535},
     "SMTP_PASSWORD_FILE": {"type": "path", "path_kind": "file"},
     "SMTP_PASSWORD": {"secret": True},
+    "QC_STANDARDS": {"type": "list"},
+    "QC_BLANKS": {"type": "list"},
+    "QC_STD_FASTA": {"type": "paths", "path_kind": "file"},
+    "QC_STD_LIBRARY": {"type": "path", "path_kind": "file"},
+    "QC_INTENSITY": {"type": "enum", "choices": ["ms1_signal", "ms2_signal", "total_quantity"]},
+    "QC_STD_MIN_PRECURSORS": {"type": "int", "min": 0},
+    "QC_STD_MIN_PROTEINS": {"type": "int", "min": 0},
+    "QC_STD_MIN_INTENSITY": {"type": "float", "min": 0},
+    "QC_BLANK_MAX_PRECURSORS": {"type": "int", "min": 0},
+    "QC_BLANK_MAX_PROTEINS": {"type": "int", "min": 0},
+    "QC_BLANK_MAX_INTENSITY": {"type": "float", "min": 0},
+    "QC_BLANK_MAX_CARRYOVER": {"type": "float", "min": 0, "max": 1},
+    "QC_CARRYOVER_TOP_N": {"min": 1},
     "POLL_INTERVAL": {"min": 1},
     "FILE_STABLE_SECS": {"min": 0},
 }
@@ -322,6 +335,20 @@ def validate(conf, template=TEMPLATE):
     if a is not None and b is not None and a > b:
         warn("PARAM_OPT_MIN_FILES",
              f"PARAM_OPT_MIN_FILES ({a}) is more than TOTAL_FILES_EXPECTED ({b})")
+
+    std = values.get("QC_STANDARDS", "")
+    if (values.get("QC_STD_FASTA") or values.get("QC_STD_LIBRARY")) and not std:
+        warn("QC_STD_FASTA", "a library for the standards is set but QC_STANDARDS is blank")
+    if std and values.get("QC_IN_FINAL") == "true" and (values.get("QC_STD_FASTA") or values.get("QC_STD_LIBRARY")):
+        warn("QC_IN_FINAL", "standards searched with their own library stay out of the "
+                            "final report; QC_IN_FINAL applies to the blanks only")
+    for key in ("QC_STD_MIN_PRECURSORS", "QC_STD_MIN_PROTEINS", "QC_STD_MIN_INTENSITY"):
+        if values.get(key) and not std:
+            warn(key, f"{key} is set but QC_STANDARDS is blank")
+    for key in ("QC_BLANK_MAX_PRECURSORS", "QC_BLANK_MAX_PROTEINS", "QC_BLANK_MAX_INTENSITY",
+                "QC_BLANK_MAX_CARRYOVER"):
+        if values.get(key) and not values.get("QC_BLANKS"):
+            warn(key, f"{key} is set but QC_BLANKS is blank")
 
     sw, me = values.get("SCAN_WINDOW", ""), values.get("MZ_ERROR", "")
     if bool(sw) != bool(me):

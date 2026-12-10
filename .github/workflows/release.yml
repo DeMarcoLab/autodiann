@@ -22,7 +22,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "v$(cat packaging/VERSION)" = "${GITHUB_REF_NAME}"
       - name: Tests
-        run: cd ui && python -m unittest discover -s tests
+        run: |
+          (cd ui && python -m unittest discover -s tests)
+          python -m unittest discover -s tests
       - name: Build the server bundle
         # proteomeio is cloned at packaging/PROTEOMEIO_REF (normally main: the
         # build takes its current commit and records it in manifest.json; put a

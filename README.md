@@ -26,6 +26,7 @@ Automated DIA-NN pipeline for streaming mass spectrometry acquisitions. Submits 
 | `crossrun.sh` | Manually triggers final quantitation from the command line |
 | `conf_schema.py` | Describes `autodiann.conf` as JSON (types, defaults, help text) and checks a config's values; used by `--validate` and by tools that edit the config |
 | `email_notify.py` | Sends pipeline checkpoint emails via SMTP |
+| `qc_runs.py` | QC of blank and standard runs: per-run metrics, thresholds, carryover, acquisition times (see [QC runs](#qc-runs)) |
 | `email_template.txt` | Plain-text email template (edit to customise message content) |
 | `autooffload.sh` | Polls a directory and copies stable files and Bruker `.d` folders to a destination (Linux) |
 | `autooffload.ps1` | Windows equivalent (PowerShell), for the instrument PC; can convert Sciex, Waters and Agilent data to `.mzML` with msconvert |
@@ -110,6 +111,8 @@ A raw file is considered stable only when it is non-empty and nothing about it �
 | `OUT_DIR/library-empirical.parquet` | Empirical spectral library |
 | `OUT_DIR/interim/report.parquet` | Interim cross-run report of the runs processed so far, with `report.pg_matrix.tsv` etc. (no MBR); refreshed during acquisition, see [Interim updates](#interim-updates) |
 | `OUT_DIR/runs/report.parquet` | Report of the last per-run processing batch only (no MBR; diagnostic) |
+| `OUT_DIR/qc/runs.tsv` | One row per processed run: kind (sample, standard, blank), acquisition time, identifications, signals, carryover and QC result; see [QC runs](#qc-runs) |
+| `OUT_DIR/qc/standards/report.parquet` | Last batch of QC standards searched with their own library (`QC_STD_FASTA` / `QC_STD_LIBRARY`) |
 | `OUT_DIR/autodiann_<jobid>.log` | Full Slurm log |
 
 ## Configuration reference
@@ -220,6 +223,32 @@ An interim report costs one library load plus cross-run FDR and protein inferenc
 The interim job's progress is in `.autodiann_state/interim_status.json` (`state`: `queued`, `running`, `idle` after a success, `failed` or `cancelled`; `job_id`; `files`), which the main job copies into `status.json`. No interim report is queued once every expected run is processed (the final report is next) or after `crossrun.sh` has been triggered; one already running carries on during the final step. When the main job exits it cancels a queued or running interim job, which uses its staged copies; a restarted main job queues a new one at once if it has searched runs that are not in the last interim report. A failed interim report is logged as a `WARNING` and never stops per-run processing; the next processed run tries again.
 
 After each interim report the interim job runs every `OUT_DIR/.autodiann_state/on_interim/*.sh`. Unlike `on_done` scripts, they stay in place and run again after every update. They should return quickly, normally by queuing a Slurm job or doing nothing if theirs is still queued. autodiann-ui uses them for a live proteomeio analysis and for live raw-data inspection.
+
+### QC runs
+
+| Parameter | Default | Description |
+|---|---|---|
+| `QC_STANDARDS` | — | Standard runs (e.g. `HeLa`): names or patterns, space-separated; a pattern matches anywhere in the raw file name, case-insensitively, or with `* ? [ ]` is a glob over the whole name |
+| `QC_BLANKS` | — | Blank / cleaning runs (e.g. `Blank-`), as above. A run matching both lists is a blank |
+| `QC_IN_FINAL` | `false` | Include QC runs in parameter optimisation, the empirical library and the interim and final reports |
+| `QC_STD_FASTA` | — | FASTA(s) for standards from another organism; an in silico library is predicted from them once into `INSILICO_LIB_DIR/qc_standards/` |
+| `QC_STD_LIBRARY` | — | Or an existing library for the standards (wins over `QC_STD_FASTA`) |
+| `QC_INTENSITY` | `ms1_signal` | Intensity measure for the intensity thresholds: `ms1_signal`, `ms2_signal` or `total_quantity` (DIA-NN's per-run stats) |
+| `QC_STD_MIN_PRECURSORS` / `_PROTEINS` / `_INTENSITY` | — | A standard fails below these |
+| `QC_BLANK_MAX_PRECURSORS` / `_PROTEINS` / `_INTENSITY` | — | A blank fails above these |
+| `QC_BLANK_MAX_CARRYOVER` | — | A blank fails when its carryover is above this fraction (e.g. `0.01`) |
+| `QC_CARRYOVER_TOP_N` | `100` | Precursors used for carryover |
+| `QC_NOTIFY` | `true` | Email each QC run that fails (sent even with `VERBOSE_NOTIFICATIONS=false`) |
+
+QC runs are searched in the same `PROCESSING` batches as the samples, with the same parameters. Standards with a library of their own (`QC_STD_FASTA` or `QC_STD_LIBRARY`) are searched apart from the rest, label-free, into `OUT_DIR/qc/standards/`, so the samples' library never needs to hold both organisms. With `QC_IN_FINAL=false` (the default), QC runs are kept out of parameter optimisation, the empirical library, the interim and final reports and `TOTAL_FILES_EXPECTED`; they are listed in `.autodiann_state/qc_processed.txt` instead of `processed_files.txt`. Standards with their own library never join the final report. Blanks are always searched with the samples' library, since carryover is measured on sample precursors.
+
+After each batch, `qc_runs.py ingest` adds one row per run to `OUT_DIR/qc/runs.tsv` (samples too, for comparison), from DIA-NN's `report.stats.tsv`: precursors and protein groups at the run's FDR, total quantity, MS1 and MS2 signal, peak width, mass and RT accuracy. Each row carries the run's acquisition start, read from the raw data: the Thermo `.raw` file header, Bruker `analysis.tdf` (`AcquisitionDateTime`) or the mzML `startTimeStamp`, falling back to the file's modification time (`time_source=file`). Rows and plots follow the acquisition order, whatever order the runs were searched in.
+
+**Carryover** of a blank: of the precursors (with a protein group, at `QVALUE`) found in every sample acquired before the blank, take the `QC_CARRYOVER_TOP_N` with the highest mean quantity over those samples; carryover is their summed quantity in the blank (0 where absent) over their summed mean quantity. Per-run precursor quantities are kept in `OUT_DIR/qc/precursors/`. Carryover needs pandas and pyarrow: `autodiann.sh` runs `qc_runs.py` with the server install's `envs/omics` Python when there is one, else `python3` (counts and signals only).
+
+A QC run that fails a check is logged as a `WARNING`, and with `QC_NOTIFY=true` it is emailed (event `qc_fail`, in the run's email thread). The email lists the failed checks, the run's values, the previous runs of its kind and the samples acquired before and after it. The details are in `OUT_DIR/qc/alerts/<run>.json`. `status.json` gets a `qc` block (`n_standards`, `n_blanks`, `n_failed`, `last_failed`).
+
+For runs processed before QC was set up, `qc_runs.py backfill --env OUT_DIR/.autodiann_state/diann_env.sh --conf autodiann.conf` builds the rows from the final report, else the interim report. Counts come from the report at 1% FDR per run. Rows from a final report made with MBR are marked `final (MBR)`, so their blank counts are optimistic. autodiann-ui's run page shows the QC panel (metrics against acquisition time, with thresholds and failures) and queues the backfill as a short Slurm job.
 
 ### Search parameters
 

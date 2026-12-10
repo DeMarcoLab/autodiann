@@ -261,6 +261,7 @@ a.btn.small { padding: 3px 8px; font-size: 12.5px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
 .legend .key { display: inline-flex; align-items: center; gap: 5px; }
 .chart-grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; margin-bottom: 14px; }
+.qc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px 18px; }
 @media (max-width: 900px) { .chart-grid { grid-template-columns: 1fr; } }
 .multiples { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; margin-top: 10px; }
 .multiple { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; cursor: pointer; min-width: 0; }
@@ -341,6 +342,7 @@ main#view.wide { max-width: none; padding: 16px 20px 20px; }
 .fs-collecting { --fs: var(--idle); }
 .fs-collecting .fs-dot { background: transparent; border: 1.5px dashed var(--idle); width: 6px; height: 6px; }
 .fs-stable { --fs: var(--warn); }
+.fs-qc { --fs: var(--s2); }
 .fs-searching, .fs-processed { --fs: var(--s7); }
 .fs-reporting, .fs-in_report { --fs: var(--info); }
 .fs-analysing, .fs-analysed { --fs: var(--ok); }
@@ -510,3 +512,24 @@ table.samples td { padding: 4px 6px; }
 .progress { height: 6px; background: var(--idle-bg); border-radius: 3px; overflow: hidden; margin: 6px 0; }
 .progress > div { height: 100%; background: var(--accent, #3b82f6); transition: width .3s; }
 pre.log-tail { max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+
+/* The protein panel of the analysis tab. */
+.prot-panel { display: flex; flex-direction: column; gap: 10px; }
+.prot-sect h3 { font-size: 13px; margin: 6px 0 4px; }
+.prot-sect .badge { margin-left: 6px; }
+.prot-func { margin: 6px 0; line-height: 1.45; max-height: 9em; overflow: auto; }
+.go-aspect { margin: 4px 0 6px; }
+.go-aspect ul { margin: 2px 0; padding-left: 18px; columns: 2; column-gap: 24px; }
+.go-aspect li { break-inside: avoid; }
+.go-aspect .star { color: var(--warn); }
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; max-height: 180px; overflow: auto; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+.dendro-fig { margin: 4px 0 10px; }
+.dendro { width: 100%; height: auto; display: block; }
+.dendro .branch { fill: none; stroke: var(--muted); stroke-width: 1.2; }
+.dendro .leaf { fill: var(--muted); }
+.dendro .leaf.up { fill: #2f6fd0; }
+.dendro .leaf.down { fill: #d97a1f; }
+.dendro .lab { font-size: 11px; fill: var(--text); }
+.dendro .tick { font-size: 10px; fill: var(--muted); }

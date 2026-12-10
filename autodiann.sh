@@ -209,6 +209,13 @@ EXTRA_FASTAS="${EXTRA_FASTAS_EXP# }"
 
 SMTP_PASSWORD_FILE=$(expand "${SMTP_PASSWORD_FILE:-}")
 
+QC_STD_FASTA_EXP=""
+for _f in ${QC_STD_FASTA:-}; do
+    QC_STD_FASTA_EXP="$QC_STD_FASTA_EXP $(expand "$_f")"
+done
+QC_STD_FASTA="${QC_STD_FASTA_EXP# }"
+QC_STD_LIBRARY=$(expand "${QC_STD_LIBRARY:-}")
+
 # ---------------------------------------------------------------------------
 # Multiplexing (SILAC / plexDIA)
 # ---------------------------------------------------------------------------
@@ -392,6 +399,7 @@ write_status() {
     "mz_error": $(json_str "${MZ_ERROR:-}"),
     "ms1_error": $(json_str "${MS1_ERROR:-}")
   },
+  "qc": $(cat "$OUT_DIR/qc/status.json" 2>/dev/null || echo null),
   "last_warning": $(json_str "$STATUS_WARNING"),
   "error": $(json_str "$STATUS_ERROR"),
   "exit_code": $(json_int "$exit_code")
@@ -572,6 +580,14 @@ validate_config() {
         fi
     done
 
+    if [[ -n "$QC_STD_LIBRARY" ]]; then
+        [[ -r "$QC_STD_LIBRARY" ]] || conf_error QC_STD_LIBRARY "library for the standards not found: $QC_STD_LIBRARY"
+    else
+        for f in $QC_STD_FASTA; do
+            [[ -r "$f" ]] || conf_error QC_STD_FASTA "FASTA for the standards not found: $f"
+        done
+    fi
+
     lib="$INSILICO_LIB_DIR/library-predict.predicted.speclib"
     if [[ "${GENERATE_INSILICO:-false}" == "true" ]]; then
         d=$(nearest_dir "$INSILICO_LIB_DIR")
@@ -715,6 +731,20 @@ INTERIM_UPDATES="${INTERIM_UPDATES:-true}"
 INTERIM_MIN_FILES="${INTERIM_MIN_FILES:-3}"
 INTERIM_EVERY_N_FILES="${INTERIM_EVERY_N_FILES:-1}"
 PROCESS_BATCH_SIZE="${PROCESS_BATCH_SIZE:-5}"
+QC_STANDARDS="${QC_STANDARDS:-}"
+QC_BLANKS="${QC_BLANKS:-}"
+QC_IN_FINAL="${QC_IN_FINAL:-false}"
+QC_INTENSITY="${QC_INTENSITY:-ms1_signal}"
+QC_STD_MIN_PRECURSORS="${QC_STD_MIN_PRECURSORS:-}"
+QC_STD_MIN_PROTEINS="${QC_STD_MIN_PROTEINS:-}"
+QC_STD_MIN_INTENSITY="${QC_STD_MIN_INTENSITY:-}"
+QC_BLANK_MAX_PRECURSORS="${QC_BLANK_MAX_PRECURSORS:-}"
+QC_BLANK_MAX_PROTEINS="${QC_BLANK_MAX_PROTEINS:-}"
+QC_BLANK_MAX_INTENSITY="${QC_BLANK_MAX_INTENSITY:-}"
+QC_BLANK_MAX_CARRYOVER="${QC_BLANK_MAX_CARRYOVER:-}"
+QC_CARRYOVER_TOP_N="${QC_CARRYOVER_TOP_N:-100}"
+QC_NOTIFY="${QC_NOTIFY:-true}"
+QC_STD_LIB=""     # the standards' own library, if any (set by prepare_qc_library)
 MEM_PER_CPU="${MEM_PER_CPU:-8g}"
 SLURM_PARTITION="${SLURM_PARTITION:-research}"
 LIB_FOR_RUNS=""   # set after empirical library generation
@@ -754,7 +784,11 @@ STABLE_LIST="$STATE_DIR/stable_files.txt"
 INTERIM_LOG_DIR="$STATE_DIR/interim_logs"
 STAGE_DIR="$STATE_DIR/staged"
 STAGE_MAP="$STATE_DIR/staged_map.tsv"
-touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT"
+# QC runs that were searched but are not part of the samples' analysis
+# (QC_IN_FINAL=false, or standards with a library of their own).
+QC_PROCESSED_LIST="$STATE_DIR/qc_processed.txt"
+QC_STD_OUT="$OUT_DIR/qc/standards"
+touch "$PREPROCESS_LIST" "$PROCESSED_LIST" "$SIZE_SNAPSHOT" "$QC_PROCESSED_LIST"
 
 STATE_FILE="$STATE_DIR/phase"
 
@@ -855,6 +889,19 @@ SMTP_USER='${SMTP_USER:-}'
 SMTP_PASSWORD='${SMTP_PASSWORD:-}'
 SMTP_PASSWORD_FILE='$SMTP_PASSWORD_FILE'
 SMTP_FROM='${SMTP_FROM:-}'
+QC_STANDARDS='$QC_STANDARDS'
+QC_BLANKS='$QC_BLANKS'
+QC_IN_FINAL='$QC_IN_FINAL'
+QC_STD_LIB='$QC_STD_LIB'
+QC_INTENSITY='$QC_INTENSITY'
+QC_STD_MIN_PRECURSORS='$QC_STD_MIN_PRECURSORS'
+QC_STD_MIN_PROTEINS='$QC_STD_MIN_PROTEINS'
+QC_STD_MIN_INTENSITY='$QC_STD_MIN_INTENSITY'
+QC_BLANK_MAX_PRECURSORS='$QC_BLANK_MAX_PRECURSORS'
+QC_BLANK_MAX_PROTEINS='$QC_BLANK_MAX_PROTEINS'
+QC_BLANK_MAX_INTENSITY='$QC_BLANK_MAX_INTENSITY'
+QC_BLANK_MAX_CARRYOVER='$QC_BLANK_MAX_CARRYOVER'
+QC_CARRYOVER_TOP_N='$QC_CARRYOVER_TOP_N'
 EOF
 }
 
@@ -868,7 +915,7 @@ write_env_file
 # pipeline_done) are suppressed when VERBOSE_NOTIFICATIONS=false.
 send_notify() {
     local event="$1"; shift
-    if [[ "$event" != "pipeline_done" && "${VERBOSE_NOTIFICATIONS:-true}" != "true" ]]; then
+    if [[ "$event" != "pipeline_done" && "$event" != "qc_fail" && "${VERBOSE_NOTIFICATIONS:-true}" != "true" ]]; then
         return 0
     fi
     if [[ -z "$ENV_FILE" ]]; then
@@ -1179,6 +1226,93 @@ top_n_by_size() {
         size=$(file_state "$(source_of "$f")") && [[ -n "$size" ]] || continue
         printf '%s\t%s\n' "${size%% *}" "$f"
     done | sort -rn | head -n "$n" | cut -f2
+}
+
+# ---------------------------------------------------------------------------
+# QC runs (blanks and standards; see qc_runs.py)
+# ---------------------------------------------------------------------------
+
+qc_enabled() { [[ -n "$QC_STANDARDS$QC_BLANKS" ]]; }
+
+# Python for qc_runs.py: the server install's omics env (pandas, pyarrow, for
+# carryover) when there is one, else python3 (counts and signals only).
+QC_PY=python3
+if [[ -x "$SCRIPT_DIR/../../envs/omics/bin/python" ]]; then
+    QC_PY="$SCRIPT_DIR/../../envs/omics/bin/python"
+fi
+
+# Paths on stdin -> "kind<TAB>path" (kind: sample, standard or blank).
+qc_classify() {
+    if qc_enabled; then
+        python3 "$SCRIPT_DIR/qc_runs.py" classify --env "$ENV_FILE"
+    else
+        awk '{ print "sample\t" $0 }'
+    fi
+}
+
+# Paths on stdin that belong in the samples' analysis (parameter optimisation,
+# empirical library, interim and final reports): samples, plus QC runs when
+# QC_IN_FINAL=true, except standards searched with a library of their own.
+analysis_filter() {
+    qc_classify | awk -F'\t' -v inc="$QC_IN_FINAL" -v own="${QC_STD_LIB:+1}" '
+        $1 == "sample" || (inc == "true" && ($1 == "blank" || ($1 == "standard" && own != "1"))) {
+            sub(/^[^\t]*\t/, ""); print }'
+}
+
+# Standards with a library of their own: QC_STD_LIBRARY as given, or one
+# predicted from QC_STD_FASTA into $INSILICO_LIB_DIR/qc_standards/. With $1 =
+# generate, that library is made if missing or if the FASTA list changed;
+# otherwise only QC_STD_LIB is set.
+prepare_qc_library() {
+    local dir lib want have
+    QC_STD_LIB=""
+    [[ -n "$QC_STANDARDS" ]] || return 0
+    if [[ -n "$QC_STD_LIBRARY" ]]; then
+        QC_STD_LIB="$QC_STD_LIBRARY"
+    elif [[ -n "$QC_STD_FASTA" ]]; then
+        dir="$INSILICO_LIB_DIR/qc_standards"
+        lib="$dir/library-predict.predicted.speclib"
+        want="$QC_STD_FASTA $EXTRA_FASTAS"
+        have=$(sed -n 's/^fasta=//p' "$dir/library-predict.settings" 2>/dev/null | tail -n 1) || true
+        if [[ "${1:-}" == "generate" && ( ! -f "$lib" || "$have" != "${want% }" ) ]]; then
+            log "Generating the in silico library for the QC standards from $QC_STD_FASTA..."
+            if [[ "$(cat "$INSTRUMENT_FILE" 2>/dev/null)" == "bruker" && "$MIN_PR_CHARGE" -lt 2 ]]; then
+                LIB_MIN_PR_CHARGE=2
+            fi
+            set_step "Generating the QC standards' library"
+            write_env_file
+            QC_LIB_FASTA="$QC_STD_FASTA" QC_LIB_DIR="$dir" bash "$SCRIPT_DIR/gen_insilico.sh"
+        fi
+        QC_STD_LIB="$lib"
+    fi
+    if [[ -n "$QC_STD_LIB" && "${1:-}" == "generate" ]]; then
+        log "QC standards are searched with their own library: $QC_STD_LIB"
+    fi
+    write_env_file
+}
+
+# Record the QC runs of batch list $1, searched into report dir $2: one row
+# each in OUT_DIR/qc/runs.tsv, and an email for each that fails its checks.
+qc_ingest() {
+    local list="$1" dir="$2" out status run kind fails alert
+    [[ -s "$list" ]] || return 0
+    if ! out=$("$QC_PY" "$SCRIPT_DIR/qc_runs.py" ingest --env "$ENV_FILE" --batch "$list" \
+                --report-dir "$dir" 2>>"$STATE_DIR/qc.log"); then
+        log "WARNING: QC metrics could not be recorded (see $STATE_DIR/qc.log)"
+        return 0
+    fi
+    while IFS=$'\t' read -r status run kind fails alert; do
+        [[ -n "$run" ]] || continue
+        case "$status" in
+            fail) log "WARNING: QC $kind $run failed: $fails"
+                  if [[ "$QC_NOTIFY" == "true" && -n "$alert" ]]; then
+                      send_notify qc_fail --details "$alert"
+                  fi ;;
+            pass) log "QC $kind $run passed" ;;
+            *)    log "QC $kind $run recorded${fails:+ ($fails)}" ;;
+        esac
+    done <<<"$out"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1561,6 +1695,8 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
     rm -f "$INSTRUMENT_FILE" "$STATE_DIR/other_instrument_files.txt"
 
     # Tracking lists and phase — resets state machine to INIT
+    rm -rf "$OUT_DIR/qc"
+    > "$QC_PROCESSED_LIST"
     > "$PREPROCESS_LIST"
     > "$PROCESSED_LIST"
     > "$SIZE_SNAPSHOT"
@@ -1576,6 +1712,9 @@ fi
 infer_params_from_log
 resolve_lib_for_runs
 write_env_file
+
+# Which library the QC standards use (made after INIT, below).
+prepare_qc_library
 
 # ---- Revalidate PROCESSED_LIST against existing quant files ----------------
 # Quant files deleted by the startup cleanup (empty after a crash) were not
@@ -1606,13 +1745,25 @@ if [[ "$RERUN_FINAL_ONLY" != "true" && -s "$PROCESSED_LIST" ]]; then
     fi
 fi
 
+if [[ -s "$QC_PROCESSED_LIST" ]]; then
+    _tmp_ql=$(mktemp "$STATE_DIR/.qclist.XXXXXX")
+    while IFS= read -r f; do
+        if has_quant "$OUT_DIR/runs/temp" "$f" || has_quant "$QC_STD_OUT/temp" "$f"; then
+            echo "$f" >> "$_tmp_ql"
+        else
+            log "Quant missing for QC run $(basename "$f") — will re-process."
+        fi
+    done < "$QC_PROCESSED_LIST"
+    mv "$_tmp_ql" "$QC_PROCESSED_LIST"
+fi
+
 # ---- RERUN_FINAL_ONLY override ---------------------------------------------
 
 if [[ "$RERUN_FINAL_ONLY" == "true" ]]; then
     log "RERUN_FINAL_ONLY=true: jumping directly to final MBR + quantitation."
     infer_params_from_log
     resolve_lib_for_runs
-    get_valid_files > "$PROCESSED_LIST"
+    get_valid_files | analysis_filter > "$PROCESSED_LIST"
     write_env_file
     set_phase "FINAL"
 fi
@@ -1671,6 +1822,17 @@ if [[ "$(get_phase)" == "INIT" ]]; then
     fi
 fi
 
+# ---- QC runs ----------------------------------------------------------------
+
+if qc_enabled; then
+    log "QC runs: standards '${QC_STANDARDS}', blanks '${QC_BLANKS}'" \
+        "($([[ "$QC_IN_FINAL" == "true" ]] && echo "included in" || echo "kept out of") the final report)"
+    prepare_qc_library generate
+    if ! "$QC_PY" -c 'import pandas, pyarrow' 2>/dev/null; then
+        log "WARNING: pandas/pyarrow not found for $QC_PY; QC blank carryover is not computed"
+    fi
+fi
+
 # ---- Main polling loop -----------------------------------------------------
 
 PIPELINE_START=$(date '+%Y-%m-%dT%H:%M:%S')
@@ -1692,7 +1854,7 @@ while true; do
             continue
         fi
 
-        mapfile -t stable_files < <(get_stable_files)
+        mapfile -t stable_files < <(get_stable_files | analysis_filter)
         n_stable="${#stable_files[@]}"
         log "WAITING_FOR_PARAMS: $n_stable / $PARAM_OPT_MIN_FILES stable files present."
 
@@ -1750,7 +1912,7 @@ while true; do
             continue
         fi
 
-        mapfile -t stable_files < <(get_stable_files)
+        mapfile -t stable_files < <(get_stable_files | analysis_filter)
 
         # When EMP_LIB_SUBSET_ONLY is set, restrict pre-processing to the
         # EMP_LIB_MIN_FILES largest files so the empirical-lib phase mirrors
@@ -1842,16 +2004,19 @@ while true; do
         maybe_run_interim
 
         mapfile -t stable_files < <(get_stable_files)
+        # Files for the samples' analysis (QC runs may be kept out of it);
+        # TOTAL_FILES_EXPECTED counts these.
+        mapfile -t analysis_stable < <(printf '%s\n' ${stable_files[@]+"${stable_files[@]}"} | analysis_filter)
 
-        n_stable="${#stable_files[@]}"
+        n_stable="${#analysis_stable[@]}"
 
         # Stable files not yet processed, searched in batches of at most
         # PROCESS_BATCH_SIZE (0: all at once), oldest first. One DIA-NN call
         # per batch loads the library once for the batch; smaller batches let
         # interim reports follow a backlog (e.g. a folder of finished runs).
         mapfile -t to_process < <(
-            for f in "${stable_files[@]}"; do
-                grep -qxF "$f" "$PROCESSED_LIST" || echo "$f"
+            for f in ${stable_files[@]+"${stable_files[@]}"}; do
+                grep -qxF "$f" "$PROCESSED_LIST" || grep -qxF "$f" "$QC_PROCESSED_LIST" || echo "$f"
             done
         )
         n_waiting=${#to_process[@]}
@@ -1869,11 +2034,36 @@ while true; do
                 set_step "Processing ${#to_process[@]} file(s)"
             fi
             stage_in "$PROC_BATCH"
-            bash "$SCRIPT_DIR/process_run.sh" "$PROC_BATCH"
+            # Standards with a library of their own are searched apart, into
+            # $QC_STD_OUT; the rest (samples, blanks, other standards) together.
+            QC_STD_BATCH="$STATE_DIR/process_batch_qc_std.txt"
+            MAIN_BATCH="$STATE_DIR/process_batch_main.txt"
+            if [[ -n "$QC_STD_LIB" ]]; then
+                qc_classify < "$PROC_BATCH" | awk -F'\t' '$1 == "standard" { sub(/^[^\t]*\t/, ""); print }' > "$QC_STD_BATCH"
+                grep -vxF -f "$QC_STD_BATCH" "$PROC_BATCH" > "$MAIN_BATCH" || true
+            else
+                : > "$QC_STD_BATCH"
+                cp "$PROC_BATCH" "$MAIN_BATCH"
+            fi
+            if [[ -s "$MAIN_BATCH" ]]; then
+                bash "$SCRIPT_DIR/process_run.sh" "$MAIN_BATCH"
+            fi
+            if [[ -s "$QC_STD_BATCH" ]]; then
+                log "Searching $(wc -l < "$QC_STD_BATCH") QC standard(s) with their own library"
+                RUN_LIB="$QC_STD_LIB" RUN_OUT="$QC_STD_OUT" RUN_LABEL_FREE=1 \
+                    bash "$SCRIPT_DIR/process_run.sh" "$QC_STD_BATCH"
+            fi
             # With interim updates the batch's staged copies stay for the
             # interim and final steps (removed by the final step or on exit).
             [[ "$INTERIM_UPDATES" == "true" ]] || stage_out "$PROC_BATCH"
-            printf '%s\n' "${to_process[@]}" >> "$PROCESSED_LIST"
+            analysis_filter < "$PROC_BATCH" > "$STATE_DIR/process_batch_analysis.txt"
+            cat "$STATE_DIR/process_batch_analysis.txt" >> "$PROCESSED_LIST"
+            grep -vxF -f "$STATE_DIR/process_batch_analysis.txt" "$PROC_BATCH" >> "$QC_PROCESSED_LIST" || true
+            if qc_enabled; then
+                qc_ingest "$MAIN_BATCH" "$OUT_DIR/runs"
+                qc_ingest "$QC_STD_BATCH" "$QC_STD_OUT"
+                write_status running
+            fi
             continue
         fi
 

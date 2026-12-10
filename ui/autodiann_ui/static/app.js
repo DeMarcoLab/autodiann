@@ -410,7 +410,10 @@ function runCard(r) {
     h("div", { class: "grow" },
       h("div", { class: "name ellipsis" }, r.name),
       h("div", { class: "muted small mono ellipsis", title: r.conf }, r.conf)),
-    h("div", {}, badge(s.state)),
+    h("div", {}, badge(s.state),
+      s.qc && s.qc.n_failed ? h("div", { style: "margin-top:4px" },
+        h("span", { class: "badge failed", title: s.qc.last_failed ? `last: ${s.qc.last_failed.run}: ${s.qc.last_failed.failures}` : "" },
+          `QC: ${s.qc.n_failed} failed`)) : null),
     h("div", { class: "grow stack" },
       h("div", { class: "small ellipsis" },
         s.step || (s.phase ? s.phase.replace(/_/g, " ").toLowerCase() : "—")),
@@ -467,7 +470,9 @@ async function viewRun(id, rid) {
   const log = logViewer((q) => `/api/runs/${id}/log?${q}`, rid);
   const resultsPanel = h("div", { class: "panel" });
   const dl = downloadsPanel({ run_id: id }, rid);
-  view.replaceChildren(head, statusPanel, log.el, resultsPanel, dl.el);
+  const qcPanel = h("div");
+  const qc = qcView(id, rid, qcPanel);
+  view.replaceChildren(head, statusPanel, qcPanel, log.el, resultsPanel, dl.el);
 
   // -- status ---------------------------------------------------------------
   const drawStatus = () => {
@@ -540,13 +545,15 @@ async function viewRun(id, rid) {
         dl("Scan window", pr.scan_window),
         dl("MS2 mass accuracy", pr.mz_error ? `${pr.mz_error} ppm` : ""),
         dl("MS1 mass accuracy", pr.ms1_error ? `${pr.ms1_error} ppm` : ""),
-        dl("Interim report", interimLabel(s.interim))));
+        dl("Interim report", interimLabel(s.interim)),
+        dl("QC runs", s.qc && (s.qc.n_standards || s.qc.n_blanks)
+          ? `${s.qc.n_standards} standards, ${s.qc.n_blanks} blanks${s.qc.n_failed ? ` · ${s.qc.n_failed} failed (last: ${s.qc.last_failed.run})` : " · all passed"}` : "")));
   };
 
   const refresh = async () => {
     if (S.conn.status !== "connected") return;
     const r = await attempt(() => api("GET", `/api/runs/${id}`));
-    if (r && current(rid)) { run = r; drawStatus(); }
+    if (r && current(rid)) { run = r; drawStatus(); qc.reload(run.summary); }
   };
 
   async function resubmit() {
@@ -1313,6 +1320,268 @@ function chart(o) {
     setHl(r) { hl = r; draw(); },
     getView() { return view[0] === full[0] && view[1] === full[1] ? null : view.slice(); },
   };
+}
+
+// ---------------------------------------------------------------------------
+// QC runs (blanks and standards; qc_runs.py on the cluster)
+// ---------------------------------------------------------------------------
+
+const QC_KINDS = {
+  sample: { label: "Samples", color: "--idle", r: 2.5 },
+  standard: { label: "Standards", color: "--s1", r: 4 },
+  blank: { label: "Blanks", color: "--s2", r: 4 },
+};
+const QC_INTENSITY = { ms1_signal: "MS1 signal", ms2_signal: "MS2 signal", total_quantity: "Total precursor quantity" };
+
+// Time ticks (seconds) for [a, b], at most about n of them.
+function timeTicks(a, b, n) {
+  const steps = [60, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800, 2592000];
+  const step = steps.find((s) => (b - a) / s <= n) || steps[steps.length - 1];
+  const off = step >= 3600 ? new Date(a * 1000).getTimezoneOffset() * 60 : 0;  // local hours and midnights
+  const out = [];
+  for (let t = Math.ceil((a + off) / step) * step - off; t <= b; t += step) out.push(t);
+  return { ticks: out, step };
+}
+
+function fmtTick(t, step) {
+  const d = new Date(t * 1000);
+  if (step >= 86400) return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.getHours() === 0 && d.getMinutes() === 0 ? d.toLocaleDateString([], { month: "short", day: "numeric" }) : hm;
+}
+
+// One QC metric against acquisition time: samples as a thin grey line, QC
+// runs as larger markers; failed runs ringed; thresholds as dashed lines.
+// o: {title, rows, col, kinds, lines: [{y, color, label}], log, pct, height}
+function qcChart(o) {
+  const height = o.height || 190;
+  const canvas = h("canvas");
+  const tip = h("div", { class: "chart-tip", hidden: true });
+  const wrap = h("div", { class: "chart", style: `height:${height}px` }, canvas, tip);
+  const kinds = o.kinds || ["sample", "standard", "blank"];
+  const pts = [];
+  for (const r of o.rows) {
+    if (!kinds.includes(r.kind)) continue;
+    const x = Date.parse(r.acquired_at) / 1000, y = parseFloat(r[o.col]);
+    if (!isFinite(x) || !isFinite(y) || (o.log && y <= 0)) continue;
+    pts.push({ x, y, r });
+  }
+  pts.sort((a, b) => a.x - b.x);
+  const lines = (o.lines || []).filter((l) => l.y !== null && l.y !== undefined && isFinite(l.y) && (!o.log || l.y > 0));
+  const legend = h("div", { class: "legend" },
+    kinds.filter((k) => pts.some((p) => p.r.kind === k)).map((k) =>
+      h("span", { class: "key" }, h("i", { style: `background:${cssVar(QC_KINDS[k].color)};border-radius:50%` }), QC_KINDS[k].label)),
+    pts.some((p) => p.r.status === "fail")
+      ? h("span", { class: "key" }, h("i", { style: `background:none;border:2px solid ${cssVar("--bad")};border-radius:50%` }), "Failed") : null,
+    lines.map((l) => h("span", { class: "key" }, h("i", { style: `border-top:2px dashed ${cssVar(l.color)};background:none;height:0` }), l.label)));
+  const el = h("div", { class: "chart-box" }, h("div", { class: "chart-title" }, o.title), legend, wrap);
+  if (!pts.length) {
+    wrap.replaceChildren(h("div", { class: "muted small", style: "padding:20px 0" }, "No values yet."));
+    return el;
+  }
+  const M = { l: 52, r: 10, t: 10, b: 24 };
+  const tf = (v) => (o.log ? Math.log10(v) : v);
+  let x0 = pts[0].x, x1 = pts[pts.length - 1].x;
+  if (x1 - x0 < 600) { x0 -= 300; x1 += 300; }
+  const pad = (x1 - x0) * 0.03; x0 -= pad; x1 += pad;
+  const ys = [...pts.map((p) => tf(p.y)), ...lines.map((l) => tf(l.y))];
+  let y0 = o.log ? Math.min(...ys) : 0, y1 = Math.max(...ys);
+  if (!(y1 > y0)) { y1 = y0 + 1; }
+  const yp = (y1 - y0) * 0.08; y1 += yp; if (o.log) y0 -= yp;
+  let W = 0, hover = null;
+  const sx = (x) => M.l + ((x - x0) / (x1 - x0)) * (W - M.l - M.r);
+  const sy = (v) => height - M.b - ((tf(v) - y0) / (y1 - y0)) * (height - M.t - M.b);
+  const fmtY = (v) => (o.pct ? `${+(v * 100).toPrecision(2)}%`
+    : !o.log && v >= 1e6 ? `${+(v / 1e6).toPrecision(3)}M` : !o.log && v >= 1e3 ? `${+(v / 1e3).toPrecision(3)}k` : fmtNum(v));
+
+  function draw() {
+    W = wrap.clientWidth;
+    if (!W) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = W * dpr; canvas.height = height * dpr;
+    canvas.style.width = `${W}px`; canvas.style.height = `${height}px`;
+    const g = canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, height);
+    g.font = "11px system-ui, sans-serif";
+    const muted = cssVar("--muted");
+    g.strokeStyle = cssVar("--border"); g.lineWidth = 1; g.fillStyle = muted;
+    g.textAlign = "right"; g.textBaseline = "middle";
+    const yt = o.log
+      ? niceTicks(Math.ceil(y0), Math.floor(y1), Math.max(1, Math.min(4, Math.floor(y1) - Math.ceil(y0)))).filter((t) => Number.isInteger(t)).map((t) => 10 ** t)
+      : niceTicks(y0, y1, 4);
+    for (const t of yt) {
+      const y = Math.round(sy(t)) + 0.5;
+      g.beginPath(); g.moveTo(M.l, y); g.lineTo(W - M.r, y); g.stroke();
+      g.fillText(fmtY(t), M.l - 6, y);
+    }
+    g.textAlign = "center"; g.textBaseline = "top";
+    const { ticks, step } = timeTicks(x0, x1, Math.max(3, Math.floor((W - M.l) / 75)));
+    for (const t of ticks) g.fillText(fmtTick(t, step), sx(t), height - M.b + 5);
+
+    g.save();
+    g.beginPath(); g.rect(M.l, M.t - 2, W - M.l - M.r, height - M.t - M.b + 4); g.clip();
+    for (const l of lines) {
+      g.strokeStyle = cssVar(l.color); g.lineWidth = 1.5; g.setLineDash([6, 4]);
+      const y = Math.round(sy(l.y)) + 0.5;
+      g.beginPath(); g.moveTo(M.l, y); g.lineTo(W - M.r, y); g.stroke();
+    }
+    g.setLineDash([]);
+    for (const k of kinds) {
+      const ps = pts.filter((p) => p.r.kind === k);
+      if (!ps.length) continue;
+      const c = cssVar(QC_KINDS[k].color);
+      g.strokeStyle = c; g.lineWidth = k === "sample" ? 1 : 1.5; g.globalAlpha = k === "sample" ? 0.6 : 0.8;
+      g.beginPath();
+      ps.forEach((p, i) => (i ? g.lineTo(sx(p.x), sy(p.y)) : g.moveTo(sx(p.x), sy(p.y))));
+      g.stroke();
+      g.globalAlpha = 1;
+      for (const p of ps) {
+        const rad = QC_KINDS[k].r;
+        g.beginPath(); g.arc(sx(p.x), sy(p.y), rad, 0, 7);
+        if (p.r.time_source === "file") {  // approximate time: hollow
+          g.fillStyle = cssVar("--panel"); g.fill(); g.strokeStyle = c; g.lineWidth = 1.5; g.stroke();
+        } else { g.fillStyle = c; g.fill(); }
+        if (p.r.status === "fail") {
+          g.strokeStyle = cssVar("--bad"); g.lineWidth = 2;
+          g.beginPath(); g.arc(sx(p.x), sy(p.y), rad + 3, 0, 7); g.stroke();
+        }
+      }
+    }
+    if (hover) {
+      g.strokeStyle = cssVar("--text"); g.lineWidth = 1.5;
+      g.beginPath(); g.arc(sx(hover.x), sy(hover.y), QC_KINDS[hover.r.kind].r + 2, 0, 7); g.stroke();
+    }
+    g.restore();
+  }
+
+  canvas.addEventListener("mousemove", (e) => {
+    const b = canvas.getBoundingClientRect(), mx = e.clientX - b.left, my = e.clientY - b.top;
+    let best = null, bd = 12 * 12;
+    for (const p of pts) {
+      const d = (sx(p.x) - mx) ** 2 + (sy(p.y) - my) ** 2;
+      if (d < bd) { bd = d; best = p; }
+    }
+    hover = best;
+    draw();
+    if (!best) { tip.hidden = true; return; }
+    const r = best.r;
+    put(tip,
+      h("div", { class: "strong" }, r.run),
+      h("div", { class: "muted" }, `${QC_KINDS[r.kind].label.replace(/s$/, "").toLowerCase()} · ${fmtTime(r.acquired_at)}${r.time_source === "file" ? " (file time)" : ""}`),
+      h("div", {}, `${o.title}: `, h("b", {}, o.pct ? fmtY(best.y) : (+best.y).toLocaleString())),
+      r.failures ? h("div", { style: "color:var(--bad)" }, r.failures) : null,
+      r.note && o.col === "carryover" ? h("div", { class: "muted" }, r.note) : null);
+    tip.hidden = false;
+    tip.style.left = `${Math.min(mx + 14, W - tip.offsetWidth - 4)}px`;
+    tip.style.top = `${Math.max(0, my - tip.offsetHeight - 8)}px`;
+  });
+  canvas.addEventListener("mouseleave", () => { hover = null; tip.hidden = true; draw(); });
+  new ResizeObserver(() => draw()).observe(wrap);
+  return el;
+}
+
+// The QC panel of a run page. reload(summary) fetches the metrics again when
+// the run has processed more files or recorded more QC runs.
+function qcView(id, rid, el) {
+  let data = null, sig = null, busy = false, polling = false;
+  const ACTIVE = ["pending", "running", "configuring", "completing"];
+
+  async function load() {
+    if (busy || S.conn.status !== "connected") return;
+    busy = true;
+    try {
+      const d = await api("GET", `/api/runs/${id}/qc`);
+      if (!current(rid)) return;
+      data = d;
+      draw();
+      const bf = d.backfill || {};
+      if (ACTIVE.includes(bf.state) && !polling) {
+        polling = true;
+        setTimeout(() => { polling = false; if (current(rid)) load(); }, 15000);
+      }
+    } catch (e) {
+      if (current(rid)) put(el, h("div", { class: "panel" }, h("h2", {}, "QC runs"), h("div", { class: "callout bad small" }, e.message)));
+    } finally { busy = false; }
+  }
+
+  function reload(summary) {
+    if (S.conn.status !== "connected") return;
+    const s = summary || {};
+    const now = JSON.stringify([s.qc || null, (s.files || {}).processed || 0, s.state || ""]);
+    if (now !== sig) { sig = now; load(); }
+  }
+
+  async function backfill() {
+    if (!confirm("Build the QC metrics from this run's reports (final, else interim)? A short Slurm job reads them; QC runs recorded while the run was processing are kept.")) return;
+    const r = await attempt(() => api("POST", `/api/runs/${id}/qc/backfill`, {}), "Build QC");
+    if (r) { toast(`QC job ${r.job_id} queued`, "ok"); load(); }
+  }
+
+  function draw() {
+    const d = data;
+    if (!d || d.missing) {
+      put(el, d && d.missing ? h("div", { class: "panel" }, h("h2", {}, "QC runs"),
+        h("div", { class: "muted small" }, "QC needs a newer autodiann on the cluster (qc_runs.py is missing): update it in Settings.")) : null);
+      return;
+    }
+    const rows = d.rows || [];
+    if (!rows.length && !d.standards.length && !d.blanks.length) { el.replaceChildren(); return; }
+    const th = d.thresholds || {};
+    const qc = rows.filter((r) => r.kind !== "sample");
+    const bf = d.backfill || {};
+    const bfActive = ACTIVE.includes(bf.state);
+    const chip = (kind) => {
+      const rs = qc.filter((r) => r.kind === kind);
+      if (!rs.length) return null;
+      const bad = rs.filter((r) => r.status === "fail").length;
+      return h("span", { class: `badge ${bad ? "failed" : "done"}`, style: "margin-right:6px" },
+        `${rs.length} ${QC_KINDS[kind].label.toLowerCase()}${bad ? `, ${bad} failed` : ", all passed"}`);
+    };
+    const icol = d.intensity || "ms1_signal";
+    const charts = [
+      { col: "precursors", title: "Precursors (1% FDR)", lo: "QC_STD_MIN_PRECURSORS", hi: "QC_BLANK_MAX_PRECURSORS" },
+      { col: "proteins", title: "Protein groups", lo: "QC_STD_MIN_PROTEINS", hi: "QC_BLANK_MAX_PROTEINS" },
+      { col: icol, title: QC_INTENSITY[icol] || icol, lo: "QC_STD_MIN_INTENSITY", hi: "QC_BLANK_MAX_INTENSITY", log: true },
+    ];
+    if (rows.some((r) => r.kind === "blank"))
+      charts.push({ col: "carryover", title: `Blank carryover (top ${d.carryover_top_n} sample precursors)`, hi: "QC_BLANK_MAX_CARRYOVER",
+        kinds: ["blank"], pct: true, log: rows.some((r) => r.kind === "blank" && parseFloat(r.carryover) > 0) });
+    const plots = charts.map((c) => qcChart({
+      title: c.title, rows, col: c.col, kinds: c.kinds, log: c.log, pct: c.pct,
+      lines: [c.lo ? { y: th[c.lo], color: QC_KINDS.standard.color, label: "Standard minimum" } : null,
+        c.hi ? { y: th[c.hi], color: QC_KINDS.blank.color, label: "Blank maximum" } : null].filter(Boolean),
+    }));
+    const order = [...qc].sort((a, b) => ((b.status === "fail") - (a.status === "fail")) || (b.acquired_at || "").localeCompare(a.acquired_at || ""));
+    const cell = (v, pct) => (v === "" || v === undefined ? "—" : pct ? `${+(parseFloat(v) * 100).toPrecision(2)}%` : (+v).toLocaleString());
+    const failedJob = bf.job_id && !bfActive && /Traceback|Error|error:|qc_runs\.py:/.test(bf.log || "");
+    put(el, h("div", { class: "panel" },
+      h("div", { class: "row between", style: "margin-bottom:6px" },
+        h("h2", { style: "margin:0" }, "QC runs"),
+        h("div", { class: "row" },
+          bfActive ? h("span", { class: "muted small" }, h("span", { class: "spinner" }), ` building from reports (job ${bf.job_id}, ${bf.state})`) : null,
+          h("button", { class: "small", disabled: bfActive, onclick: backfill,
+            title: "For runs processed before QC was set up: compute the metrics from the final (or interim) report" }, "Build from reports"))),
+      h("div", { class: "muted small", style: "margin-bottom:8px" },
+        `Standards: ${d.standards.join(" ") || "—"} · Blanks: ${d.blanks.join(" ") || "—"} · plotted by acquisition time; hollow markers use the file time`),
+      h("div", { style: "margin-bottom:10px" }, chip("standard"), chip("blank"),
+        !qc.length ? h("span", { class: "muted small" }, "No QC runs processed yet.") : null),
+      failedJob ? h("div", { class: "callout warn small" }, "The last QC build failed:", h("pre", { class: "log", style: "max-height:160px" }, bf.log)) : null,
+      rows.length ? h("div", { class: "qc-grid" }, plots) : null,
+      order.length ? h("table", { class: "files", style: "margin-top:10px" },
+        h("tr", { class: "muted small" }, ["Run", "Kind", "Acquired", "Precursors", "Protein groups", QC_INTENSITY[icol] || icol, "Carryover", "Checks"].map((t) => h("td", {}, t))),
+        order.map((r) => h("tr", {},
+          h("td", { class: "fname" }, r.run),
+          h("td", {}, r.kind),
+          h("td", { class: "small" }, fmtTime(r.acquired_at), r.time_source === "file" ? h("span", { class: "muted", title: "From the file's modification time" }, " *") : null),
+          h("td", {}, cell(r.precursors)), h("td", {}, cell(r.proteins)), h("td", {}, cell(r[icol] === "" ? "" : +(+r[icol]).toPrecision(3))),
+          h("td", { title: r.note || "" }, r.kind === "blank" ? cell(r.carryover, true) : ""),
+          h("td", {}, r.status === "fail" ? h("span", { style: "color:var(--bad)" }, r.failures)
+            : r.status === "pass" ? h("span", { style: "color:var(--ok)" }, "passed")
+            : h("span", { class: "muted" }, r.note || "no thresholds set"))))) : null));
+  }
+
+  return { load, reload };
 }
 
 // Small single-series trend in a table cell (no axes).
@@ -2518,7 +2787,8 @@ function modal(title, body, buttons, onDismiss) {
   const bg = h("div", { class: "modal-bg" });
   const close = () => { bg.remove(); document.removeEventListener("keydown", onKey); };
   const dismiss = () => { close(); if (onDismiss) onDismiss(); };
-  const onKey = (e) => { if (e.key === "Escape") dismiss(); };
+  // Escape closes the topmost of stacked dialogs only.
+  const onKey = (e) => { if (e.key === "Escape" && bg === $("#modal-root").lastChild) dismiss(); };
   document.addEventListener("keydown", onKey);
   bg.addEventListener("mousedown", (e) => { if (e.target === bg) dismiss(); });
   bg.append(h("div", { class: "modal" }, h("header", {}, title), h("div", { class: "body" }, body),
