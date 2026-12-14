@@ -614,6 +614,16 @@ validate_config() {
         if [[ ! -w "$d" ]]; then
             conf_error OUT_DIR "OUT_DIR is not writable: $d"
         fi
+        # DIA-NN is run from the config's directory with paths under OUT_DIR,
+        # and the cluster's diann-linux re-parses its command line through a
+        # shell (raw files are staged when their names need it; these are not).
+        _re='[[:space:]()<>;&|'\''"`$\*?{}#!]'
+        if [[ "$OUT_DIR" =~ $_re ]]; then
+            conf_error OUT_DIR "OUT_DIR contains spaces or shell characters, which break the DIA-NN command line: $OUT_DIR"
+        fi
+        if [[ "$(dirname "$CONF")" =~ $_re ]]; then
+            conf_error OUT_DIR "the config's directory contains spaces or shell characters, which break the DIA-NN command line: $(dirname "$CONF")"
+        fi
         if [[ -f "$STATE_DIR/phase" ]]; then
             conf_info existing_phase "$(cat "$STATE_DIR/phase")"
             if [[ "${RERUN_FROM_SCRATCH:-false}" == "true" ]]; then
@@ -939,12 +949,30 @@ send_notify() {
 # File filtering and stability
 # ---------------------------------------------------------------------------
 
+# Characters that break a DIA-NN command line. The cluster's diann-linux is a
+# wrapper that re-parses its arguments through a shell (see diann_cfg.sh), and
+# the step scripts pass the file list word-split, so a raw file path holding
+# any of these is processed under a staged name instead (see get_valid_files).
+UNSAFE_PATH_RE='[[:space:]()<>;&|'\''"`$\*?{}#!]'
+unsafe_path() { [[ "$1" =~ $UNSAFE_PATH_RE ]]; }
+
+# Basename $1, with every character outside a plain set replaced by "_" if it
+# holds an unsafe one (unchanged otherwise).
+safe_base() {
+    if unsafe_path "$1"; then
+        printf '%s' "$1" | tr -c 'A-Za-z0-9._+=,@%:-' '_'
+        echo
+    else
+        echo "$1"
+    fi
+}
+
 # Stand-in name for a raw file whose basename is not unique across RAW_DIRS.
 # Prefixed with the containing directory's name; $2="hash" additionally mixes in
 # a digest of the full path, for when that prefix is itself ambiguous.
 staged_name() {
     local real="$1" mode="$2" base parent
-    base="$(basename "$real")"
+    base="$(safe_base "$(basename "$real")")"
     parent="$(basename "$(dirname "$real")")"
     parent="${parent//[^A-Za-z0-9._-]/_}"
     if [[ "$mode" == "hash" ]]; then
@@ -1010,7 +1038,9 @@ keep_family() {
 # alone, so files that share a basename across raw directories — or across
 # subdirectories of one — would collide in the report and matrices. Such files
 # are emitted as disambiguated paths under $STAGE_DIR instead of their real
-# paths; those paths hold a copy of the raw file only while a DIA-NN step is
+# paths. So are files whose path holds a character that breaks the DIA-NN
+# command line (unsafe_path, e.g. "run (1).raw"), under the basename made safe.
+# Those paths hold a copy of the raw file only while a DIA-NN step is
 # using it (see stage_in / stage_out — symlinks are not an option, as DIA-NN's
 # Thermo reader cannot open .raw files through them). Files with a unique
 # basename are emitted unchanged, so single-directory runs (and existing state
@@ -1018,7 +1048,7 @@ keep_family() {
 # emitted (keep_family).
 get_valid_files() {
     local -a roots=() dupes=()
-    local d f name flag scan ambiguous n_dupes=0
+    local d f name flag scan ambiguous n_dupes=0 n_unsafe=0
 
     for d in "${RAW_DIRS[@]}"; do
         [[ -d "$d" ]] && roots+=("$d")
@@ -1038,20 +1068,25 @@ get_valid_files() {
     keep_family "$scan"
 
     # Mark each file U (basename unique across all raw dirs) or D (duplicated).
+    # A unique one with an unsafe path is staged too, under its basename made
+    # safe; the plain unique basenames are kept to check that name against.
+    : > "$scan.plain"
     while IFS="$(printf '\t')" read -r flag f; do
-        if [[ "$flag" == "U" ]]; then
+        if [[ "$flag" == "U" ]] && ! unsafe_path "$f"; then
             echo "$f"
+            basename "$f" >> "$scan.plain"
         else
-            dupes+=("$f")
+            [[ "$flag" == "U" ]] && n_unsafe=$(( n_unsafe + 1 ))
+            dupes+=("$flag"$'\t'"$f")
         fi
     done < <(awk -F'\t' '
         NR==FNR { n=split($2,p,"/"); c[p[n]]++; next }
         { n=split($2,p,"/"); printf "%s\t%s\n", (c[p[n]]>1 ? "D" : "U"), $2 }
     ' "$scan" "$scan")
 
-    n_dupes=${#dupes[@]}
-    if [[ $n_dupes -eq 0 ]]; then
-        rm -f "$scan"
+    n_dupes=$(( ${#dupes[@]} - n_unsafe ))
+    if [[ ${#dupes[@]} -eq 0 ]]; then
+        rm -f "$scan" "$scan.plain"
         return 0
     fi
 
@@ -1061,10 +1096,17 @@ get_valid_files() {
     # that group falls back to the path-hash form, so the assignment depends
     # only on the file set and not on what is already in $STAGE_DIR.
     : > "$scan.names"
-    for f in "${dupes[@]}"; do
-        printf '%s\t%s\n' "$(staged_name "$f" plain)" "$f" >> "$scan.names"
+    for d in "${dupes[@]}"; do
+        flag="${d%%$'\t'*}"; f="${d#*$'\t'}"
+        if [[ "$flag" == "U" ]]; then
+            printf '%s\t%s\n' "$(safe_base "$(basename "$f")")" "$f" >> "$scan.names"
+        else
+            printf '%s\t%s\n' "$(staged_name "$f" plain)" "$f" >> "$scan.names"
+        fi
     done
-    ambiguous=$(awk -F'\t' '{c[$1]++} END {for (n in c) if (c[n]>1) print n}' "$scan.names")
+    # A name given twice, or equal to a file's own basename, is ambiguous.
+    ambiguous=$(awk -F'\t' -v plain="$scan.plain" 'FILENAME == plain {c[$1] += 2; next} {c[$1]++} END {for (n in c) if (c[n]>1) print n}' \
+                    "$scan.plain" "$scan.names")
 
     # Only the name and mapping are assigned here; the copy itself is made by
     # stage_in just before a DIA-NN step that needs it.
@@ -1081,11 +1123,12 @@ get_valid_files() {
     # stdout is the file list, so the notice goes to stderr.
     if ! cmp -s "$STAGE_MAP.tmp" "$STAGE_MAP" 2>/dev/null; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] $n_dupes raw file(s) share a basename" \
-             "across RAW_DIR entries; processing them under disambiguated names in" \
+             "across RAW_DIR entries, and $n_unsafe have a path with spaces or shell" \
+             "characters; processing them under staged names in" \
              "$STAGE_DIR (mapping: $STAGE_MAP)" >&2
     fi
     mv "$STAGE_MAP.tmp" "$STAGE_MAP"
-    rm -f "$scan" "$scan.names"
+    rm -f "$scan" "$scan.names" "$scan.plain"
 }
 
 # Real raw file behind pipeline path $1: the source recorded in $STAGE_MAP for

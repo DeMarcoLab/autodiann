@@ -20,8 +20,9 @@ load() {
     done
 }
 load raw_kind family_of passes_lists file_is_valid find_raw file_state copy_sig \
-     analysis_family keep_family staged_name get_valid_files source_of \
+     analysis_family keep_family unsafe_path safe_base staged_name get_valid_files source_of \
      stage_in stage_out clear_staged_copies
+eval "$(grep '^UNSAFE_PATH_RE=' "$HERE/autodiann.sh")"
 log() { echo "log: $*"; }
 
 check() {  # check <description> <expected> <actual>
@@ -105,6 +106,23 @@ check "stage_out removes copies" "" "$(ls -A "$STAGE_DIR")"
 stage_in "$T/list"; mkdir -p "$STAGE_DIR/x.d.partial"
 clear_staged_copies
 check "clear_staged_copies"      "" "$(ls -A "$STAGE_DIR")"
+
+# --- unsafe names ------------------------------------------------------------
+# A name with spaces or shell characters is staged under a safe name; one that
+# would then equal another file's basename gets the hashed form.
+R3="$T/raw3"; mkdir -p "$R3"
+echo raw > "$R3/E (1).raw"; echo raw > "$R3/F_1_.raw"; echo raw > "$R3/F(1).raw"; echo raw > "$R3/G.raw"
+RAW_DIRS=("$R3"); rm -f "$INSTRUMENT_FILE" "$STAGE_MAP"; INSTRUMENT=thermo
+list=$(get_valid_files 2>"$T/err" | sed "s|$T/||" | sed 's|-[0-9a-f]\{8\}__|-HASH__|' | sort | tr '\n' ' ')
+check "unsafe names staged" \
+      "out/.autodiann_state/staged/E__1_.raw out/.autodiann_state/staged/raw3-HASH__F_1_.raw raw3/F_1_.raw raw3/G.raw " "$list"
+check "staged map source" "$R3/E (1).raw" "$(source_of "$STAGE_DIR/E__1_.raw")"
+grep -q "2 have a path with spaces" "$T/err" && r=yes || r=no
+check "unsafe names reported" yes "$r"
+get_valid_files > "$T/list" 2>/dev/null
+stage_in "$T/list"
+check "unsafe name copied" raw "$(cat "$STAGE_DIR/E__1_.raw")"
+stage_out "$T/list"
 
 echo
 if [[ $fails -eq 0 ]]; then echo "all checks passed"; else echo "$fails check(s) failed"; exit 1; fi

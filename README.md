@@ -180,6 +180,12 @@ names are what appear as run names in the DIA-NN reports and matrices; files
 with unique basenames are passed to DIA-NN by their real path and are unaffected,
 so single-directory runs behave exactly as before.
 
+Raw files whose path contains spaces or shell characters (such as `run (1).raw`)
+are staged the same way, under the filename with those characters replaced by
+`_` (`run__1_.raw`), because the cluster's `diann-linux` wrapper re-parses its
+command line through a shell. `OUT_DIR` and the config's directory cannot be
+staged, so `--validate` reports an error if either contains such characters.
+
 Staged files are temporary **copies** (DIA-NN's Thermo reader cannot open `.raw`
 files through symlinks; a Bruker `.d` folder is copied whole): each is copied in just before a DIA-NN step that uses
 it and deleted as soon as that step finishes. With `INTERIM_UPDATES=true` (the
