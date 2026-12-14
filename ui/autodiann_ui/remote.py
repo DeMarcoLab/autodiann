@@ -265,7 +265,9 @@ echo {SEP}
         """Queue a short Slurm job that builds the QC rows from the run's
         reports (qc_runs.py backfill; needs pandas, from the omics env).
         Returns the job id."""
-        py = self.dir + "/../../envs/omics/bin/python"
+        # dir is PREFIX/current/autodiann and current is a symlink, so PREFIX
+        # is the path trimmed as text ("/../.." would resolve into releases/).
+        py = self.dir.rstrip("/").rsplit("/", 2)[0] + "/envs/omics/bin/python"
         force_arg = " --force" if force else ""
         rc, out, err = self._run(self._qc_vars(out_dir, conf) + f'''
 [ -f "$t" ] || {{ echo "qc_runs.py is not in {self.dir}; update autodiann on the cluster" >&2; exit 3; }}

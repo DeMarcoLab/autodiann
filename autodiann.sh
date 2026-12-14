@@ -1287,10 +1287,16 @@ qc_enabled() { [[ -n "$QC_STANDARDS$QC_BLANKS" ]]; }
 
 # Python for qc_runs.py: the server install's omics env (pandas, pyarrow, for
 # carryover) when there is one, else python3 (counts and signals only).
+# SCRIPT_DIR is PREFIX/current/autodiann, where current is a symlink to
+# releases/<bundle>, so PREFIX is found by trimming the path as text ("/.."
+# would follow the symlink into releases/), or from the resolved path.
 QC_PY=python3
-if [[ -x "$SCRIPT_DIR/../../envs/omics/bin/python" ]]; then
-    QC_PY="$SCRIPT_DIR/../../envs/omics/bin/python"
-fi
+for _p in "${SCRIPT_DIR%/*/*}" "$(cd "$SCRIPT_DIR/../../.." 2>/dev/null && pwd)"; do
+    if [[ -n "$_p" && -x "$_p/envs/omics/bin/python" ]]; then
+        QC_PY="$_p/envs/omics/bin/python"
+        break
+    fi
+done
 
 # Paths on stdin -> "kind<TAB>path" (kind: sample, standard or blank).
 qc_classify() {
