@@ -557,7 +557,7 @@ async function viewRun(id, rid) {
   };
 
   async function resubmit() {
-    if (!confirm("Submit this run to Slurm with its saved config? An existing analysis in the output directory is resumed.")) return;
+    if (!confirm("Submit this run to Slurm with its saved config? An existing analysis in the output directory is resumed; a finished one processes any raw files added since and redoes the final step.")) return;
     const res = await attempt(() => api("POST", `/api/runs/${id}/resubmit`), "Submit");
     if (!res) return;
     if (res.job_id) { toast(`Submitted job ${res.job_id}`, "ok"); run = res.run; drawStatus(); log.reset(); }

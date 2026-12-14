@@ -593,6 +593,7 @@ The pipeline stores its state in `OUT_DIR/.autodiann_state/`. On restart (e.g. a
 - Previously inferred scan window and mass accuracy are recovered from the parameter optimisation and empirical library logs
 - Empty `.quant` files left by an interrupted DIA-NN batch are deleted automatically
 - Files in `PROCESSED_LIST` whose `.quant` files are missing (deleted after a crash) are re-queued for `process_run.sh` before the final step runs
+- A finished run that is restarted after more raw files were added to `RAW_DIR` processes only the new files, checking QC runs as usual, and then redoes the final step over all files, whatever `TOTAL_FILES_EXPECTED` is. The previous report stays in `final/` until then, when it is moved to `final.<date>/`. A finished run with no new files exits at once, as before
 
 To restart cleanly from scratch, set `RERUN_FROM_SCRATCH=true` in the config and resubmit.
 

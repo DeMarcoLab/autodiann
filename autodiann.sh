@@ -774,6 +774,9 @@ PREPROCESS_LIST="$STATE_DIR/preprocess_files.txt"
 PROCESSED_LIST="$STATE_DIR/processed_files.txt"
 SIZE_SNAPSHOT="$STATE_DIR/file_sizes.txt"
 TRIGGER_FILE="$STATE_DIR/trigger_final"
+# Present while a finished run, restarted with new raw files, processes them
+# (contains "archive" when the previous final/ is to be kept as final.<date>/).
+RESUME_FLAG="$STATE_DIR/resume_final"
 INTERIM_LIST="$STATE_DIR/interim_files.txt"
 INTERIM_N_FILE="$STATE_DIR/interim_n"
 # The files in the current interim report (INTERIM_LIST is the list of the
@@ -1231,6 +1234,11 @@ top_n_by_size() {
 # ---------------------------------------------------------------------------
 # QC runs (blanks and standards; see qc_runs.py)
 # ---------------------------------------------------------------------------
+
+# Raw files present (stable or not) that are in neither processed list.
+unprocessed_files() {
+    get_valid_files | grep -vxF -f "$PROCESSED_LIST" | grep -vxF -f "$QC_PROCESSED_LIST" || true
+}
 
 qc_enabled() { [[ -n "$QC_STANDARDS$QC_BLANKS" ]]; }
 
@@ -1700,7 +1708,7 @@ if [[ "$RERUN_FROM_SCRATCH" == "true" ]]; then
     > "$PREPROCESS_LIST"
     > "$PROCESSED_LIST"
     > "$SIZE_SNAPSHOT"
-    rm -f "$STATE_FILE"
+    rm -f "$STATE_FILE" "$RESUME_FLAG"
 
     log "Scratch reset complete."
 fi
@@ -1715,6 +1723,9 @@ write_env_file
 
 # Which library the QC standards use (made after INIT, below).
 prepare_qc_library
+
+# Phase the job starts in (the revalidation below may move it back).
+START_PHASE=$(get_phase)
 
 # ---- Revalidate PROCESSED_LIST against existing quant files ----------------
 # Quant files deleted by the startup cleanup (empty after a crash) were not
@@ -1755,6 +1766,24 @@ if [[ -s "$QC_PROCESSED_LIST" ]]; then
         fi
     done < "$QC_PROCESSED_LIST"
     mv "$_tmp_ql" "$QC_PROCESSED_LIST"
+fi
+
+# ---- Raw files added after the run finished --------------------------------
+# A plain restart of a finished run (or one stopped in the final step) with
+# new raw files, or with quant files to redo, goes back to PROCESSING: only the
+# runs not processed yet are searched (QC runs checked as usual), then the
+# final step is redone over all of them, whatever TOTAL_FILES_EXPECTED says.
+# The previous final/ stays in place until that step, which first moves it
+# to final.<date>/.
+
+if [[ "$RERUN_FINAL_ONLY" != "true" && ( "$START_PHASE" == "FINAL" || "$START_PHASE" == "DONE" ) ]]; then
+    _n_new=$(unprocessed_files | wc -l | tr -d ' ')
+    if [[ $_n_new -gt 0 || "$(get_phase)" == "PROCESSING" ]]; then
+        log "Restarted after the $( [[ "$START_PHASE" == "DONE" ]] && echo "run finished" || echo "final step started"):" \
+            "$_n_new raw file(s) not processed yet. Processing them, then redoing the final step."
+        if [[ "$START_PHASE" == "DONE" ]]; then echo archive > "$RESUME_FLAG"; else : > "$RESUME_FLAG"; fi
+        set_phase "PROCESSING"
+    fi
 fi
 
 # ---- RERUN_FINAL_ONLY override ---------------------------------------------
@@ -2077,6 +2106,21 @@ while true; do
             continue
         fi
 
+        # Resumed after the run finished: done once every raw file present
+        # (including ones still being written) has been processed.
+        if [[ -f "$RESUME_FLAG" && $(unprocessed_files | wc -l) -eq 0 ]]; then
+            log "Files added since the run finished are processed ($n_stable files)."
+            if [[ "$SKIP_FINAL_QUANT" == "true" ]]; then
+                rm -f "$RESUME_FLAG"
+                log "SKIP_FINAL_QUANT=true — skipping final step."
+                set_phase "DONE"
+            else
+                send_notify processing_done --n-files "$n_stable"
+                set_phase "FINAL"
+            fi
+            continue
+        fi
+
         if [[ $n_stable -ge $TOTAL_FILES_EXPECTED ]]; then
             if [[ "$SKIP_FINAL_QUANT" == "true" ]]; then
                 log "All files processed. SKIP_FINAL_QUANT=true — skipping final step."
@@ -2091,6 +2135,12 @@ while true; do
 
     # -----------------------------------------------------------------------
     FINAL)
+        if [[ "$(cat "$RESUME_FLAG" 2>/dev/null)" == "archive" && -d "$OUT_DIR/final" ]]; then
+            _arch="$OUT_DIR/final.$(date +%Y%m%d-%H%M%S)"
+            mv "$OUT_DIR/final" "$_arch"
+            log "Previous final report moved to $_arch"
+        fi
+        rm -f "$RESUME_FLAG"
         FINAL_FILE_LIST="$STATE_DIR/final_files.txt"
         cp "$PROCESSED_LIST" "$FINAL_FILE_LIST"
         n_final=$(wc -l < "$FINAL_FILE_LIST")
