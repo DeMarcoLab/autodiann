@@ -316,6 +316,15 @@ class EndToEndTest(unittest.TestCase):
                                {"dir": str(a), "values": dict(values, BLACKLIST="")})
             self.assertEqual(v["info"]["raw_files_found"], "2", v)
             self.assertNotIn("USE_INSILICO_FOR_RUNS", {w["key"] for w in v["warnings"]})
+            # QC runs are not counted toward TOTAL_FILES_EXPECTED, as in the pipeline.
+            code, v = self.api("POST", "/api/validate",
+                               {"dir": str(a), "values": dict(values, BLACKLIST="", QC_BLANKS="wash")})
+            self.assertEqual(v["info"]["raw_files_found"], "1", v)
+            self.assertIn("blanks: 1", v["info"]["qc_runs_found"], v)
+            code, v = self.api("POST", "/api/validate",
+                               {"dir": str(a), "values": dict(values, BLACKLIST="", QC_BLANKS="wash",
+                                                              QC_IN_FINAL="true")})
+            self.assertEqual(v["info"]["raw_files_found"], "2", v)
         finally:
             extra.unlink()
 

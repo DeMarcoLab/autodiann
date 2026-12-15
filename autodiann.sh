@@ -486,6 +486,8 @@ nearest_dir() {
 # kind, whether they can share one analysis, and settings each kind needs.
 validate_raw_data() {
     local kind f n_thermo=0 n_bruker=0 n_mzml=0 n_bad=0 n lib settings lib_charge
+    local listed qc_out n_std=0 n_blank=0 n_qc_out=0
+    listed=$(mktemp)
     # Each file once even if reached through overlapping RAW_DIR entries;
     # WHITELIST/BLACKLIST applied.
     while IFS=$'\t' read -r kind f; do
@@ -494,6 +496,11 @@ validate_raw_data() {
             bruker) n_bruker=$(( n_bruker + 1 )) ;;
             mzml) n_mzml=$(( n_mzml + 1 )) ;;
             unsupported) n_bad=$(( n_bad + 1 )) ;;
+        esac
+        case "$INSTRUMENT:$kind" in
+            bruker:bruker|thermo:thermo|thermo:mzml|mzml:thermo|mzml:mzml) echo "$f" >> "$listed" ;;
+            bruker:*|thermo:*|mzml:*) ;;
+            *:thermo|*:bruker|*:mzml) echo "$f" >> "$listed" ;;
         esac
     done < <( { find_raw "$@" 2>/dev/null || true; } \
               | while IFS= read -r -d '' f; do
@@ -508,6 +515,22 @@ validate_raw_data() {
         thermo|mzml) n=$(( n_thermo + n_mzml )) ;;
         *) n=$(( n_thermo + n_bruker + n_mzml )) ;;
     esac
+    # QC runs (blanks, standards) are not counted toward TOTAL_FILES_EXPECTED
+    # unless they join the samples' analysis (QC_IN_FINAL=true, and standards
+    # without a library of their own), as in analysis_filter.
+    if [[ -n "${QC_STANDARDS:-}${QC_BLANKS:-}" ]] && command -v python3 >/dev/null 2>&1 \
+       && qc_out=$(python3 "$SCRIPT_DIR/qc_runs.py" classify --conf "$CONF" < "$listed" 2>/dev/null); then
+        n_std=$(awk -F'\t' '$1 == "standard"' <<<"$qc_out" | wc -l | tr -d ' ')
+        n_blank=$(awk -F'\t' '$1 == "blank"' <<<"$qc_out" | wc -l | tr -d ' ')
+        if [[ "${QC_IN_FINAL:-false}" == "true" ]]; then
+            [[ -n "${QC_STD_LIBRARY:-}${QC_STD_FASTA:-}" ]] && n_qc_out=$n_std
+        else
+            n_qc_out=$(( n_std + n_blank ))
+        fi
+        conf_info qc_runs_found "standards: $n_std, blanks: $n_blank ($n_qc_out not counted in TOTAL_FILES_EXPECTED)"
+        n=$(( n - n_qc_out ))
+    fi
+    rm -f "$listed"
     conf_info raw_files_found "$n"
     conf_info instruments "thermo .raw: $n_thermo, bruker .d: $n_bruker, mzML: $n_mzml"
 
@@ -2174,7 +2197,7 @@ while true; do
             continue
         fi
 
-        log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files."
+        log "PROCESSING: $n_stable / $TOTAL_FILES_EXPECTED stable files$( [[ ${#stable_files[@]} -gt $n_stable ]] && echo " (+ $(( ${#stable_files[@]} - n_stable )) QC runs, not counted)")."
 
         if [[ -f "$TRIGGER_FILE" ]]; then
             log "Manual trigger detected (crossrun.sh). Proceeding to final quantitation."

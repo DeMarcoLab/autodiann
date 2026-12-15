@@ -207,7 +207,7 @@ filenames.
 | `PARAM_OPT_MIN_FILES` | `5` | Stable files required before parameter optimisation; the run then uses only the largest N stable files, never more, however many are stable at that point. Must be ≤ `EMP_LIB_MIN_FILES` when the empirical library is used |
 | `EMP_LIB_MIN_FILES` | `6` | Stable files required before empirical library generation. Ignored unless `USE_EMPIRICAL_FOR_RUNS=true` |
 | `EMP_LIB_SUBSET_ONLY` | `false` | Pre-process and build the empirical library from only the `EMP_LIB_MIN_FILES` largest files, even when more are already stable. Mirrors the parameter-optimisation behaviour and speeds up the empirical-library phase on large existing datasets |
-| `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached |
+| `TOTAL_FILES_EXPECTED` | `24` | Total files expected; pipeline triggers final step when reached. QC runs are not counted unless `QC_IN_FINAL=true` |
 | `PROCESS_BATCH_SIZE` | `5` | Most raw files searched in one per-run DIA-NN call, oldest first; `0` searches every waiting file in one call |
 
 Each per-run DIA-NN call loads the library once, so a batch saves that load time over searching its files one by one; the files themselves are searched one after another either way. With smaller batches, interim reports follow a backlog (such as a folder of runs that are already finished) instead of waiting until all of it is searched.
@@ -490,7 +490,7 @@ Checks the config without submitting anything:
 - values: types, ranges, choices, unknown keys (likely typos), and consistency such as `MIN_*` ≤ `MAX_*` and `PARAM_OPT_MIN_FILES` ≤ `EMP_LIB_MIN_FILES` (done by `conf_schema.py`; settings that do not apply, such as the empirical-library ones with the in silico library, are not checked)
 - multiplexing settings, as at submission
 - `FASTA` and `EXTRA_FASTAS` exist; the predicted library exists (or `GENERATE_INSILICO=true` and its directory is writable); `OUT_DIR` is writable
-- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far that pass `WHITELIST`/`BLACKLIST` (the UI's *Count files* button for `TOTAL_FILES_EXPECTED` uses this). With `INSTRUMENT` set, only that kind is counted.
+- `RAW_DIR` entries exist (a missing one is a warning, since it may be created later), and how many raw files they hold so far that pass `WHITELIST`/`BLACKLIST` (the UI's *Count files* button for `TOTAL_FILES_EXPECTED` uses this). With `INSTRUMENT` set, only that kind is counted. QC runs (`QC_STANDARDS`, `QC_BLANKS`) are counted apart and left out, unless `QC_IN_FINAL=true`, as they are for `TOTAL_FILES_EXPECTED`.
 - how many files there are of each kind (`instruments`): an error if `RAW_DIR` mixes Bruker `.d` with `.raw`/`.mzML` under `INSTRUMENT=auto`; a warning for `.d` folders that are not timsTOF data, for a timsTOF analysis whose existing in silico library has minimum charge 1 (or none recorded), and for `.mzML`-only data with `MZ_ERROR`/`MS1_ERROR` blank (see [Supported instruments](#supported-instruments))
 - whether `OUT_DIR` already holds an analysis that a new job would resume, and whether an autodiann job for it is still queued or running
 - `sbatch` is available and `SLURM_PARTITION` exists

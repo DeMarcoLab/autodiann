@@ -891,7 +891,7 @@ async function viewEditor({ runId }, rid) {
         } else if (f.key === "TOTAL_FILES_EXPECTED") {
           // For runs on data that is already all there.
           const count = h("button", {
-            type: "button", title: "Set to the number of raw files now in RAW_DIR that pass WHITELIST and BLACKLIST",
+            type: "button", title: "Set to the number of raw files now in RAW_DIR that pass WHITELIST and BLACKLIST, QC runs (blanks, standards) not counted unless QC_IN_FINAL=true",
             onclick: async () => {
               count.disabled = true;
               const v = await attempt(() => api("POST", "/api/validate",
@@ -903,7 +903,7 @@ async function viewEditor({ runId }, rid) {
               if (+n === 0) { toast("No raw files in RAW_DIR match WHITELIST/BLACKLIST", "bad"); return; }
               text.value = String(n);
               set(text.value);
-              toast(`${n} matching raw file(s) in RAW_DIR`, "ok");
+              toast(`${n} matching raw file(s) in RAW_DIR${(v.info || {}).qc_runs_found ? ` (QC runs: ${v.info.qc_runs_found})` : ""}`, "ok");
             },
           }, "Count files");
           input = h("div", { class: "inline" }, text, count);
@@ -1051,6 +1051,7 @@ function validationSummary(v, fields, output) {
     v.ok && !(v.warnings || []).length ? h("div", { class: "callout ok" }, "No problems found.") : null,
     h("div", { class: "muted small" },
       info.raw_files_found !== undefined ? h("div", {}, `Raw files found so far (after WHITELIST/BLACKLIST): ${info.raw_files_found}`) : null,
+      info.qc_runs_found !== undefined ? h("div", {}, `QC runs found so far: ${info.qc_runs_found}`) : null,
       info.instruments ? h("div", {}, `By kind: ${info.instruments}`) : null,
       info.library_min_charge ? h("div", {}, `In silico library minimum charge: ${info.library_min_charge}`) : null,
       info.existing_phase ? h("div", {}, `Existing analysis in OUT_DIR, at phase ${info.existing_phase}`) : null),
