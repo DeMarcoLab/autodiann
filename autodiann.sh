@@ -1283,6 +1283,30 @@ unprocessed_files() {
     get_valid_files | grep -vxF -f "$PROCESSED_LIST" | grep -vxF -f "$QC_PROCESSED_LIST" || true
 }
 
+# Drop from PROCESSED_LIST the runs whose raw file is no longer in RAW_DIR
+# (deleted, moved out, renamed or blacklisted after it was processed): the
+# interim and final steps need the raw file, and a staged one has no source
+# left to copy. Their quant files stay. Skipped when no raw file is found at
+# all (RAW_DIR unmounted), so an outage never empties the list.
+drop_missing_runs() {
+    [[ -s "$PROCESSED_LIST" ]] || return 0
+    local valid kept f
+    valid=$(mktemp "$STATE_DIR/.valid.XXXXXX")
+    get_valid_files > "$valid"
+    if [[ ! -s "$valid" ]]; then rm -f "$valid"; return 0; fi
+    kept=$(mktemp "$STATE_DIR/.proclist.XXXXXX")
+    while IFS= read -r f; do
+        if grep -qxF -- "$f" "$valid"; then
+            echo "$f" >> "$kept"
+        else
+            log "Raw file for processed run $(basename "$f") is no longer in RAW_DIR; leaving it out of the reports."
+        fi
+    done < "$PROCESSED_LIST"
+    if cmp -s "$kept" "$PROCESSED_LIST"; then rm -f "$kept"; else mv "$kept" "$PROCESSED_LIST"; fi
+    rm -f "$valid"
+    return 0
+}
+
 qc_enabled() { [[ -n "$QC_STANDARDS$QC_BLANKS" ]]; }
 
 # Python for qc_runs.py: the server install's omics env (pandas, pyarrow, for
@@ -1608,6 +1632,8 @@ log_interim_result() {
 # Queue an interim report job for the $1 runs processed so far.
 submit_interim() {
     local n="$1" cpus threads out tmp
+    drop_missing_runs
+    n=$(count_lines "$PROCESSED_LIST")
     cp "$PROCESSED_LIST" "$INTERIM_LIST"
     # The job reads this job's staged copies, kept until the final step (or
     # exit), so each colliding file is copied once rather than at every
@@ -1816,6 +1842,9 @@ if [[ -s "$QC_PROCESSED_LIST" ]]; then
     done < "$QC_PROCESSED_LIST"
     mv "$_tmp_ql" "$QC_PROCESSED_LIST"
 fi
+
+# Runs whose raw file was removed since they were processed.
+[[ "$RERUN_FINAL_ONLY" == "true" ]] || drop_missing_runs
 
 # ---- Raw files added after the run finished --------------------------------
 # A plain restart of a finished run (or one stopped in the final step) with
@@ -2191,6 +2220,7 @@ while true; do
         fi
         rm -f "$RESUME_FLAG"
         FINAL_FILE_LIST="$STATE_DIR/final_files.txt"
+        drop_missing_runs
         cp "$PROCESSED_LIST" "$FINAL_FILE_LIST"
         n_final=$(wc -l < "$FINAL_FILE_LIST")
         log "Running final MBR + quantitation ($n_final files)..."

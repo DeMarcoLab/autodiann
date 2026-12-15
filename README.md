@@ -153,7 +153,7 @@ Set `RERUN_FROM_SCRATCH` back to `false` immediately after submitting — otherw
 | Parameter | Default | Description |
 |---|---|---|
 | `WHITELIST` | _(empty)_ | Only process files whose names contain one of these substrings (space-separated). Empty = accept all. |
-| `BLACKLIST` | `test blank wash` | Skip files whose names contain any of these substrings. Ignored for whitelisted files. |
+| `BLACKLIST` | `test blank wash` | Skip files whose names contain any of these substrings. Ignored for whitelisted files. A file already processed that is blacklisted, deleted or moved out of `RAW_DIR` later is left out of the interim and final reports (its quant file stays). |
 
 ### Multiple raw directories
 
