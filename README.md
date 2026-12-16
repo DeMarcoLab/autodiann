@@ -178,7 +178,9 @@ path hash is inserted when the parent directory name is not itself unique).
 path, and the count of staged files is logged whenever it changes. Those staged
 names are what appear as run names in the DIA-NN reports and matrices; files
 with unique basenames are passed to DIA-NN by their real path and are unaffected,
-so single-directory runs behave exactly as before.
+so single-directory runs behave exactly as before. OUT_DIR may lie inside a RAW_DIR
+entry: the scan for raw files skips every `.autodiann_state` directory, so staged
+copies are never taken for raw data.
 
 Raw files whose path contains spaces or shell characters (such as `run (1).raw`)
 are staged the same way, under the filename with those characters replaced by

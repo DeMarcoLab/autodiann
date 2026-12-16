@@ -469,9 +469,12 @@ file_is_valid() {
 
 # Candidate raw data under directories $@, NUL-separated: .d folders (not
 # descended into), and .raw / .mzML files, in any case. A Waters .raw is a
-# folder and is not listed.
+# folder and is not listed. The state directory of any autodiann analysis is
+# skipped: with OUT_DIR inside RAW_DIR, its staged copies of raw files would
+# otherwise be found as raw files themselves.
 find_raw() {
-    find "$@" \( -type d -iname "*.d" -print0 -prune \) \
+    find "$@" \( -type d -name .autodiann_state -prune \) \
+        -o \( -type d -iname "*.d" -print0 -prune \) \
         -o \( -type f \( -iname "*.raw" -o -iname "*.mzml" \) -print0 \)
 }
 

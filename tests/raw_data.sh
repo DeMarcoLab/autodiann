@@ -124,5 +124,21 @@ stage_in "$T/list"
 check "unsafe name copied" raw "$(cat "$STAGE_DIR/E__1_.raw")"
 stage_out "$T/list"
 
+# --- OUT_DIR inside RAW_DIR ----------------------------------------------------
+# Staged copies under the state directory are not raw files of their own (the
+# scan would list them unmapped, and the source under the hashed name).
+R4="$T/raw4"; mkdir -p "$R4"
+echo raw > "$R4/E (1).raw"; echo raw > "$R4/G.raw"
+OUT_DIR="$R4/res/out"; STATE_DIR="$OUT_DIR/.autodiann_state"; mkdir -p "$STATE_DIR"
+STAGE_DIR="$STATE_DIR/staged"; STAGE_MAP="$STATE_DIR/staged_map.tsv"; INSTRUMENT_FILE="$STATE_DIR/instrument"
+RAW_DIRS=("$R4")
+get_valid_files > "$T/list" 2>/dev/null
+stage_in "$T/list"
+list=$(get_valid_files 2>/dev/null | sed "s|$T/||" | sort | tr '\n' ' ')
+check "staged copies in OUT_DIR not scanned" \
+      "raw4/G.raw raw4/res/out/.autodiann_state/staged/E__1_.raw " "$list"
+check "staged copy in OUT_DIR mapped" "$R4/E (1).raw" "$(source_of "$STAGE_DIR/E__1_.raw")"
+stage_out "$T/list"
+
 echo
 if [[ $fails -eq 0 ]]; then echo "all checks passed"; else echo "$fails check(s) failed"; exit 1; fi
