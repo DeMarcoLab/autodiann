@@ -533,3 +533,27 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
 .dendro .leaf.down { fill: #d97a1f; }
 .dendro .lab { font-size: 11px; fill: var(--text); }
 .dendro .tick { font-size: 10px; fill: var(--muted); }
+.netview { width: 100%; height: auto; display: block; touch-action: none; user-select: none; }
+.netview .edge { stroke: var(--muted); stroke-opacity: .35; }
+.netview .edge.dim { stroke-opacity: .06; }
+.netview .node circle, .netview .node rect { stroke: rgba(0,0,0,.45); stroke-width: .6; }
+.netview .node.term rect { stroke-width: 1; }
+.netview .node.unknown circle { stroke-dasharray: 2 1.5; }
+.netview .node.dim { opacity: .18; }
+.netview .node.clickable { cursor: pointer; }
+.netview .nlab { font-size: 9px; fill: var(--text); paint-order: stroke; stroke: var(--panel); stroke-width: 2.5px; pointer-events: none; }
+.netview .node.term .nlab { font-size: 10px; font-weight: 600; }
+.cpx-list { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 4px; }
+.cpx-strip { vertical-align: middle; }
+.net-legend { gap: 6px; margin: 4px 0; align-items: center; }
+.fc-bar { display: inline-block; width: 120px; height: 9px; border-radius: 3px; border: 1px solid var(--border); }
+.gotree .branch.ref { stroke-dasharray: 3 3; }
+.gotree .leaf.ctx { fill: var(--panel); stroke: var(--muted); stroke-width: 1.2; }
+.gotree .leaf.enriched { fill: #c8a200; }
+.gotree .lab.ctx, .gotree .lab.ref { fill: var(--muted); }
+.gotree .lab.ctx { font-style: italic; }
+.gotree .lab.root { font-weight: 600; fill: var(--muted); }
+.gotree .lab.shown.enriched { font-weight: 600; }
+.gotree .pv { font-size: 10px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.gotree .gonode.clickable { cursor: pointer; }
+.gotree .gonode.clickable:hover .lab { text-decoration: underline; }

@@ -1629,6 +1629,7 @@ function dataTable(o) {
         onclick: () => { if (st.key === c.key) st.dir = -st.dir; else { st.key = c.key; st.dir = typeof o.rows[0]?.[c.key] === "string" ? 1 : -1; } draw(); },
       }, c.label, st.key === c.key ? (st.dir < 0 ? " ▾" : " ▴") : ""))),
       ...rows.map((r) => h("tr", {
+        ...(o.rowAttrs ? o.rowAttrs(r) : {}),
         class: [o.onPick ? "clickable" : "", o.isSel && o.isSel(r) ? "sel" : "", o.rowClass ? o.rowClass(r) : ""].filter(Boolean).join(" ") || null,
         onclick: o.onPick ? (e) => {
           table.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));

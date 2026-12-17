@@ -255,21 +255,74 @@ function showTable(title, path, v, onDownload, opts = {}) {
     const shown = rows.slice(0, cap);
     const byId = new Map(it ? shown.map((r) => [idOf(r), r]) : []);
     const firstN = h("input", { type: "number", min: 1, value: 20, style: "width:70px" });
+    const tc = rows.length ? termCols(rows[0]) : {};
+    const nGo = tc.id ? rows.filter((r) => isGoId(r[tc.id])).length : 0;
     tableEl = shown.length ? dataTable({ cols, rows: shown, maxHeight: 520, state: opts.sortAbs ? { key: opts.sortAbs, dir: -1 } : {},
+      rowAttrs: tc.id ? (r) => ({ "data-term": String(r[tc.id] ?? "") }) : null,
       onPick: pcol && opts.onProtein ? (r) => opts.onProtein(r, pcol) : null }) : null;
     const pickFirst = (n) => {
       const ids = [...tableEl.querySelectorAll("input[data-pick]")].slice(0, n).map((x) => x.dataset.pick);
       pick.add(it.kind, ids.map((id) => [id, labelOf(byId.get(id))]), opts.from);
     };
+    // Other views of the table: how GO terms nest; terms with their proteins;
+    // a STRING network. Each {v, label, el, draw}, drawn when first shown.
+    const views = [];
+    const showRow = (attr, id) => {
+      setView("table");
+      const tr = tableEl.querySelector(`tr[${attr}="${CSS.escape(id)}"]`);
+      if (!tr) return;
+      tableEl.querySelectorAll("tr.sel").forEach((x) => x.classList.remove("sel"));
+      tr.classList.add("sel");
+      tr.scrollIntoView({ block: "center" });
+    };
+    const termsOf = () => rows.map((r) => ({ id: String(r[tc.id] ?? ""), name: tc.name ? String(r[tc.name] ?? "") : "", p: tc.p ? r[tc.p] : null,
+      side: termSide(path, r), genes: tc.genes ? String(r[tc.genes] ?? "").split(/[\/,;]\s*/).map((g) => g.trim()).filter(Boolean) : [] }));
+    if (tableEl && nGo >= 2) {
+      const n = h("input", { type: "number", min: 2, max: 300, value: Math.min(60, nGo), style: "width:64px", title: "How many terms, most significant first" });
+      const holder = h("div", {});
+      const draw = () => put(holder, goTreePanel(termsOf().map((t) => ({ ...t, n: t.genes.length })),
+        { max: Math.max(2, Math.min(300, +n.value || 60)), onPick: (id) => showRow("data-term", id) }));
+      n.onchange = draw;
+      views.push({ v: "tree", label: "GO tree", draw,
+        el: h("div", {}, h("div", { class: "row small muted", style: "margin-bottom:4px" }, "Most significant", n, `of ${nGo} GO terms · click a term for its row`), holder) });
+    }
+    if (tableEl && tc.id && tc.genes) {
+      const n = h("input", { type: "number", min: 1, max: 40, value: Math.min(8, rows.length), style: "width:56px", title: "How many terms, most significant first" });
+      const holder = h("div", {});
+      const draw = () => termNetwork(holder, termsOf(), path, v, { max: Math.max(1, Math.min(40, +n.value || 8)),
+        onTerm: (id) => showRow("data-term", id), onProtein: opts.onProtein });
+      n.onchange = draw;
+      views.push({ v: "net", label: "Network", draw,
+        el: h("div", {}, h("div", { class: "row small muted", style: "margin-bottom:4px" }, "Most significant", n, "terms with their proteins"), holder) });
+    }
+    const sm = /(^|\/)string_(.+)_(nodes|edges)\.tsv$/.exec(path);
+    if (tableEl && sm) {
+      const holder = h("div", {});
+      views.push({ v: "net", label: "Network", el: holder,
+        draw: () => stringNetwork(holder, path.replace(/_(nodes|edges)\.tsv$/, ""), v, { onProtein: opts.onProtein }) });
+    }
+    for (const x of views) x.el.hidden = true;
+    const seg = views.length ? h("div", { class: "seg small", role: "group", "aria-label": "View" }) : null;
+    function setView(name) {
+      if (!seg) return;
+      for (const x of views) {
+        if (x.v === name && !x.drawn) { x.drawn = true; x.draw(); }
+        x.el.hidden = x.v !== name;
+      }
+      tableEl.hidden = name !== "table";
+      seg.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === name));
+    }
+    if (seg) for (const [name, label] of [["table", "Table"], ...views.map((x) => [x.v, x.label])])
+      seg.append(h("button", { type: "button", "data-v": name, class: name === "table" ? "on" : null, onclick: () => setView(name) }, label));
     body.className = "";
     body.replaceChildren(
       h("div", { class: "row between small", style: "margin-bottom:6px" },
-        h("span", { class: "muted" }, `${rows.length} rows${rows.length > cap ? ` (showing ${cap})` : ""}`,
+        h("span", { class: "muted" }, seg, seg ? " " : null, `${rows.length} rows${rows.length > cap ? ` (showing ${cap})` : ""}`,
           pcol && opts.onProtein ? " · click a row for the protein's details" : ""),
         it && tableEl ? h("span", { class: "row small" }, `Select the first`, firstN,
           h("button", { class: "small", onclick: () => pickFirst(Math.max(1, +firstN.value || 20)) }, `${kindName(it.kind, 2)} shown`),
           h("button", { class: "small", onclick: () => pickFirst(shown.length) }, `All ${shown.length}`)) : null),
-      tableEl || h("div", { class: "muted" }, "Empty table."));
+      tableEl || h("div", { class: "muted" }, "Empty table."), ...views.map((x) => x.el));
   }).catch((e) => body.replaceChildren(h("div", { class: "callout bad" }, e.message)));
 }
 
@@ -351,12 +404,363 @@ function dendrogram(leaves, tree, caption) {
   return h("figure", { class: "dendro-fig" }, svg, h("figcaption", { class: "small muted" }, caption));
 }
 
+// The columns of an enrichment table (clusterProfiler, g:Profiler): id, name,
+// p (adjusted), genes; each the column's name or undefined.
+const TERM_COLS = { id: ["ID", "native", "term_id"], name: ["Description", "name", "term_name"],
+  p: ["p.adjust", "p_value", "pvalue"], genes: ["geneID", "core_enrichment", "intersections", "intersection"] };
+const termCols = (row) => Object.fromEntries(Object.keys(TERM_COLS).map((k) => [k, TERM_COLS[k].find((c) => c in row)]));
+const termSide = (file, r) => (/_down\.tsv$/.test(file) ? "down" : /_up\.tsv$/.test(file) ? "up" : r.NES < 0 ? "down" : r.NES > 0 ? "up" : "");
+const isGoId = (x) => /^GO:\d{7}$/.test(String(x || ""));
+const quickGo = (id) => `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(id)}`;
+
+// How GO terms nest, drawn as a tree: tree from /api/go/tree; info: id ->
+// {p, side, n (proteins), table} for the shown terms. Children are ordered by
+// the best adjusted p in their branch. onPick(id): a shown term clicked.
+function goTreeSvg(tree, info, onPick) {
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v); if (text !== undefined) e.textContent = text; return e; };
+  const inf = (n) => info.get(n.given) || info.get(n.id) || {};
+  const best = new Map();
+  const bestP = (n) => {
+    if (best.has(n)) return best.get(n);
+    let p = n.shown && !n.ref && inf(n).p != null ? +inf(n).p : Infinity;
+    for (const c of n.children) p = Math.min(p, bestP(c));
+    best.set(n, p);
+    return p;
+  };
+  const rows = [];
+  const walk = (n, level, parentRow) => {
+    const r = { n, level, parent: parentRow };
+    rows.push(r);
+    [...n.children].sort((a, b) => a.ref - b.ref || bestP(a) - bestP(b) || a.name.localeCompare(b.name)).forEach((c) => walk(c, level + 1, r));
+  };
+  tree.roots.forEach((r) => walk(r, 0, null));
+  const row = 18, top = 6, ind = 16, x0 = 8, W = 760, pw = 64, H = top * 2 + row * rows.length;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, class: "dendro gotree", role: "img", "aria-label": "GO terms nested by the GO hierarchy" });
+  rows.forEach((r, k) => { r.x = x0 + ind * r.level; r.y = top + row * (k + 0.5); });
+  for (const r of rows) if (r.parent) {
+    svg.append(el("path", { d: `M${r.parent.x},${r.parent.y + 4}V${r.y}H${r.x - 4}`, class: `branch${r.n.ref ? " ref" : ""}` }));
+  }
+  for (const r of rows) {
+    const n = r.n, i = inf(n), root = r.level === 0;
+    const cls = [n.shown ? "shown" : "ctx", n.ref ? "ref" : "", n.shown ? i.side || "" : "", root ? "root" : ""].filter(Boolean).join(" ");
+    const g = el("g", { class: `gonode ${cls}` });
+    if (!root) g.append(el("circle", { cx: r.x, cy: r.y, r: n.shown ? 3.5 : 2.5, class: `leaf ${cls}` }));
+    const room = Math.max(8, Math.floor((W - pw - r.x - 14) / 6.2));
+    let label = root ? n.ns : `${n.ref ? "↳ " : ""}${n.name}${!n.shown && !n.ref ? ` (${n.n})` : ""}`;
+    if (label.length > room) label = `${label.slice(0, room - 1)}…`;
+    g.append(el("text", { x: r.x + 8, y: r.y + 4, class: `lab ${cls}` }, label));
+    if (n.shown && !n.ref && i.p != null) g.append(el("text", { x: W - 4, y: r.y + 4, "text-anchor": "end", class: "pv" }, fmtP(i.p)));
+    const tip = root ? `${n.ns} (${n.n} terms)`
+      : [`${n.id} ${n.name}${n.given && n.given !== n.id ? ` (${n.given} in the results, now this term)` : ""}`,
+        n.shown ? [i.p != null ? `adj. p ${fmtP(i.p)}` : "", i.n != null ? `${i.n} proteins` : "", i.table || ""].filter(Boolean).join(" · ")
+          : `Not in the results: joins ${n.n} of the terms shown`,
+        n.ref ? "Also drawn above, with its branch" : "",
+        n.via.length ? `Between it and the term above: ${n.via.slice(0, 6).join(" › ")}${n.via.length > 6 ? ` and ${n.via.length - 6} more` : ""}` : "",
+        n.also.length ? `Also part of / a kind of: ${n.also.join("; ")}` : ""].filter(Boolean).join("\n");
+    g.append(el("title", {}, tip));
+    if (onPick && n.shown && !root) { g.classList.add("clickable"); g.addEventListener("click", () => onPick(n.given || n.id)); }
+    svg.append(g);
+  }
+  return svg;
+}
+
+// A GO nesting tree for terms [{id, name, p, side, n, table}] (non-GO terms
+// are counted, not drawn). opts: {onPick(id), max: how many terms (best p first)}.
+function goTreePanel(terms, opts = {}) {
+  const out = h("div", { class: "small" });
+  const ctx = h("input", { type: "checkbox", checked: true });
+  const go = terms.filter((t) => isGoId(t.id));
+  const best = new Map();
+  for (const t of go) { const b = best.get(t.id); if (!b || (t.p ?? 1) < (b.p ?? 1)) best.set(t.id, t); }
+  const pick = [...best.values()].sort((a, b) => (a.p ?? 1) - (b.p ?? 1)).slice(0, opts.max || 60);
+  const info = new Map(pick.map((t) => [t.id, t]));
+  const body = h("div", {});
+  const draw = async () => {
+    put(body, h("div", { class: "muted" }, h("span", { class: "spinner" }), " Reading the GO hierarchy… (the first time, this downloads go-basic.obo, about 30 MB)"));
+    try {
+      const r = await api("POST", "/api/go/tree", { ids: pick.map((t) => t.id), context: ctx.checked });
+      const missing = r.unknown.length;
+      put(body,
+        r.roots.length ? h("figure", { class: "dendro-fig" }, goTreeSvg(r, info, opts.onPick),
+          h("figcaption", { class: "small muted" },
+            `${pick.length}${best.size > pick.length ? ` most significant of ${best.size}` : ""} GO terms, each under the nearest one of them it is a kind or part of (GO ${r.release || "current"}, is_a and part_of). `,
+            "Hollow, grey: GO terms not in the results that join two or more branches (count: terms below). ",
+            "↳: a term with a second parent here, drawn in full under the first. Blue: up, orange: down. Hover for the terms skipped in between.",
+            missing ? ` Not in this GO release (obsolete with no replacement), left out: ${r.unknown.join(", ")}.` : "",
+            terms.length > go.length ? ` ${terms.length - go.length} non-GO results (KEGG, Reactome, …) are not in the tree.` : ""))
+          : h("div", { class: "muted" }, "None of these terms is in GO."));
+    } catch (e) { put(body, h("div", { class: "callout bad" }, e.message)); }
+  };
+  if (!pick.length) { put(out, h("div", { class: "muted" }, "No GO terms here (KEGG, Reactome and other sources have no GO hierarchy).")); return out; }
+  ctx.onchange = draw;
+  put(out, h("label", { class: "row tight muted", title: "GO terms that are not in the results but join several branches" }, ctx, "Show joining GO terms"), body);
+  draw();
+  return out;
+}
+
 // Details of the protein group in a table row: UniProt (name, function,
 // location, GO terms), the enriched terms of this analysis that contain it
 // (as a dendrogram of their gene overlap), and its values across samples.
 // ctx: {terms(): Promise of enriched terms [{id, name, p, genes (a Set of
 // lower-case symbols or accessions), table, side, node, step}],
 // values(group): Promise of a plot element, or null when not quantified}.
+// A node's organism parameter set to org (the run's FASTA organism) when its
+// step has one that offers it.
+function setOrganismOf(n, org) {
+  const f = ((CAT[n.step] || {}).fields || []).find((x) => x.key === "go_organism");
+  if (org && f && (!f.choices || f.choices.includes(org))) n.params.go_organism = org;
+}
+
+// -- networks ------------------------------------------------------------------
+
+// A diverging colour for a log2 fold change (blue down, red up), vmax at full colour.
+function fcColor(v, vmax) {
+  if (v === null || v === undefined || !isFinite(v)) return "#9aa3ad";
+  const t = Math.max(-1, Math.min(1, v / (vmax || 1)));
+  const mix = (a, b, f) => a.map((x, i) => Math.round(x + (b[i] - x) * f));
+  const c = t < 0 ? mix([247, 247, 247], [33, 102, 172], -t) : mix([247, 247, 247], [178, 24, 43], t);
+  return `rgb(${c.join(",")})`;
+}
+
+// Positions for a graph: force-directed (Fruchterman-Reingold with a pull to
+// the centre), deterministic. nodes [{id}], edges [{a, b, w}] -> Map id -> [x, y].
+function forceLayout(nodes, edges, iters = 300) {
+  const n = nodes.length, idx = new Map(nodes.map((x, i) => [x.id, i]));
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+  const X = new Float64Array(n), Y = new Float64Array(n);
+  for (let i = 0; i < n; i++) { X[i] = rnd(); Y[i] = rnd(); }
+  const E = edges.map((e) => [idx.get(e.a), idx.get(e.b), e.w ?? 1]).filter((e) => e[0] !== undefined && e[1] !== undefined);
+  const k = Math.sqrt(4 / Math.max(n, 1));
+  let t = 0.2;
+  const dx = new Float64Array(n), dy = new Float64Array(n);
+  for (let it = 0; it < iters && n > 1; it++) {
+    dx.fill(0); dy.fill(0);
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      const ux = X[i] - X[j], uy = Y[i] - Y[j], d2 = ux * ux + uy * uy + 1e-9, f = (k * k) / d2;
+      dx[i] += ux * f; dy[i] += uy * f; dx[j] -= ux * f; dy[j] -= uy * f;
+    }
+    for (const [a, b, w] of E) {
+      const ux = X[a] - X[b], uy = Y[a] - Y[b], d = Math.sqrt(ux * ux + uy * uy) + 1e-9, f = (d / k) * w;
+      dx[a] -= ux * f; dy[a] -= uy * f; dx[b] += ux * f; dy[b] += uy * f;
+    }
+    const g = 0.05 * k * Math.sqrt(n);
+    for (let i = 0; i < n; i++) {
+      dx[i] -= X[i] * g; dy[i] -= Y[i] * g;
+      const l = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) + 1e-9, m = Math.min(l, t) / l;
+      X[i] += dx[i] * m; Y[i] += dy[i] * m;
+    }
+    t = Math.max(t * 0.985, 0.002);
+  }
+  return new Map(nodes.map((x, i) => [x.id, [X[i], Y[i]]]));
+}
+
+// An interactive network: nodes [{id, label, r, fill, shape ("circle" |
+// "square"), title, cls, showLabel, onClick}], edges [{a, b, w, title}].
+// Hover dims all but a node's neighbours; nodes can be dragged.
+function networkSvg(nodes, edges, caption) {
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v); if (text !== undefined) e.textContent = text; return e; };
+  const pos = forceLayout(nodes, edges);
+  const W = 760, H = Math.max(420, Math.min(760, 260 + 4 * nodes.length)), pad = 40;
+  const xs = [...pos.values()].map((p) => p[0]), ys = [...pos.values()].map((p) => p[1]);
+  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  const sx = (W - 2 * pad) / Math.max(x1 - x0, 1e-6), sy = (H - 2 * pad) / Math.max(y1 - y0, 1e-6);
+  const P = new Map([...pos].map(([id, [x, y]]) => [id, [pad + (x - x0) * sx, pad + (y - y0) * sy]]));
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, class: "netview", role: "img", "aria-label": caption || "Network" });
+  const gE = el("g", { class: "edges" }), gN = el("g", { class: "nodes" });
+  svg.append(gE, gN);
+  const nbr = new Map(nodes.map((x) => [x.id, new Set([x.id])]));
+  const lines = [];
+  for (const e of edges) {
+    if (!P.has(e.a) || !P.has(e.b)) continue;
+    nbr.get(e.a).add(e.b); nbr.get(e.b).add(e.a);
+    const ln = el("line", { class: "edge", "stroke-width": (0.6 + 2.2 * Math.max(0, Math.min(1, ((e.w ?? 0.7) - 0.4) / 0.6))).toFixed(2) });
+    if (e.title) ln.append(el("title", {}, e.title));
+    gE.append(ln);
+    lines.push([ln, e.a, e.b]);
+  }
+  const groups = new Map();
+  const place = () => {
+    for (const [ln, a, b] of lines) {
+      const [ax, ay] = P.get(a), [bx, by] = P.get(b);
+      ln.setAttribute("x1", ax); ln.setAttribute("y1", ay); ln.setAttribute("x2", bx); ln.setAttribute("y2", by);
+    }
+    for (const [id, g] of groups) { const [x, y] = P.get(id); g.setAttribute("transform", `translate(${x},${y})`); }
+  };
+  const focus = (id) => {
+    const keep = id ? nbr.get(id) : null;
+    for (const [nid, g] of groups) g.classList.toggle("dim", !!keep && !keep.has(nid));
+    for (const [ln, a, b] of lines) ln.classList.toggle("dim", !!id && a !== id && b !== id);
+  };
+  let drag = null, moved = false;
+  const pt = (ev) => { const r = svg.getBoundingClientRect(); return [(ev.clientX - r.left) * W / r.width, (ev.clientY - r.top) * H / r.height]; };
+  for (const x of nodes) {
+    const g = el("g", { class: `node ${x.cls || ""}${x.onClick ? " clickable" : ""}` });
+    const r = x.r || 5;
+    g.append(x.shape === "square"
+      ? el("rect", { x: -r, y: -r, width: 2 * r, height: 2 * r, rx: 2, fill: x.fill || "#9aa3ad" })
+      : el("circle", { r, fill: x.fill || "#9aa3ad" }));
+    if (x.showLabel !== false) g.append(el("text", { x: 0, y: -r - 3, "text-anchor": "middle", class: "nlab" }, x.label.length > 40 ? `${x.label.slice(0, 39)}…` : x.label));
+    g.append(el("title", {}, x.title || x.label));
+    g.addEventListener("mouseenter", () => { if (!drag) focus(x.id); });
+    g.addEventListener("mouseleave", () => { if (!drag) focus(null); });
+    g.addEventListener("pointerdown", (ev) => { drag = x.id; moved = false; g.setPointerCapture(ev.pointerId); ev.preventDefault(); });
+    g.addEventListener("pointermove", (ev) => { if (drag !== x.id) return; moved = true; P.set(x.id, pt(ev)); place(); });
+    g.addEventListener("pointerup", () => { const was = drag; drag = null; if (was === x.id && !moved && x.onClick) x.onClick(); });
+    gN.append(g);
+    groups.set(x.id, g);
+  }
+  place();
+  return svg;
+}
+
+// A colour key for log2 fold changes.
+function fcLegend(vmax, extra) {
+  const stops = [-1, -0.5, 0, 0.5, 1].map((t) => fcColor(t * vmax, vmax)).join(",");
+  return h("div", { class: "row small muted net-legend" },
+    h("span", {}, `log2 FC −${+vmax.toPrecision(2)}`),
+    h("span", { class: "fc-bar", style: `background:linear-gradient(90deg,${stops})` }),
+    h("span", {}, `+${+vmax.toPrecision(2)}`), extra || null);
+}
+const fcScale = (vals) => {
+  const a = vals.filter((v) => v !== null && isFinite(v)).map(Math.abs).sort((x, y) => x - y);
+  return Math.max(0.5, a.length ? a[Math.floor(0.98 * (a.length - 1))] : 1);
+};
+
+// Terms of an enrichment table with their proteins (a cnetplot): squares the
+// top terms (size: -log10 adj. p), circles their proteins coloured by log2 FC
+// (from the step's genemap_<key>.tsv when there is one, else by list).
+async function termNetwork(holder, terms, path, v, opts) {
+  put(holder, h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Drawing…"));
+  const top = [...terms].filter((t) => t.genes.length).sort((a, b) => (a.p ?? 1) - (b.p ?? 1)).slice(0, opts.max);
+  if (!top.length) { put(holder, h("div", { class: "muted small" }, "No terms with proteins.")); return; }
+  const m = /(^|\/)(?:rna_)?(?:enrich_(.+)_(?:up|down)|gsea_(.+))\.tsv$/.exec(path);
+  const key = m ? m[2] || m[3] : null;
+  let gm = new Map();
+  if (key && !/(^|\/)rna_/.test(path)) {
+    const rows = await fetchTable(path.replace(/[^/]+$/, `genemap_${key}.tsv`), v).catch(() => []);
+    gm = new Map(rows.map((r) => [String(r.symbol ?? "").toLowerCase(), r]));
+  }
+  const fcs = [...gm.values()].map((r) => r.log2FC);
+  const vmax = fcScale(fcs);
+  const nodes = [], edges = [], seen = new Map();
+  const pmax = Math.max(...top.map((t) => -Math.log10(Math.max(t.p ?? 1, 1e-300))), 1);
+  top.forEach((t, i) => {
+    const tid = `t${i}`;
+    nodes.push({ id: tid, label: t.name || t.id, shape: "square", cls: "term",
+      r: 5 + 6 * (-Math.log10(Math.max(t.p ?? 1, 1e-300)) / pmax), fill: t.side === "down" ? "#d97a1f" : t.side === "up" ? "#2f6fd0" : "#6b7480",
+      title: `${t.id} ${t.name}\nadj. p ${fmtP(t.p)} · ${t.genes.length} proteins`, onClick: () => opts.onTerm(t.id) });
+    for (const g of t.genes) {
+      const k = g.toLowerCase();
+      if (!seen.has(k)) {
+        const r = gm.get(k);
+        const pid = `g${seen.size}`;
+        seen.set(k, { pid, n: 0 });
+        nodes.push({ id: pid, label: g, cls: "prot", r: 4,
+          fill: r ? fcColor(r.log2FC, vmax) : t.side === "down" ? "#d97a1f" : "#2f6fd0",
+          title: r ? `${g} (${r["Protein.Group"]})\nlog2 FC ${fmtCell(r.log2FC)} · p ${fmtP(r["P.value"])}` : g,
+          onClick: r && opts.onProtein ? () => opts.onProtein({ "Protein.Group": r["Protein.Group"], Genes: g, log2FC: r.log2FC, "P.value": r["P.value"] }, "Protein.Group") : null });
+      }
+      seen.get(k).n++;
+      edges.push({ a: tid, b: seen.get(k).pid, w: 0.6 });
+    }
+  });
+  const many = seen.size > 120;
+  for (const x of nodes) if (x.cls === "prot") x.showLabel = !many || seen.get(x.label.toLowerCase()).n > 1;
+  put(holder,
+    networkSvg(nodes, edges, "Terms and their proteins"),
+    fcLegend(vmax, h("span", {}, gm.size ? "" : " (no fold changes for this table: proteins coloured by list)")),
+    h("div", { class: "small muted" }, `${top.length} terms (squares; size: −log10 adj. p; blue up, orange down) and their ${seen.size} proteins (circles${gm.size ? ", coloured by log2 FC" : ""}). `,
+      many ? "Only proteins in two or more of the terms are labelled. " : "", "Hover to show a node's links; drag to move; click a term for its row", gm.size && opts.onProtein ? ", a protein for its details." : "."));
+}
+
+// A STRING step's network for one comparison (base: the tables' path
+// without _nodes.tsv / _edges.tsv), coloured by log2 FC.
+async function stringNetwork(holder, base, v, opts) {
+  put(holder, h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Drawing…"));
+  try {
+    const [nrows, erows] = await Promise.all([fetchTable(`${base}_nodes.tsv`, v), fetchTable(`${base}_edges.tsv`, v).catch(() => [])]);
+    const lone = h("input", { type: "checkbox" });
+    const box = h("div", {});
+    const draw = () => {
+      const vmax = fcScale(nrows.map((r) => r.log2FC));
+      const shown = nrows.filter((r) => lone.checked || r.degree > 0);
+      const ids = new Set(shown.map((r) => String(r["Protein.Group"])));
+      const many = shown.length > 120;
+      const byDeg = [...shown].sort((a, b) => b.degree - a.degree);
+      const labelled = new Set(byDeg.slice(0, many ? 80 : shown.length).map((r) => String(r["Protein.Group"])));
+      const nodes = shown.map((r) => {
+        const g = String(r["Protein.Group"]);
+        return { id: g, label: String(r.name || g), r: 3.5 + 1.6 * Math.sqrt(r.degree || 0), fill: fcColor(r.log2FC, vmax), cls: r.string_id ? "prot" : "prot unknown",
+          showLabel: labelled.has(g),
+          title: `${r.name} (${g})\nlog2 FC ${fmtCell(r.log2FC)} · p ${fmtP(r["P.value"])} · ${r.degree} interactions${r.string_id ? "" : "\nnot in STRING"}`,
+          onClick: opts.onProtein ? () => opts.onProtein({ "Protein.Group": g, Genes: r.name, log2FC: r.log2FC, "P.value": r["P.value"] }, "Protein.Group") : null };
+      });
+      const edges = erows.filter((e) => ids.has(String(e.group_a)) && ids.has(String(e.group_b)))
+        .map((e) => ({ a: String(e.group_a), b: String(e.group_b), w: e.score, title: `${e.name_a} – ${e.name_b}: score ${e.score}` }));
+      put(box, shown.length ? networkSvg(nodes, edges, "STRING network") : h("div", { class: "muted small" }, "No interactions among these proteins at this score."),
+        fcLegend(vmax),
+        h("div", { class: "small muted" }, `${shown.length} proteins, ${edges.length} interactions (line width: STRING score). `,
+          many ? "The 80 with most interactions are labelled. " : "", "Hover to show a protein's partners; drag to move", opts.onProtein ? "; click for its details." : "."));
+    };
+    lone.onchange = draw;
+    const nLone = nrows.filter((r) => !(r.degree > 0)).length;
+    put(holder, nLone ? h("label", { class: "row tight small muted" }, lone, `Show the ${nLone} protein${nLone === 1 ? "" : "s"} without interactions`) : null, box);
+    draw();
+  } catch (e) { put(holder, h("div", { class: "callout bad" }, e.message)); }
+}
+
+// The protein's compartments and complexes, from the Localization & complexes
+// steps of the analysis (a: from the analysis view's annotations()).
+function drawAnnot(box, group, a) {
+  if (!a.compartments.length && !a.complexes.length) { put(box, "No Localization & complexes step has run in this analysis."); return; }
+  box.className = "small";
+  const comp = [...new Set(a.compartments.filter((r) => String(r["Protein.Group"]) === group)
+    .flatMap((r) => String(r.compartments || "").split(";")).map((x) => x.trim()).filter(Boolean))];
+  const byCpx = new Map();
+  for (const c of a.complexes) {
+    const mine = c.members.filter((m) => String(m["Protein.Group"]) === group);
+    for (const m of mine) {
+      if (!byCpx.has(m.complex)) byCpx.set(m.complex, { id: m.complex, name: m.name, rows: [] });
+      byCpx.get(m.complex).rows.push({ key: c.key, members: c.members.filter((x) => x.complex === m.complex),
+        stats: c.table.find((x) => x.complex === m.complex) || {} });
+    }
+  }
+  const strip = (members) => {
+    const ns = "http://www.w3.org/2000/svg";
+    const ms = [...members].sort((x, y) => (y.measured === true) - (x.measured === true) || (y.log2FC ?? -99) - (x.log2FC ?? -99));
+    const vmax = fcScale(ms.map((x) => x.log2FC));
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", 12 * ms.length + 4); svg.setAttribute("height", 14); svg.setAttribute("class", "cpx-strip");
+    ms.forEach((x, i) => {
+      const c = document.createElementNS(ns, "circle");
+      const me = String(x["Protein.Group"]) === group;
+      c.setAttribute("cx", 8 + 12 * i); c.setAttribute("cy", 7); c.setAttribute("r", me ? 5 : 4);
+      c.setAttribute("fill", x.measured === true ? fcColor(x.log2FC, vmax) : "none");
+      c.setAttribute("stroke", me ? "#000" : x.measured === true ? "rgba(0,0,0,.35)" : "#9aa3ad");
+      c.setAttribute("stroke-width", me ? 1.6 : 0.8);
+      const t = document.createElementNS(ns, "title");
+      t.textContent = `${x.gene}${x.measured === true ? `: log2 FC ${fmtCell(x.log2FC)}${x.list ? ` (${x.list})` : ""}` : ": not measured"}`;
+      c.append(t); svg.append(c);
+    });
+    return svg;
+  };
+  put(box,
+    h("div", {}, h("span", { class: "muted" }, "Compartments (GO): "), comp.length ? comp.join(", ") : "none of the main compartments"),
+    byCpx.size ? h("div", { class: "cpx-list" }, [...byCpx.values()].map((c) => h("div", { class: "cpx" },
+      h("div", {}, h("a", { href: `https://www.ebi.ac.uk/complexportal/complex/${encodeURIComponent(c.id)}`, target: "_blank", rel: "noopener" }, c.name),
+        h("span", { class: "muted" }, ` ${c.id}`)),
+      c.rows.map((r) => h("div", { class: "row tight", style: "gap:8px" },
+        h("span", { class: "muted", style: "min-width:120px" }, r.key), strip(r.members),
+        h("span", { class: "muted" }, `${r.stats.measured ?? "?"}/${r.stats.subunits ?? "?"} measured · ↑${r.stats.up ?? 0} ↓${r.stats.down ?? 0}`,
+          r.stats.best_adj_p != null ? ` · adj. p ${fmtP(r.stats.best_adj_p)}` : "")))))) :
+      h("div", { class: "muted" }, "In no Complex Portal complex with enough measured subunits."),
+    byCpx.size ? h("div", { class: "muted" }, "Dots: the complex's subunits by log2 FC (red up, blue down; hollow: not measured); ringed: this protein.") : null);
+}
+
+let protTermView = "shared";  // the protein panel's term view, kept between panels
 function showProtein(row, col, ctx) {
   const group = String(row[col]);
   const accs = accessionsOf(group).map(([, a]) => a).filter(Boolean);
@@ -366,6 +770,7 @@ function showProtein(row, col, ctx) {
     genes.length ? h("span", {}, "Gene ", h("b", {}, genes.join("; "))) : null);
   const uni = h("div", { class: "muted small" }, accs.length ? [h("span", { class: "spinner" }), " Reading UniProt…"] : "No UniProt accession in this protein group.");
   const terms = h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Looking for enriched terms…");
+  const annot = h("div", { class: "muted small" }, h("span", { class: "spinner" }), " Looking for compartments and complexes…");
   const values = h("div", {});
   const fields = Object.entries(row).filter(([k, v]) => k !== col && !k.startsWith("__") && v !== null && v !== "");
   const sect = (title, ...kids) => h("section", { class: "prot-sect" }, h("h3", {}, title), ...kids);
@@ -375,6 +780,7 @@ function showProtein(row, col, ctx) {
     sect("UniProt", uni),
     fields.length ? sect("In this table", h("dl", { class: "kv small" }, fields.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, String(fmtCell(v)))]))) : null,
     sect("Enriched terms with this protein", terms),
+    ctx.annotations ? sect("Localization & complexes", annot) : null,
     sect("Across samples", values,
       h("button", { class: "small", onclick: async (e) => {
         e.target.disabled = true;
@@ -410,6 +816,10 @@ function showProtein(row, col, ctx) {
       entry.keywords.length ? h("div", {}, h("span", { class: "muted" }, "Keywords: "), entry.keywords.join(", ")) : null,
       entry.go.length ? h("details", { open: entry.go.length <= 30 || null },
         h("summary", {}, `GO terms (${entry.go.length})`, enrichedIds.size ? h("span", { class: "muted" }, " · ★ enriched in this analysis") : null),
+        entry.go.length >= 2 ? h("button", { class: "small link", style: "margin:2px 0 4px", onclick: (e) => {
+          e.target.replaceWith(goTreePanel(entry.go.map((g) => ({ id: g.id, name: g.term, side: enrichedIds.has(g.id) ? "enriched" : "",
+            table: enrichedIds.has(g.id) ? "★ enriched in this analysis" : g.evidence ? `evidence ${g.evidence}` : "" })), { max: 300 }));
+        } }, "Show how they nest") : null,
         ["biological process", "molecular function", "cellular component"].filter((a) => byAspect[a]).map((a) =>
           h("div", { class: "go-aspect" }, h("div", { class: "muted" }, a),
             h("ul", {}, byAspect[a].sort((x, y) => enrichedIds.has(y.id) - enrichedIds.has(x.id) || x.term.localeCompare(y.term))
@@ -426,10 +836,23 @@ function showProtein(row, col, ctx) {
     for (const t of found) { const id = t.id || t.name; const b = best.get(id); if (!b || (t.p ?? 1) < (b.p ?? 1)) best.set(id, t); }
     const uniq = [...best.values()].sort((a, b) => (a.p ?? 1) - (b.p ?? 1)).slice(0, 40);
     terms.className = "small";
+    const shared = () => (uniq.length >= 3 ? dendrogram(uniq.map((t) => ({ label: t.name || t.id, cls: t.side, title: `${t.id} ${t.name}\n${t.table}${t.p != null ? `\nadj. p ${fmtP(t.p)}` : ""}\n${t.genes.size} proteins` })),
+      jaccardTree(uniq.map((t) => t.genes)),
+      `The ${uniq.length}${best.size > uniq.length ? ` most significant of ${best.size}` : ""} terms, clustered by the proteins they share (average linkage, Jaccard distance); blue: up, orange: down.`) : null);
+    const nGo = [...best.keys()].filter(isGoId).length;
+    const treeBox = h("div", {});
+    const modes = { shared: "Shared proteins", go: "GO hierarchy" };
+    const bar = h("div", { class: "seg small", role: "group", "aria-label": "Arrange the terms by" });
+    const setMode = (m) => {
+      protTermView = m;
+      bar.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.m === m));
+      put(treeBox, m === "go" ? goTreePanel([...best.values()].map((t) => ({ ...t, n: t.genes.size })), { max: 40 }) : shared());
+    };
+    for (const [m, label] of Object.entries(modes)) bar.append(h("button", { type: "button", "data-m": m, onclick: () => setMode(m) }, label));
+    setMode(nGo >= 2 && (protTermView === "go" || uniq.length < 3) ? "go" : "shared");
     put(terms,
-      uniq.length >= 3 ? dendrogram(uniq.map((t) => ({ label: t.name || t.id, cls: t.side, title: `${t.id} ${t.name}\n${t.table}${t.p != null ? `\nadj. p ${fmtP(t.p)}` : ""}\n${t.genes.size} proteins` })),
-        jaccardTree(uniq.map((t) => t.genes)),
-        `The ${uniq.length}${best.size > uniq.length ? ` most significant of ${best.size}` : ""} terms, clustered by the proteins they share (average linkage, Jaccard distance); blue: up, orange: down.`) : null,
+      nGo >= 2 ? h("div", { class: "row small", style: "margin-bottom:4px" }, h("span", { class: "muted" }, "Arrange by"), bar) : null,
+      treeBox,
       dataTable({ maxHeight: 260, rows: found, state: { key: "p", dir: 1 }, cols: [
         { key: "name", label: "Term", fmt: (t) => (/^GO:/.test(t.id) ? h("a", { href: `https://www.ebi.ac.uk/QuickGO/term/${encodeURIComponent(t.id)}`, target: "_blank", rel: "noopener", title: t.id }, t.name || t.id) : t.name || t.id) },
         { key: "side", label: "Side", fmt: (t) => t.side || "—" },
@@ -440,6 +863,7 @@ function showProtein(row, col, ctx) {
   if (accs.length) api("GET", `/api/uniprot?${new URLSearchParams({ acc: accs[0] })}`)
     .then((r) => { entry = r; drawUni(); if (found) ctx.terms().then(drawTerms); }, (e) => { entry = { error: e.message }; drawUni(); });
   ctx.terms().then(drawTerms, (e) => put(terms, e.message));
+  if (ctx.annotations) ctx.annotations().then((a) => drawAnnot(annot, group, a), (e) => put(annot, e.message));
 }
 
 // Plots one after another in a large view (arrow keys move between them).
@@ -967,11 +1391,11 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   };
   st.saved = p && p.config && p.config.nodes ? stable(st.config) : null;
   if (!a && st.run_id) {
-    // A new analysis of a run: GO enrichment for the organism of its FASTA.
+    // A new analysis of a run: the organism of its FASTA for every step that
+    // has one (enrichment, localization & complexes, STRING).
     const org = (await api("GET", `/api/runs/${st.run_id}/organism`).catch(() => ({}))).organism;
-    const f = ((CAT.enrich || {}).fields || []).find((x) => x.key === "go_organism");
-    if (org && f && (!f.choices || f.choices.includes(org)))
-      for (const n of Object.values(st.config.nodes)) if (n.step === "enrich") n.params.go_organism = org;
+    if (org) st.runOrganism = org;
+    for (const n of Object.values(st.config.nodes)) setOrganismOf(n, org);
     if (!current(rid)) return;
   }
   const tree = () => st.tree;
@@ -1065,6 +1489,15 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     return out;
   };
   const lastIn = (id) => subtree(id).pop();
+  // The organism of the nearest step at or above id that has one ("" if none).
+  function organismAbove(id) {
+    for (let a = id; a && st.config.nodes[a]; a = st.config.nodes[a].parent) {
+      const o = (st.config.nodes[a].params || {}).go_organism;
+      if (o && o !== "auto") return o;
+    }
+    return "";
+  }
+
   function addNode(stepId, parent, { insert = false, params = {}, skip = false, label = "" } = {}) {
     const s = CAT[stepId];
     const id = newId(s.kind);
@@ -1531,10 +1964,12 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const hasKids = tree().T[id].children.some((c) => tree().T[c].kind !== "plot");
     const onAdd = (sid, insert) => () => {
       const nid = addNode(sid, id, { insert });
-      if ((CAT[sid].follow || []).length) {
+      // The step, the steps it brings along, and their default plots.
+      if (CAT[sid].kind !== "plot") {
         let at = nid;
-        for (const f of [sid, ...CAT[sid].follow]) {
+        for (const f of [sid, ...(CAT[sid].follow || [])]) {
           if (f !== sid) { recompute(); at = addNode(f, at); }
+          setOrganismOf(st.config.nodes[at], st.runOrganism || organismAbove(id));
           recompute();
           for (const pl of spec.plots) if ((pl.attach || []).includes(f)) addNode(pl.id, at);
         }
@@ -2194,7 +2629,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const state = nodeState(id);
     const isRoot = id === rootId();
     const canRun = !blocked() && n.active && !n.missing.length;
-    const orgdb = n.step === "enrich" && st.orgdbs && !st.orgdbs.includes(n.params.go_organism);
+    const orgdb = ["enrich", "annotate"].includes(n.step) && st.orgdbs && !st.orgdbs.includes(n.params.go_organism);
     // The samples table needs room: the parameters column widens for it.
     grid.classList.toggle("wide-params", n.step === "samples" || n.step === "rna_load");
     put(paramsBox,
@@ -2694,9 +3129,6 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
 
   // Enrichment tables of the analysis's run steps, read once per version.
   const termTables = new Map();
-  const TERM_COLS = { id: ["ID", "native", "term_id"], name: ["Description", "name", "term_name"],
-    p: ["p.adjust", "p_value", "pvalue"], genes: ["geneID", "core_enrichment", "intersections", "intersection"] };
-  const colOf = (row, which) => TERM_COLS[which].find((k) => k in row);
   async function enrichedTerms() {
     const out = [];
     for (const ss of st.status.nodes || []) {
@@ -2708,12 +3140,38 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         if (!termTables.has(key)) termTables.set(key, fetchTable(path, rec.finished).catch(() => []));
         const rows = await termTables.get(key);
         if (!rows.length) continue;
-        const c = Object.fromEntries(Object.keys(TERM_COLS).map((k) => [k, colOf(rows[0], k)]));
+        const c = termCols(rows[0]);
         if (!c.genes) continue;
         for (const r of rows) out.push({ id: c.id ? String(r[c.id]) : "", name: c.name ? String(r[c.name]) : "", p: c.p ? r[c.p] : null,
           nes: r.NES ?? null, genes: new Set(String(r[c.genes] ?? "").split(/[\/,;]\s*/).map((g) => g.trim().toLowerCase()).filter(Boolean)),
-          table: t.title || t.file, side: /_down\.tsv$/.test(t.file) ? "down" : /_up\.tsv$/.test(t.file) ? "up" : r.NES < 0 ? "down" : r.NES > 0 ? "up" : "",
+          table: t.title || t.file, side: termSide(t.file, r),
           node: ss.id, step: ss.step });
+      }
+    }
+    return out;
+  }
+
+  // Localization & complexes steps' tables, read once per version: {compartments:
+  // [{group, gene, compartments, node}], complexes: [{key, node, table, members}]}.
+  const annotTables = new Map();
+  async function annotations() {
+    const out = { compartments: [], complexes: [] };
+    const get = (path, v) => {
+      const k = `${path}@${v}`;
+      if (!annotTables.has(k)) annotTables.set(k, fetchTable(path, v).catch(() => []));
+      return annotTables.get(k);
+    };
+    for (const ss of st.status.nodes || []) {
+      const rec = ss.record;
+      if (!rec || ss.step !== "annotate" || !["current", "stale"].includes(ss.state)) continue;
+      const dir = nodeDir(ss), files = ((rec.manifest || {}).tables || []).map((t) => t.file);
+      if (files.includes("protein_compartments.tsv"))
+        for (const r of await get(`${dir}/protein_compartments.tsv`, rec.finished)) out.compartments.push({ ...r, node: ss.id });
+      for (const f of files) {
+        const m = /^complex_members_(.+)\.tsv$/.exec(f);
+        if (!m) continue;
+        const [members, table] = await Promise.all([get(`${dir}/${f}`, rec.finished), get(`${dir}/complexes_${m[1]}.tsv`, rec.finished)]);
+        out.complexes.push({ key: m[1], node: ss.id, members, table });
       }
     }
     return out;
@@ -2722,6 +3180,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   // The protein panel of a table row at a node: its terms and values come from this analysis.
   const proteinPanel = (row, col, node) => showProtein(row, col, {
     terms: enrichedTerms,
+    annotations,
     values: async (group) => {
       const r = await api("GET", `/api/pio/${st.id}/protein?${new URLSearchParams({ node, q: group })}`);
       return r.protein ? proteinPlot(r) : null;

@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, askpass, conffile, focus, inspect, macupdate, pio, provision, runfiles, uniprot, update
+from . import __version__, askpass, conffile, focus, goterms, inspect, macupdate, pio, provision, runfiles, uniprot, update
 from .remote import Remote
 from .session import default_transport
 from .ssh import LocalShell, NotConnected, RemoteError
@@ -1391,6 +1391,18 @@ def pio_protein(app, body, query, aid):
 def uniprot_entry(app, body, query):
     """A UniProt entry for the protein panel (read by the app, cached)."""
     return uniprot.entry(query.get("acc", [""])[0])
+
+
+@route("POST", "/api/go/tree")
+def go_tree(app, body, query):
+    """How the given GO terms nest (go-basic.obo, downloaded once by the app)."""
+    ids = body.get("ids") or []
+    if not isinstance(ids, list):
+        raise ValueError("ids must be a list of GO ids.")
+    r = goterms.tree(ids, context=body.get("context", True) is not False)
+    if "error" in r:
+        raise ValueError(r["error"])
+    return r
 
 
 @route("GET", "/api/pio/([0-9a-f]+)/log")
