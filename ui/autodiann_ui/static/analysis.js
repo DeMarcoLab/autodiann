@@ -1983,7 +1983,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     }
   }
   function addMenus(id) {
-    const steps = spec.steps.filter((s) => s.id !== "read" && fitsBelow(s.id, id));
+    const steps = spec.steps.filter((s) => s.id !== "read" && !s.retired && fitsBelow(s.id, id));
     const plots = spec.plots.filter((s) => fitsBelow(s.id, id));
     const hasKids = tree().T[id].children.some((c) => tree().T[c].kind !== "plot");
     const onAdd = (sid, insert) => () => {
@@ -2654,7 +2654,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     const state = nodeState(id);
     const isRoot = id === rootId();
     const canRun = !blocked() && n.active && !n.missing.length;
-    const orgdb = ["enrich", "annotate"].includes(n.step) && st.orgdbs && !st.orgdbs.includes(n.params.go_organism);
+    const orgdb = ["enrich", "annotate"].includes(n.step) && st.orgdbs && n.params.go_organism !== "auto" && !st.orgdbs.includes(n.params.go_organism);
     // The samples table needs room: the parameters column widens for it.
     grid.classList.toggle("wide-params", n.step === "samples" || n.step === "rna_load");
     put(paramsBox,
