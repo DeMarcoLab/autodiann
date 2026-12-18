@@ -2881,7 +2881,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         onchange: (e) => { st.pickWhere = e.target.value; } },
         h("option", { value: "branch" }, "in this branch"), h("option", { value: "fork" }, "in a new branch"));
       where.value = st.pickWhere;
-      put(box, kinds.map((k) => [pickRow(k), st.pickShow[k] ? pickDetails(k) : null]), h("div", { class: "pick-row small" }, h("span", {}, "Apply"), where,
+      put(box, kinds.flatMap((k) => [pickRow(k), st.pickShow[k] ? pickDetails(k) : null]), h("div", { class: "pick-row small" }, h("span", {}, "Apply"), where,
         h("span", { class: "muted ellipsis" }, "· then run the step it changes (selected for you)")));
     };
     const off = st.pick.on(() => { if (!box.isConnected) { if (box._seen) off(); return; } box._seen = true; draw(); });
