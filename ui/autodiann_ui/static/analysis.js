@@ -1386,7 +1386,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
     // Run -> the folder its raw file came from (label, full path), for a run's report.
     folders: {}, folderPaths: {}, sources: {},
     sel: null, focusPlot: null, compare: null, via: {}, tab: "params",
-    pick: makePick(), pickWhere: "branch", pickStage: "after", openLists: new Set(),
+    pick: makePick(), pickWhere: "branch", pickStage: "after", pickShow: { run: true, protein: true }, pickTable: {}, openLists: new Set(),
     flowSig: "", outSig: "",
   };
   st.saved = p && p.config && p.config.nodes ? stable(st.config) : null;
@@ -2881,7 +2881,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         onchange: (e) => { st.pickWhere = e.target.value; } },
         h("option", { value: "branch" }, "in this branch"), h("option", { value: "fork" }, "in a new branch"));
       where.value = st.pickWhere;
-      put(box, kinds.map((k) => pickRow(k)), h("div", { class: "pick-row small" }, h("span", {}, "Apply"), where,
+      put(box, kinds.map((k) => [pickRow(k), st.pickShow[k] ? pickDetails(k) : null]), h("div", { class: "pick-row small" }, h("span", {}, "Apply"), where,
         h("span", { class: "muted ellipsis" }, "· then run the step it changes (selected for you)")));
     };
     const off = st.pick.on(() => { if (!box.isConnected) { if (box._seen) off(); return; } box._seen = true; draw(); });
@@ -2921,7 +2921,106 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       h("button", { class: "small link", title: "Copy the ids, one per line", onclick: () => {
         navigator.clipboard.writeText(items.map(([id]) => id).join("\n")).then(() => toast(`Copied ${items.length} id${items.length === 1 ? "" : "s"}`), () => toast("Could not copy", "bad"));
       } }, "Copy"),
+      h("button", { class: "small link", title: `Show or hide the table rows of these ${kindName(k, 2)}`,
+        onclick: () => { st.pickShow[k] = !st.pickShow[k]; st.pick.refresh(); } }, st.pickShow[k] ? "Hide details" : "Details"),
       h("button", { class: "small link", onclick: () => st.pick.clear(k) }, "Clear"));
+  }
+
+  // The tables of runs / protein groups (kind k) at the step the selection was
+  // picked from and the steps above it, nearest first: [{node, t, path, v}].
+  function itemTables(k) {
+    const start = st.pick.from && tree().T[st.pick.from] ? st.pick.from : st.sel;
+    const out = [];
+    for (let a = start; a && tree().T[a]; a = tree().T[a].parent) {
+      const ss = statusOf(a), rec = ss && ss.record;
+      if (!rec || !["current", "stale"].includes(ss.state)) continue;
+      for (const t of (rec.manifest || {}).tables || [])
+        if (t.item && t.item.kind === k) out.push({ node: a, t, path: `${nodeDir(ss)}/${t.file}`, v: rec.finished });
+    }
+    return out;
+  }
+  const detailRows = new Map();
+  const rowsOf = (x) => {
+    const key = `${x.path}@${x.v}`;
+    if (!detailRows.has(key)) {
+      if (detailRows.size > 30) detailRows.delete(detailRows.keys().next().value);
+      detailRows.set(key, fetchTable(x.path, x.v));
+    }
+    return detailRows.get(key);
+  };
+  const stepTitle = (id) => (CAT[st.config.nodes[id].step] || {}).title || st.config.nodes[id].step;
+
+  // The selected runs / protein groups as rows of one of those tables (the
+  // nearest runs table for runs); runs get the Read step's run overview
+  // columns too, protein groups the analysis's enriched terms and compartments.
+  function pickDetails(k) {
+    const box = h("div", { class: "pick-details small" });
+    const tabs = itemTables(k);
+    if (!tabs.length) {
+      put(box, h("span", { class: "muted" }, k === "run" ? "No runs table at this step or above yet: run the Read step."
+        : "No table of protein groups at this step or above yet: run a step that makes one (Protein sets, Quantify, DE fit)."));
+      return box;
+    }
+    const keyOf = (x) => `${x.node}|${x.t.file}`;
+    let cur = tabs.find((x) => keyOf(x) === st.pickTable[k])
+      || (k === "run" ? tabs.find((x) => x.t.file === "runs.csv") : null) || tabs[0];
+    const chooser = h("select", { class: "small", style: "width:auto; max-width:100%", title: "The table the rows come from",
+      onchange: (e) => { st.pickTable[k] = e.target.value; st.pick.refresh(); } },
+      tabs.map((x) => h("option", { value: keyOf(x) }, `${x.t.title} · ${stepTitle(x.node)}${x.node === tabs[0].node ? "" : ` (${x.node})`}`)));
+    chooser.value = keyOf(cur);
+    const body = h("div", { class: "muted" }, h("span", { class: "spinner" }), " Reading…");
+    put(box, h("div", { class: "row small", style: "margin:4px 0" }, h("span", { class: "muted" }, "Rows from"), chooser), body);
+    const ids = [...st.pick.sel[k].keys()];
+    (async () => {
+      const rows = await rowsOf(cur);
+      const col = cur.t.item.column in (rows[0] || {}) ? cur.t.item.column : Object.keys(rows[0] || {})[0];
+      const want = new Set(ids);
+      const mine = rows.filter((r) => want.has(String(r[col]))).map((r) => ({ ...r }));
+      const found = new Set(mine.map((r) => String(r[col])));
+      const missing = ids.filter((x) => !found.has(x));
+      let cols = Object.keys(rows[0] || {}).map((c) => ({ key: c, label: c, fmt: (r) => fmtCell(r[c]) ?? "—" }));
+      // Runs: the Read step's overview of each run, for columns this table lacks.
+      if (k === "run") {
+        const read = tabs.filter((x) => x.t.file === "runs.csv" && x !== cur).pop();
+        if (read) {
+          const over = new Map((await rowsOf(read).catch(() => [])).map((r) => [String(r[read.t.item.column] ?? r.Run), r]));
+          const extra = Object.keys(over.values().next().value || {}).filter((c) => c !== read.t.item.column && !cols.some((x) => x.key === c));
+          for (const r of mine) { const o = over.get(String(r[col])); if (o) for (const c of extra) r[c] = o[c]; }
+          cols = cols.concat(extra.map((c) => ({ key: c, label: c, title: "From the Read step's runs table", fmt: (r) => fmtCell(r[c]) ?? "—" })));
+        }
+      }
+      if (k === "protein") {
+        cols = cols.map((c) => (c.key !== col ? c : { ...c, fmt: (r) => accessionLinks(r[col]) }));
+        const [terms, annot] = await Promise.all([enrichedTerms().catch(() => []), annotations().catch(() => null)]);
+        const keysOf = (r) => new Set([...String(r.Genes ?? r.Gene ?? r.gene ?? "").split(";"),
+          ...accessionsOf(r[col]).flatMap(([, a]) => (a ? [a, a.replace(/-\d+$/, "")] : []))].map((x) => x.trim().toLowerCase()).filter(Boolean));
+        for (const r of mine) {
+          const kk = keysOf(r), best = new Map();
+          for (const t of terms) if ([...kk].some((x) => t.genes.has(x))) {
+            const id = t.id || t.name, b = best.get(id);
+            if (!b || (t.p ?? 1) < (b.p ?? 1)) best.set(id, t);
+          }
+          r.__terms = [...best.values()].sort((a, b) => (a.p ?? 1) - (b.p ?? 1));
+          r.__comp = annot ? [...new Set(annot.compartments.filter((x) => String(x["Protein.Group"]) === String(r[col]))
+            .flatMap((x) => String(x.compartments || "").split(";")).map((x) => x.trim()).filter(Boolean))] : [];
+        }
+        if (terms.length) cols.push({ key: "__terms", label: "Enriched terms", title: "Terms of this analysis's enrichment results that contain the protein, most significant first",
+          val: (r) => r.__terms.length,
+          fmt: (r) => (!r.__terms.length ? "—" : h("span", { title: r.__terms.map((t) => `${t.id ? `${t.id} ` : ""}${t.name} (${t.side || "—"}, adj. p ${fmtP(t.p)}; ${t.table})`).join("\n") },
+            `${r.__terms.length}: `, r.__terms.slice(0, 3).map((t, i) => [i ? "; " : "", isGoId(t.id)
+              ? h("a", { href: quickGo(t.id), target: "_blank", rel: "noopener", onclick: (e) => e.stopPropagation() }, t.name || t.id) : t.name || t.id]),
+            r.__terms.length > 3 ? " …" : "")) });
+        if (annot && annot.compartments.length) cols.push({ key: "__comp", label: "Compartments", val: (r) => r.__comp.join(", "),
+          fmt: (r) => r.__comp.join(", ") || "—" });
+      }
+      body.className = "";
+      put(body,
+        mine.length ? dataTable({ cols, rows: mine, maxHeight: 240,
+          onPick: k === "protein" ? (r) => proteinPanel(r, col, cur.node) : null }) : null,
+        h("div", { class: "muted" }, mine.length ? `${mine.length} of ${ids.length} in this table${k === "protein" ? " · click a row for the protein's details" : ""}` : `None of the ${ids.length} is in this table.`,
+          missing.length && mine.length ? ` · not in it: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}` : ""));
+    })().catch((e) => { body.className = ""; put(body, h("div", { class: "callout bad small" }, e.message)); });
+    return box;
   }
 
   // The record of a selection put on the step it sets (node.picks): what was

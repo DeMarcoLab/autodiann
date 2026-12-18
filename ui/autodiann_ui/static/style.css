@@ -472,6 +472,8 @@ figure.flash { box-shadow: 0 0 0 3px var(--accent); transition: box-shadow .3s; 
 .pick-bar[hidden] { display: none; }
 .pick-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .modal .pick-bar { position: static; margin-top: 10px; }
+.pick-details { border-top: 1px dashed var(--border, #ddd); padding-top: 4px; min-width: 0; }
+.pick-details table.data { font-size: 12px; }
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .compare-col { min-width: 0; }
 .compare .gallery { grid-template-columns: 1fr; }
