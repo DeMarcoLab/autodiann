@@ -1272,7 +1272,15 @@ function pioCatalog(spec) {
   return by;
 }
 
-const needsOf = (s) => ((s && s.needs) || []).map((n) => ({ art: n.replace(/\?$/, ""), opt: n.endsWith("?") }));
+// A step's needs; with params, an optional need its needs_when makes required
+// (e.g. Enrichment's comparisons, except for the detected-proteins analysis).
+const needsOf = (s, params) => ((s && s.needs) || []).map((n) => {
+  const art = n.replace(/\?$/, "");
+  const cond = params && ((s.needs_when || {})[art]);
+  const val = (k) => (k in params ? params[k] : ((s.fields || []).find((f) => f.key === k) || {}).default);
+  const req = cond && Object.entries(cond).every(([k, v]) => (Array.isArray(v) ? v : [v]).includes(val(k)));
+  return { art, opt: n.endsWith("?") && !req };
+});
 
 // Every parameter of a node, defaults filled in, unknown ones dropped.
 function normNode(n, CAT) {
@@ -1316,7 +1324,7 @@ function treeOf(cfg, CAT, mx) {
     n.active = !n.skip && !n.na && !(n.kind === "plot" && n.parent && !T[n.parent].active);
     n.providers = {};
     n.missing = [];
-    for (const { art, opt } of needsOf(s)) {
+    for (const { art, opt } of needsOf(s, n.params || {})) {
       let a = n.parent, got = null;
       while (a) {
         const x = T[a];
@@ -1958,6 +1966,22 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
   overscroll(outCol, outBox);
 
   // -- context menus -----------------------------------------------------------------
+  // A new step whose parameters make it need what nothing above provides
+  // (e.g. Enrichment's up / down lists without a DE step) switches those
+  // parameters to a choice that doesn't (all detected proteins).
+  function withoutUnmetNeeds(nid) {
+    const n = st.config.nodes[nid], s = CAT[n.step] || {};
+    for (const [art, cond] of Object.entries(s.needs_when || {})) {
+      let has = false;
+      for (let a = n.parent; a && !has; a = tree().T[a].parent) has = tree().T[a].active && ((CAT[tree().T[a].step] || {}).provides || []).includes(art);
+      if (has) continue;
+      for (const [k, v] of Object.entries(cond)) {
+        const f = (s.fields || []).find((x) => x.key === k);
+        const alt = f && (f.choices || []).find((c) => !(Array.isArray(v) ? v : [v]).includes(c));
+        if (alt !== undefined) n.params[k] = alt;
+      }
+    }
+  }
   function addMenus(id) {
     const steps = spec.steps.filter((s) => s.id !== "read" && fitsBelow(s.id, id));
     const plots = spec.plots.filter((s) => fitsBelow(s.id, id));
@@ -1970,6 +1994,7 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
         for (const f of [sid, ...(CAT[sid].follow || [])]) {
           if (f !== sid) { recompute(); at = addNode(f, at); }
           setOrganismOf(st.config.nodes[at], st.runOrganism || organismAbove(id));
+          withoutUnmetNeeds(at);
           recompute();
           for (const pl of spec.plots) if ((pl.attach || []).includes(f)) addNode(pl.id, at);
         }
@@ -2918,6 +2943,12 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       k === "protein" && CAT.protein_sets ? h("button", { class: "small", disabled: !from || null,
         title: "Name these protein groups as a set in the Protein sets step (added above if there is none), to keep or drop them, or compare them, by name",
         onclick: () => saveAsSet() }, "Save as set…") : null,
+      k === "protein" && ["annotate", "string_network"].some(scoped) ? h("button", { class: "small", disabled: !from || null,
+        title: "Compartments, complexes or STRING interactions of these protein groups (a new step with its plots, beside the steps below)",
+        onclick: (e) => { const r = e.currentTarget.getBoundingClientRect(); contextMenu(r.left, r.bottom, [
+          scoped("annotate") ? { label: "Compartments & complexes", title: "Localization & complexes step: compartments and complexes over-represented among them, against all detected proteins", onclick: () => lookUpProteins("annotate") } : null,
+          scoped("string_network") ? { label: "STRING network", title: "STRING network step: interactions among them (sends their accessions to string-db.org)", onclick: () => lookUpProteins("string_network") } : null,
+        ].filter(Boolean)); } }, "Look up…") : null,
       h("button", { class: "small link", title: "Copy the ids, one per line", onclick: () => {
         navigator.clipboard.writeText(items.map(([id]) => id).join("\n")).then(() => toast(`Copied ${items.length} id${items.length === 1 ? "" : "s"}`), () => toast("Could not copy", "bad"));
       } }, "Copy"),
@@ -3109,6 +3140,27 @@ async function viewPioWorkspace({ runId, analysisId, nodeId, interim }, rid) {
       st.config.nodes[moved].parent = id;
     }
     return id;
+  }
+
+  // Whether the cluster's proteomeio lets the step take chosen proteins.
+  const scoped = (sid) => ((CAT[sid] || {}).fields || []).some((f) => f.key === "proteins");
+  // A Localization / STRING step (with its plots) for the selected protein
+  // groups, beside the steps below the nearest node it fits under.
+  function lookUpProteins(stepId) {
+    const from = pickFrom();
+    if (!from) return;
+    let at = null;
+    for (let a = from; a && !at; a = tree().T[a].parent) if (tree().T[a].kind !== "plot" && fitsBelow(stepId, a)) at = a;
+    if (!at) { toast(`No step above this plot that a ${CAT[stepId].title} step can go below`, "bad"); return; }
+    const ids = [...st.pick.sel.protein.keys()];
+    const nid = addNode(stepId, at, { params: { proteins: "subset", subset: ids }, label: `${ids.length} selected` });
+    setOrganismOf(st.config.nodes[nid], st.runOrganism || organismAbove(at));
+    recompute();
+    for (const pl of spec.plots) if ((pl.attach || []).includes(stepId)) addNode(pl.id, nid);
+    st.pick.clear();
+    structureChanged(nid);
+    focusNode(nid);
+    toast(`${CAT[stepId].title} step added for ${ids.length} protein group${ids.length === 1 ? "" : "s"}. Run it to see them.`);
   }
 
   // The selected protein groups as a named set ("name = ids:..." in the
